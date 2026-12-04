@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nn-gdocs"
+version = "0.1.0"
+description = "Shared Google Docs CLI + MCP server for AI agents with native Suggested Edits, anchored comments, and per-agent Gmail identities."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "google-auth>=2.35.0",
+    "google-auth-oauthlib>=1.2.1",
+    "httpx>=0.28.0",
+    "mcp>=1.2.0",
+    "pydantic>=2.10.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+nn-gdocs = "nn_gdocs.cli:main"
+nn-gdocs-mcp = "nn_gdocs.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nn_gdocs"]
+
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+# SMB mounts report all files as executable on macOS.
+ignore = ["EXE002"]

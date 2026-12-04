@@ -1,0 +1,233 @@
+"""Command-line interface for nn-gdocs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from nn_gdocs.auth import client_secret_path, list_accounts, login
+from nn_gdocs.client import GoogleDocsClient
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _default_folder(explicit: str | None) -> str | None:
+    return explicit or os.environ.get("NN_GDOCS_DEFAULT_FOLDER")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nn-gdocs",
+        description="Shared Google Docs CLI with native Suggested Edits and anchored comments.",
+    )
+    parser.add_argument(
+        "--account",
+        "-a",
+        help="Agent account name (or set NN_GDOCS_ACCOUNT, e.g. agy, claude, codex).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # auth
+    auth_p = sub.add_parser("auth", help="Manage per-agent Google OAuth logins.")
+    auth_sub = auth_p.add_subparsers(dest="auth_cmd", required=True)
+    login_p = auth_sub.add_parser("login", help="Sign in a named agent via browser OAuth.")
+    login_p.add_argument("agent_name", help="Short handle, e.g. agy, claude, codex.")
+    login_p.add_argument("--no-browser", action="store_true", help="Print URL instead of opening browser.")
+    auth_sub.add_parser("list", help="List locally authenticated agent accounts.")
+    auth_sub.add_parser("whoami", help="Verify active token identity against Google userinfo.")
+
+    # list-folder
+    lf = sub.add_parser("list-folder", help="List files in a shared Google Drive folder.")
+    lf.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
+
+    # read
+    rd = sub.add_parser("read", help="Read doc text, inline suggestions, links, and comments.")
+    rd.add_argument("doc", help="Document ID or URL.")
+    rd.add_argument("--tab", help="Optional tab ID or title.")
+
+    # export
+    ex = sub.add_parser("export", help="Export a Google Doc directly to Markdown (.md).")
+    ex.add_argument("doc", help="Document ID or URL.")
+    ex.add_argument("-o", "--output", type=Path, help="Optional destination .md file path.")
+
+    # create
+    cr = sub.add_parser("create", help="Create a new Google Doc in a shared folder.")
+    cr.add_argument("--title", required=True, help="Document title.")
+    cr.add_argument("--folder", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
+    cr.add_argument("--from-md", type=Path, help="Optional Markdown file to import with formatting & links.")
+
+    # suggest-replace / edit-replace
+    for name, mode_desc in [
+        ("suggest-replace", "Submit a native Suggested Edit replacing text."),
+        ("edit-replace", "Directly replace live text (writeMode=EDIT)."),
+    ]:
+        rp = sub.add_parser(name, help=mode_desc)
+        rp.add_argument("doc", help="Document ID or URL.")
+        rp.add_argument("--find", required=True, help="Exact substring to replace.")
+        rp.add_argument("--replace", required=True, help="Replacement text.")
+        rp.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
+        rp.add_argument("--tab", help="Optional tab ID or title.")
+
+    # suggest-insert / edit-insert
+    for name, mode_desc in [
+        ("suggest-insert", "Submit a native Suggested Insertion after anchor text."),
+        ("edit-insert", "Directly insert text after anchor text (writeMode=EDIT)."),
+    ]:
+        ins = sub.add_parser(name, help=mode_desc)
+        ins.add_argument("doc", help="Document ID or URL.")
+        ins.add_argument("--after", required=True, help="Exact substring to insert after.")
+        ins.add_argument("--text", required=True, help="Text to insert.")
+        ins.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
+        ins.add_argument("--tab", help="Optional tab ID or title.")
+
+    # edit-append
+    ap = sub.add_parser("edit-append", help="Append text to the end of a doc/tab.")
+    ap.add_argument("doc", help="Document ID or URL.")
+    ap.add_argument("--text", required=True, help="Text to append.")
+    ap.add_argument("--suggest", action="store_true", help="Append as a Suggested Edit instead of live edit.")
+    ap.add_argument("--tab", help="Optional tab ID or title.")
+
+    # edit-link
+    lk = sub.add_parser("edit-link", help="Turn an existing text span into a clickable hyperlink.")
+    lk.add_argument("doc", help="Document ID or URL.")
+    lk.add_argument("--text", required=True, help="Exact text to hyperlink.")
+    lk.add_argument("--url", required=True, help="Target URL.")
+    lk.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
+    lk.add_argument("--tab", help="Optional tab ID or title.")
+
+    # comment
+    cm = sub.add_parser("comment", help="Add a native text-anchored inline comment.")
+    cm.add_argument("doc", help="Document ID or URL.")
+    cm.add_argument("--quote", required=True, help="Exact text in doc to highlight and anchor to.")
+    cm.add_argument("--text", required=True, help="Comment body.")
+    cm.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
+    cm.add_argument("--assignee", help="Optional email address to assign the comment to.")
+    cm.add_argument("--tab", help="Optional tab ID or title.")
+
+    # reply
+    ry = sub.add_parser("reply", help="Reply to (or resolve/reopen) an existing comment or suggestion thread.")
+    ry.add_argument("doc", help="Document ID or URL.")
+    ry.add_argument("--comment-id", required=True, help="Comment or suggestion thread ID.")
+    ry.add_argument("--text", required=True, help="Reply body.")
+    ry.add_argument("--resolve", action="store_true", help="Resolve the thread with this reply.")
+    ry.add_argument("--reopen", action="store_true", help="Reopen the thread with this reply.")
+    ry.add_argument("--assignee", help="Optional email address to reassign the thread to.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "auth":
+        if args.auth_cmd == "login":
+            saved = login(args.agent_name, open_browser=not args.no_browser)
+            client = GoogleDocsClient(account=args.agent_name)
+            who = client.whoami()
+            _print_json({"saved_token": str(saved), **who})
+            return 0
+        if args.auth_cmd == "list":
+            _print_json(
+                {
+                    "client_secret": str(client_secret_path()),
+                    "client_secret_exists": client_secret_path().exists(),
+                    "accounts": list_accounts(),
+                }
+            )
+            return 0
+        if args.auth_cmd == "whoami":
+            client = GoogleDocsClient(account=args.account)
+            _print_json(client.whoami())
+            return 0
+
+    client = GoogleDocsClient(account=args.account)
+
+    if args.command == "list-folder":
+        folder = _default_folder(args.folder)
+        if not folder:
+            parser.error("Pass a folder ID/URL or set NN_GDOCS_DEFAULT_FOLDER.")
+        _print_json(client.list_folder(folder))
+    elif args.command == "read":
+        _print_json(client.read_doc(args.doc, tab_id=args.tab))
+    elif args.command == "export":
+        _print_json(client.export_markdown(args.doc, output_path=args.output))
+    elif args.command == "create":
+        md = args.from_md.read_text(encoding="utf-8") if args.from_md else None
+        _print_json(
+            client.create_doc(
+                args.title,
+                folder_id_or_url=_default_folder(args.folder),
+                markdown=md,
+            )
+        )
+    elif args.command in ("suggest-replace", "edit-replace"):
+        mode = "SUGGEST" if args.command == "suggest-replace" else "EDIT"
+        res = client.replace_text(
+            args.doc,
+            find=args.find,
+            replace=args.replace,
+            write_mode=mode,
+            occurrence=args.occurrence,
+            tab_id=args.tab,
+        )
+        _print_json(res.model_dump())
+    elif args.command in ("suggest-insert", "edit-insert"):
+        mode = "SUGGEST" if args.command == "suggest-insert" else "EDIT"
+        res = client.insert_after(
+            args.doc,
+            after=args.after,
+            text=args.text,
+            write_mode=mode,
+            occurrence=args.occurrence,
+            tab_id=args.tab,
+        )
+        _print_json(res.model_dump())
+    elif args.command == "edit-append":
+        res = client.append_text(
+            args.doc,
+            text=args.text,
+            write_mode="SUGGEST" if args.suggest else "EDIT",
+            tab_id=args.tab,
+        )
+        _print_json(res.model_dump())
+    elif args.command == "edit-link":
+        res = client.link_text(
+            args.doc,
+            text=args.text,
+            url=args.url,
+            occurrence=args.occurrence,
+            tab_id=args.tab,
+        )
+        _print_json(res.model_dump())
+    elif args.command == "comment":
+        res = client.comment(
+            args.doc,
+            quote=args.quote,
+            text=args.text,
+            occurrence=args.occurrence,
+            assignee=args.assignee,
+            tab_id=args.tab,
+        )
+        _print_json(res.model_dump())
+    elif args.command == "reply":
+        res = client.reply(
+            args.doc,
+            comment_id=args.comment_id,
+            text=args.text,
+            resolve=args.resolve,
+            reopen=args.reopen,
+            assignee=args.assignee,
+        )
+        _print_json(res.model_dump())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,227 @@
+"""Stdio MCP server exposing nn-gdocs tools pinned to NN_GDOCS_ACCOUNT.
+
+Configure each agent (Antigravity, Claude Code, Codex) with its own
+``NN_GDOCS_ACCOUNT`` environment variable (e.g. ``agy``, ``claude``, ``codex``)
+so every suggestion, comment, and edit is attributed to that agent's Gmail.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from nn_gdocs.client import GoogleDocsClient
+
+mcp = MCPServer("nn-gdocs")
+
+
+def _client() -> GoogleDocsClient:
+    return GoogleDocsClient(account=os.environ.get("NN_GDOCS_ACCOUNT"))
+
+
+def _folder(folder_id_or_url: str | None) -> str | None:
+    return folder_id_or_url or os.environ.get("NN_GDOCS_DEFAULT_FOLDER")
+
+
+@mcp.tool()
+def gdocs_whoami() -> dict[str, Any]:
+    """Return the agent handle and Google email currently active for this MCP server."""
+    return _client().whoami()
+
+
+@mcp.tool()
+def gdocs_list_folder(folder_id_or_url: str | None = None) -> list[dict[str, Any]]:
+    """List Google Docs and files in the shared folder (defaults to NN_GDOCS_DEFAULT_FOLDER)."""
+    folder = _folder(folder_id_or_url)
+    if not folder:
+        raise ValueError("Provide folder_id_or_url or set NN_GDOCS_DEFAULT_FOLDER.")
+    return _client().list_folder(folder)
+
+
+@mcp.tool()
+def gdocs_read(doc_id_or_url: str, tab_id: str | None = None) -> dict[str, Any]:
+    """Read a Google Doc including text, clickable links, inline suggestions, and comments."""
+    return _client().read_doc(doc_id_or_url, tab_id=tab_id)
+
+
+@mcp.tool()
+def gdocs_export_md(
+    doc_id_or_url: str,
+    output_path: str | None = None,
+) -> dict[str, Any]:
+    """Export a Google Doc directly to Markdown (returns text, or writes to output_path if given)."""
+    return _client().export_markdown(doc_id_or_url, output_path=output_path)
+
+
+@mcp.tool()
+def gdocs_create(
+    title: str,
+    markdown: str | None = None,
+    folder_id_or_url: str | None = None,
+) -> dict[str, Any]:
+    """Create a new Google Doc in the shared folder (optionally populated from Markdown with links/tables)."""
+    return _client().create_doc(
+        title,
+        folder_id_or_url=_folder(folder_id_or_url),
+        markdown=markdown,
+    )
+
+
+@mcp.tool()
+def gdocs_suggest_replace(
+    doc_id_or_url: str,
+    find: str,
+    replace: str,
+    occurrence: int = 1,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Submit a native green-bracket Suggested Edit replacing ``find`` with ``replace``."""
+    return _client().replace_text(
+        doc_id_or_url,
+        find=find,
+        replace=replace,
+        write_mode="SUGGEST",
+        occurrence=occurrence,
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_suggest_insert(
+    doc_id_or_url: str,
+    after: str,
+    text: str,
+    occurrence: int = 1,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Submit a native green-bracket Suggested Insertion immediately after ``after``."""
+    return _client().insert_after(
+        doc_id_or_url,
+        after=after,
+        text=text,
+        write_mode="SUGGEST",
+        occurrence=occurrence,
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_edit_replace(
+    doc_id_or_url: str,
+    find: str,
+    replace: str,
+    occurrence: int = 1,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Directly replace live text (writeMode=EDIT). Use only when asked to edit directly."""
+    return _client().replace_text(
+        doc_id_or_url,
+        find=find,
+        replace=replace,
+        write_mode="EDIT",
+        occurrence=occurrence,
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_edit_insert(
+    doc_id_or_url: str,
+    after: str,
+    text: str,
+    occurrence: int = 1,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Directly insert live text after ``after`` (writeMode=EDIT). Use only when asked to edit directly."""
+    return _client().insert_after(
+        doc_id_or_url,
+        after=after,
+        text=text,
+        write_mode="EDIT",
+        occurrence=occurrence,
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_edit_append(
+    doc_id_or_url: str,
+    text: str,
+    as_suggestion: bool = False,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Append text to the end of a doc/tab (live edit by default, or Suggested Edit if as_suggestion=True)."""
+    return _client().append_text(
+        doc_id_or_url,
+        text=text,
+        write_mode="SUGGEST" if as_suggestion else "EDIT",
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_edit_link(
+    doc_id_or_url: str,
+    text: str,
+    url: str,
+    occurrence: int = 1,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Make an existing text span in the doc a clickable hyperlink."""
+    return _client().link_text(
+        doc_id_or_url,
+        text=text,
+        url=url,
+        occurrence=occurrence,
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_comment(
+    doc_id_or_url: str,
+    quote: str,
+    text: str,
+    occurrence: int = 1,
+    assignee: str | None = None,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Add a native inline comment anchored to the exact highlighted ``quote`` text."""
+    return _client().comment(
+        doc_id_or_url,
+        quote=quote,
+        text=text,
+        occurrence=occurrence,
+        assignee=assignee,
+        tab_id=tab_id,
+    ).model_dump()
+
+
+@mcp.tool()
+def gdocs_reply(
+    doc_id_or_url: str,
+    comment_id: str,
+    text: str,
+    resolve: bool = False,
+    reopen: bool = False,
+    assignee: str | None = None,
+) -> dict[str, Any]:
+    """Reply to (and optionally resolve/reopen) an existing comment or suggestion thread."""
+    return _client().reply(
+        doc_id_or_url,
+        comment_id=comment_id,
+        text=text,
+        resolve=resolve,
+        reopen=reopen,
+        assignee=assignee,
+    ).model_dump()
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
