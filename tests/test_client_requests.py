@@ -213,6 +213,10 @@ def test_url_tab_targeting_revision_control_and_zero_posts_on_rejected_match() -
             "https://docs.google.com/document/d/doc_tabs/edit?tab=t.deleted", text="nope"
         )
 
+    # Explicitly empty --tab "" must fail with zero POSTs even when URL has ?tab=t.nested
+    with pytest.raises(ValueError, match="Tab selector must not be empty"):
+        stale_client.append_text(nested_url, text="nope", tab_id="")
+
 
 def test_partial_comment_failure_raises_with_reread_warning() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
@@ -303,6 +307,27 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
     ok = mcp_server.gdocs_export_md("doc_abc", output_path="already.md", overwrite=True)
     assert ok["output_path"] == str(existing.resolve())
     assert existing.read_text(encoding="utf-8").startswith("# Title")
+    assert (existing.stat().st_mode & 0o777) == 0o600
+
+    # New export with overwrite=False creates 0600 file and leaves no temp artifacts
+    fresh = export_root / "fresh.md"
+    mcp_server.gdocs_export_md("doc_abc", output_path="fresh.md", overwrite=False)
+    assert (fresh.stat().st_mode & 0o777) == 0o600
+    assert list(export_root.glob("*.tmp")) == []
+
+    # Non-POSIX (no dir_fd) fails cleanly BEFORE fetching the document
+    monkeypatch.setattr("nn_gdocs.client._supports_safe_dir_fd", lambda: False)
+    fetch_called = False
+
+    def fail_if_fetched(_req: httpx.Request) -> httpx.Response:
+        nonlocal fetch_called
+        fetch_called = True
+        return httpx.Response(200, text="should not run")
+
+    monkeypatch.setattr(mcp_server, "_client", lambda: _make_mock_client(fail_if_fetched))
+    with pytest.raises(RuntimeError, match="POSIX dir_fd"):
+        mcp_server.gdocs_export_md("doc_abc", output_path="win.md")
+    assert fetch_called is False
 
 
 def test_client_context_manager_closes_only_owned_http_client() -> None:

@@ -159,6 +159,28 @@ def test_load_credentials_missing_refresh_and_malformed_json(
     with pytest.raises(RuntimeError, match="Retry the command"):
         auth.load_credentials("retry_acct", force_refresh=True)
 
+    # Expiry-triggered refresh (force_refresh=False) that wipes refresh_token must NOT overwrite file
+    auto_file = _write_token_file(cfg, "auto_wipe", _valid_token_payload(expired=True))
+    original_bytes = auto_file.read_bytes()
+
+    def wipe_refresh_token(self, _req) -> None:
+        self.token = "NEW_TEMP_TOKEN"
+        self._refresh_token = ""
+        self.expiry = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)).replace(tzinfo=None)
+
+    monkeypatch.setattr(auth.Credentials, "refresh", wipe_refresh_token)
+    with pytest.raises(RuntimeError, match="refresh_token"):
+        auth.load_credentials("auto_wipe", force_refresh=False)
+    assert auto_file.read_bytes() == original_bytes
+
+    # Handles ending in .tmp or .lock remain valid and loadable
+    _write_token_file(cfg, "review.tmp", _valid_token_payload(expired=False))
+    _write_token_file(cfg, "review.lock", _valid_token_payload(expired=False))
+    assert "review.tmp" in auth.list_accounts()
+    assert "review.lock" in auth.list_accounts()
+    assert auth.load_credentials("review.tmp").token == "FIXTURE_ACCESS_SECRET"
+    assert auth.load_credentials("review.lock").token == "FIXTURE_ACCESS_SECRET"
+
 
 def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

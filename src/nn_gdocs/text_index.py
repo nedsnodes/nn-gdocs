@@ -50,10 +50,12 @@ def select_tab(
     disabled so a stale tab ID never routes edits to a surviving tab with the
     same title. Ambiguous titles raise ``ValueError``.
     """
+    if tab_id is not None and not tab_id.strip():
+        raise ValueError("Tab selector must not be empty.")
     tabs = doc.get("tabs")
     if tabs:
         flat_tabs = _flatten_tabs(tabs)
-        if tab_id:
+        if tab_id is not None:
             for tab in flat_tabs:
                 props = tab.get("tabProperties", {})
                 if props.get("tabId") == tab_id:
@@ -306,6 +308,8 @@ def _render_paragraph_runs(
     elements: list[dict[str, Any]],
     links: list[dict[str, str]],
     suggestions: list[dict[str, Any]],
+    *,
+    inherited_deletion_ids: list[str] | None = None,
 ) -> str:
     parts: list[str] = []
     for pe in elements:
@@ -314,7 +318,7 @@ def _render_paragraph_runs(
             continue
         txt = tr.get("content", "")
         ins_ids = tr.get("suggestedInsertionIds") or []
-        del_ids = tr.get("suggestedDeletionIds") or []
+        del_ids = tr.get("suggestedDeletionIds") or inherited_deletion_ids or []
         link_url = tr.get("textStyle", {}).get("link", {}).get("url")
         if link_url and txt.strip():
             links.append({"text": txt.strip(), "url": link_url})
@@ -341,12 +345,14 @@ def _render_structural_content(
     suggestions: list[dict[str, Any]],
     *,
     inline: bool = False,
+    inherited_deletion_ids: list[str] | None = None,
 ) -> list[str]:
     """Recursively render paragraphs and tables (including nested tables inside cells)."""
     lines: list[str] = []
     for structural in content:
         if "paragraph" in structural:
             p = structural["paragraph"]
+            p_del_ids = p.get("suggestedDeletionIds") or inherited_deletion_ids
             prefix = ""
             if not inline:
                 style = p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
@@ -357,19 +363,29 @@ def _render_structural_content(
                     "HEADING_3": "### ",
                     "HEADING_4": "#### ",
                 }.get(style, "")
-            rendered = _render_paragraph_runs(p.get("elements", []), links, suggestions)
+            rendered = _render_paragraph_runs(
+                p.get("elements", []), links, suggestions, inherited_deletion_ids=p_del_ids
+            )
             if inline:
                 if rendered:
                     lines.append(rendered)
             else:
                 lines.append(f"{prefix}{rendered}" if rendered else "")
         elif "table" in structural:
-            rows = structural["table"].get("tableRows", [])
+            table = structural["table"]
+            t_del_ids = table.get("suggestedDeletionIds") or inherited_deletion_ids
+            rows = table.get("tableRows", [])
             for r_idx, row in enumerate(rows):
+                r_del_ids = row.get("suggestedDeletionIds") or t_del_ids
                 cells_txt: list[str] = []
                 for cell in row.get("tableCells", []):
+                    c_del_ids = cell.get("suggestedDeletionIds") or r_del_ids
                     cell_parts = _render_structural_content(
-                        cell.get("content", []), links, suggestions, inline=True
+                        cell.get("content", []),
+                        links,
+                        suggestions,
+                        inline=True,
+                        inherited_deletion_ids=c_del_ids,
                     )
                     cells_txt.append(" ".join(cell_parts).strip().replace("\n", " "))
                 if inline:
@@ -379,12 +395,15 @@ def _render_structural_content(
                     if r_idx == 0:
                         lines.append("| " + " | ".join("---" for _ in cells_txt) + " |")
         elif "tableOfContents" in structural:
+            toc = structural["tableOfContents"]
+            toc_del_ids = toc.get("suggestedDeletionIds") or inherited_deletion_ids
             lines.extend(
                 _render_structural_content(
-                    structural["tableOfContents"].get("content", []),
+                    toc.get("content", []),
                     links,
                     suggestions,
                     inline=inline,
+                    inherited_deletion_ids=toc_del_ids,
                 )
             )
     return lines

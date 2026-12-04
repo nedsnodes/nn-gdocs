@@ -75,7 +75,6 @@ def _validate_account_name(account: str) -> str:
         or cleaned in (".", "..")
         or not _SAFE_ACCOUNT_RE.match(cleaned)
         or ".." in cleaned
-        or cleaned.endswith((".lock", ".tmp"))
     ):
         raise ValueError(
             f"Invalid account name {account!r}; use letters, digits, '.', '_', '-', or '@'."
@@ -292,7 +291,7 @@ def load_credentials(
                 ) from exc
             refreshed = True
 
-        if not creds.valid or (force_refresh and not creds.refresh_token):
+        if not creds.valid or ((force_refresh or refreshed) and not creds.refresh_token):
             raise RuntimeError(
                 f"Credentials for account {acct!r} at {path} are invalid or missing a usable "
                 f"refresh_token after refresh. Re-authenticate with: nn-gdocs auth login {acct}"

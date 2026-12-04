@@ -280,7 +280,22 @@ def build_link_requests(
     }
 
 
+def _supports_safe_dir_fd() -> bool:
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.link in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+    )
+
+
 def _validate_contained_relative_parts(output_path: str | Path, allowed_dir: str | Path) -> tuple[Path, tuple[str, ...]]:
+    if not _supports_safe_dir_fd():
+        raise RuntimeError(
+            "Contained MCP file export requires POSIX dir_fd support (not available on this OS). "
+            "Omit output_path to return Markdown inline instead."
+        )
     root = Path(allowed_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Configured export directory does not exist: {root}")
@@ -304,7 +319,7 @@ def _write_contained_file(
     *,
     overwrite: bool,
 ) -> Path:
-    """Safely write ``content`` inside ``root`` using dir_fd + O_NOFOLLOW + O_EXCL/atomic replace."""
+    """Safely write ``content`` inside ``root`` via dir_fd + O_NOFOLLOW + 0600 temp-file staging."""
     dir_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         dir_flags |= os.O_DIRECTORY
@@ -315,7 +330,7 @@ def _write_contained_file(
     try:
         for segment in rel_parts[:-1]:
             try:
-                os.mkdir(segment, 0o755, dir_fd=current_fd)
+                os.mkdir(segment, 0o700, dir_fd=current_fd)
             except FileExistsError:
                 pass
             next_fd = os.open(segment, dir_flags, dir_fd=current_fd)
@@ -324,37 +339,37 @@ def _write_contained_file(
 
         filename = rel_parts[-1]
         data = content.encode()
-        base_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        tmp_name = f".{filename}.{uuid.uuid4().hex}.tmp"
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
-            base_flags |= os.O_NOFOLLOW
+            tmp_flags |= os.O_NOFOLLOW
 
-        if not overwrite:
-            try:
-                out_fd = os.open(filename, base_flags, 0o644, dir_fd=current_fd)
-            except FileExistsError as exc:
-                raise FileExistsError(
-                    f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
-                    "Pass overwrite=True to replace it."
-                ) from exc
-            with os.fdopen(out_fd, "wb") as fh:
+        tmp_fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=current_fd)
+        try:
+            with os.fdopen(tmp_fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-        else:
-            tmp_name = f".{filename}.{uuid.uuid4().hex}.tmp"
-            tmp_fd = os.open(tmp_name, base_flags, 0o644, dir_fd=current_fd)
-            try:
-                with os.fdopen(tmp_fd, "wb") as fh:
-                    fh.write(data)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
-            except Exception:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), 0o600)
+
+            if not overwrite:
                 try:
-                    os.unlink(tmp_name, dir_fd=current_fd)
-                except OSError:
-                    pass
-                raise
+                    os.link(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
+                except FileExistsError as exc:
+                    raise FileExistsError(
+                        f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
+                        "Pass overwrite=True to replace it."
+                    ) from exc
+                os.unlink(tmp_name, dir_fd=current_fd)
+            else:
+                os.replace(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=current_fd)
+            except OSError:
+                pass
+            raise
     finally:
         os.close(current_fd)
 
@@ -409,6 +424,8 @@ class GoogleDocsClient:
     ) -> tuple[str, str | None, bool]:
         doc_id, url_tab = extract_doc_and_tab(doc_id_or_url)
         if tab_id is not None:
+            if not tab_id.strip():
+                raise ValueError("Tab selector must not be empty.")
             return doc_id, tab_id, False
         if url_tab is not None:
             return doc_id, url_tab, True

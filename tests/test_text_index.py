@@ -234,6 +234,47 @@ def test_render_document_markdown_recurses_nested_tables() -> None:
     assert rendered["links"] == [{"text": "NestedLink", "url": "https://nested.example"}]
 
 
+def test_deleted_table_of_contents_is_marked_in_read_and_skipped_in_find() -> None:
+    doc = {
+        "documentId": "doc_toc",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 10,
+                    "tableOfContents": {
+                        "suggestedDeletionIds": ["sug.toc"],
+                        "content": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 8,
+                                "paragraph": {
+                                    "elements": [
+                                        {"startIndex": 1, "endIndex": 8, "textRun": {"content": "Budget\n"}}
+                                    ]
+                                },
+                            }
+                        ],
+                    },
+                },
+                {
+                    "startIndex": 10,
+                    "endIndex": 18,
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 10, "endIndex": 17, "textRun": {"content": "Budget\n"}}
+                        ]
+                    },
+                },
+            ]
+        },
+    }
+    rendered = render_document_markdown(doc)
+    assert "[-SUGGESTED_DEL:Budget\n]" in rendered["text"]
+    rng = find_text_range(doc, "Budget", occurrence=1)
+    assert (rng.start_index, rng.end_index) == (10, 16)
+
+
 def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
     doc = {
         "documentId": "doc_gap",
