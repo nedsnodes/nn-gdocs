@@ -100,6 +100,25 @@ enabled = true
 [mcp_servers.nn-gdocs.env]
 NN_GDOCS_ACCOUNT = "codex"
 NN_GDOCS_DEFAULT_FOLDER = "<YOUR_SHARED_FOLDER_ID>"
+
+# Required for headless `codex exec` (`approval = "never"`). Approve only the
+# non-destructive read/comment/suggest tools so direct live edits stay gated:
+[mcp_servers.nn-gdocs.tools.gdocs_whoami]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_list_folder]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_read]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_export_md]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_comment]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_reply]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_suggest_replace]
+approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_suggest_insert]
+approval_mode = "approve"
 ```
 
 ---

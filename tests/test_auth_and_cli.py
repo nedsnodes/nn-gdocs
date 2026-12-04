@@ -181,6 +181,72 @@ def test_load_credentials_missing_refresh_and_malformed_json(
     assert auth.load_credentials("review.tmp").token == "FIXTURE_ACCESS_SECRET"
     assert auth.load_credentials("review.lock").token == "FIXTURE_ACCESS_SECRET"
 
+    # macOS AppleDouble dotfiles (._*.json) and .json subdirectories are ignored by list_accounts()
+    (cfg / "tokens" / "._agy.json").write_bytes(b"\x00\x05\x16\x07\xff\xfe")
+    (cfg / "tokens" / "dir.json").mkdir()
+    listed = auth.list_accounts()
+    assert "._agy" not in listed
+    assert "dir" not in listed
+    with pytest.raises(ValueError, match="Invalid account name"):
+        auth.token_path("._agy")
+
+    # Uppercase handles are rejected explicitly so mixed-case configs cannot silently switch accounts
+    with pytest.raises(ValueError, match="Invalid account name"):
+        auth.resolve_account("Codex")
+
+    # Refresh-only authorized_user token (missing token & expiry) refreshes cleanly on normal load
+    refresh_only = {
+        "refresh_token": "FIXTURE_REFRESH_SECRET",
+        "client_id": "fixture-client-id",
+        "client_secret": "FIXTURE_CLIENT_SECRET",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "scopes": list(auth.SCOPES),
+    }
+    _write_token_file(cfg, "refresh_only", refresh_only)
+
+    def populate_token(self, _req) -> None:
+        self.token = "MINTED_ON_DEMAND"
+        self.expiry = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)).replace(tzinfo=None)
+
+    monkeypatch.setattr(auth.Credentials, "refresh", populate_token)
+    assert auth.load_credentials("refresh_only", force_refresh=False).token == "MINTED_ON_DEMAND"
+
+    # Non-UTF-8 token file produces clean RuntimeError instead of UnicodeDecodeError
+    (cfg / "tokens" / "binary_bad.json").write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(RuntimeError, match="malformed JSON"):
+        auth.load_credentials("binary_bad")
+
+
+def test_login_rejects_partial_oauth_scope_grant_without_overwriting_existing_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "client_secret.json").write_text('{"installed":{}}', encoding="utf-8")
+    existing = _write_token_file(cfg, "agy", {"keep": "working"})
+    original_bytes = existing.read_bytes()
+
+    partial_creds = auth.Credentials(
+        token="PARTIAL_ACCESS",
+        refresh_token="PARTIAL_REFRESH",
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id="cid",
+        client_secret="csec",
+        scopes=list(auth.SCOPES),
+        granted_scopes=[auth.SCOPES[0], auth.SCOPES[2]],  # Missing Drive scope in granted_scopes!
+        expiry=(dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)).replace(tzinfo=None),
+    )
+
+    class FakeFlow:
+        def run_local_server(self, **_kwargs):
+            return partial_creds
+
+    monkeypatch.setattr(auth.InstalledAppFlow, "from_client_secrets_file", lambda *_a, **_kw: FakeFlow())
+    with pytest.raises(RuntimeError, match="did not grant all required scopes"):
+        auth.login("agy", open_browser=False)
+    assert existing.read_bytes() == original_bytes
+
 
 def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

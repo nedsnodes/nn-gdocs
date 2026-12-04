@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -52,22 +53,37 @@ _ALLOWLISTED_API_REASONS: set[str] = {
     "insufficientFilePermissions",
     "authError",
     "invalid",
+    "badRequest",
     "failedPrecondition",
+    "exportSizeLimitExceeded",
+    "fileNotExportable",
+    "userRateLimitExceeded",
+    "dailyLimitExceeded",
+    "storageQuotaExceeded",
 }
 
 WriteMode = Literal["EDIT", "SUGGEST"]
 
 
 def extract_doc_and_tab(doc_id_or_url: str) -> tuple[str, str | None]:
-    """Extract ``(doc_id, tab_id_from_url)`` from either a bare ID or a Google Docs URL."""
+    """Extract and validate ``(doc_id, tab_id_from_url)`` from a bare ID or Google Docs URL."""
     raw = doc_id_or_url.strip()
     m = _DOC_URL_RE.search(raw)
     if not m:
+        if not _SAFE_DRIVE_ID_RE.match(raw):
+            raise ValueError(f"Invalid Google Doc ID or URL: {doc_id_or_url!r}")
         return raw, None
     doc_id = m.group(1)
+    if not _SAFE_DRIVE_ID_RE.match(doc_id):
+        raise ValueError(f"Invalid Google Doc ID or URL: {doc_id_or_url!r}")
     parsed = urlparse(raw)
-    tab_vals = parse_qs(parsed.query).get("tab")
-    url_tab = tab_vals[0] if tab_vals and tab_vals[0] else None
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    url_tab: str | None = None
+    if "tab" in qs:
+        raw_tab = qs["tab"][0]
+        if not raw_tab.strip():
+            raise ValueError("Tab selector in URL must not be empty.")
+        url_tab = raw_tab
     return doc_id, url_tab
 
 
@@ -175,6 +191,8 @@ def build_insert_after_requests(
     required_revision_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a batchUpdate payload inserting ``text`` immediately after ``anchor``."""
+    if not text:
+        raise ValueError("Inserted text must not be empty.")
     _validate_not_protected_boundary(anchor, operation="insert after")
     loc: dict[str, Any] = {"index": anchor.end_index}
     if anchor.tab_id:
@@ -195,6 +213,8 @@ def build_append_requests(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a batchUpdate payload appending ``text`` via endOfSegmentLocation."""
+    if not text:
+        raise ValueError("Appended text must not be empty.")
     end_loc: dict[str, Any] = {}
     if tab_id:
         end_loc["tabId"] = tab_id
@@ -212,6 +232,8 @@ def build_insert_comment_requests(
     required_revision_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a native Google Docs API v1 InsertCommentRequest payload."""
+    if not content:
+        raise ValueError("Comment text must not be empty.")
     req: dict[str, Any] = {
         "content": content,
         "range": anchor.to_api_range(),
@@ -281,6 +303,8 @@ def build_link_requests(
 
 
 def _supports_safe_dir_fd() -> bool:
+    # Note: CPython omits `os.replace` from `os.supports_dir_fd` on macOS even though
+    # `os.replace(..., src_dir_fd=..., dst_dir_fd=...)` works via POSIX `renameat`.
     return (
         os.name == "posix"
         and os.open in os.supports_dir_fd
@@ -361,7 +385,39 @@ def _write_contained_file(
                         f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
                         "Pass overwrite=True to replace it."
                     ) from exc
-                os.unlink(tmp_name, dir_fd=current_fd)
+                except OSError as exc:
+                    # SMB/CIFS/exFAT/FUSE mounts often reject linkat(); fall back to atomic O_EXCL + O_NOFOLLOW.
+                    if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM, errno.EINVAL):
+                        raise
+                    os.unlink(tmp_name, dir_fd=current_fd)
+                    try:
+                        direct_fd = os.open(filename, tmp_flags, 0o600, dir_fd=current_fd)
+                    except FileExistsError as exists_exc:
+                        raise FileExistsError(
+                            f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
+                            "Pass overwrite=True to replace it."
+                        ) from exists_exc
+                    direct_stat = os.fstat(direct_fd)
+                    try:
+                        with os.fdopen(direct_fd, "wb") as direct_fh:
+                            direct_fh.write(data)
+                            direct_fh.flush()
+                            os.fsync(direct_fh.fileno())
+                            if hasattr(os, "fchmod"):
+                                os.fchmod(direct_fh.fileno(), 0o600)
+                    except Exception:
+                        try:
+                            cur_stat = os.lstat(filename, dir_fd=current_fd)
+                            if (
+                                cur_stat.st_dev == direct_stat.st_dev
+                                and cur_stat.st_ino == direct_stat.st_ino
+                            ):
+                                os.unlink(filename, dir_fd=current_fd)
+                        except OSError:
+                            pass
+                        raise
+                else:
+                    os.unlink(tmp_name, dir_fd=current_fd)
             else:
                 os.replace(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
         except Exception:
@@ -463,12 +519,34 @@ class GoogleDocsClient:
             else:
                 dest = Path(output_path).expanduser()
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                data = markdown.encode("utf-8")
                 if not overwrite:
-                    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        fh.write(markdown)
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(dest, flags, 0o600)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                        fh.flush()
+                        os.fsync(fh.fileno())
                 else:
-                    dest.write_text(markdown, encoding="utf-8")
+                    tmp_dest = dest.parent / f".nn-gdocs-{uuid.uuid4().hex}.tmp"
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(tmp_dest, flags, 0o600)
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(data)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(tmp_dest, dest)
+                    except Exception:
+                        try:
+                            tmp_dest.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
                 written = dest
             result["output_path"] = str(written)
         else:
@@ -584,7 +662,16 @@ class GoogleDocsClient:
     def batch_update(self, doc_id_or_url: str, payload: dict[str, Any]) -> WriteResult:
         """Send a raw documents.batchUpdate payload and fail loudly on partial comment/suggestion errors."""
         doc_id = extract_doc_id(doc_id_or_url)
-        write_mode = payload.get("writeControl", {}).get("writeMode", "EDIT")
+        req_wc = payload.get("writeControl")
+        if isinstance(req_wc, dict) and req_wc.get("writeMode"):
+            write_mode = str(req_wc["writeMode"])
+        elif all(
+            isinstance(r, dict) and ("insertComment" in r or "addCommentReply" in r)
+            for r in (payload.get("requests") or [])
+        ) and (payload.get("requests") or []):
+            write_mode = "COMMENT"
+        else:
+            write_mode = "EDIT"
         resp = self._request(
             "POST",
             f"{DOCS_API}/{doc_id}:batchUpdate",
@@ -602,11 +689,13 @@ class GoogleDocsClient:
                 f"Google Docs batchUpdate on {doc_id} returned partial failure "
                 f"(commentUpdateState={comment_state}).{extra}"
             )
+        resp_wc = resp.get("writeControl")
+        rev_id = resp_wc.get("requiredRevisionId") if isinstance(resp_wc, dict) else None
         return WriteResult(
             document_id=doc_id,
             url=doc_url(doc_id),
             write_mode=write_mode,
-            revision_id=resp.get("writeControl", {}).get("requiredRevisionId"),
+            revision_id=rev_id,
             comment_update_state=comment_state,
             replies=resp.get("replies", []),
         )
@@ -625,7 +714,12 @@ class GoogleDocsClient:
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         target = find_text_range(
-            raw, find, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+            raw,
+            find,
+            occurrence=occurrence,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            skip_suggested_insertions=(write_mode == "EDIT"),
         )
         payload = build_replace_requests(
             target,
@@ -649,7 +743,12 @@ class GoogleDocsClient:
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         anchor = find_text_range(
-            raw, after, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+            raw,
+            after,
+            occurrence=occurrence,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            skip_suggested_insertions=(write_mode == "EDIT"),
         )
         payload = build_insert_after_requests(
             anchor,
@@ -687,7 +786,12 @@ class GoogleDocsClient:
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         target = find_text_range(
-            raw, text, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+            raw,
+            text,
+            occurrence=occurrence,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            skip_suggested_insertions=True,
         )
         payload = build_link_requests(target, url, required_revision_id=raw.get("revisionId"))
         return self.batch_update(doc_id, payload)
