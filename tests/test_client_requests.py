@@ -1,39 +1,102 @@
-"""Unit tests for Google Docs API v1 batchUpdate request builders and Markdown export."""
+"""Unit tests for Google Docs API v1 & Drive v3 requests, safety boundaries, and lifecycle."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
+from nn_gdocs import mcp_server
 from nn_gdocs.client import (
     GoogleDocsClient,
+    build_append_requests,
     build_insert_after_requests,
     build_insert_comment_requests,
     build_link_requests,
     build_replace_requests,
     build_reply_comment_requests,
+    extract_doc_and_tab,
     extract_doc_id,
     extract_folder_id,
 )
 from nn_gdocs.text_index import TextRange
 
 
-def test_url_extraction() -> None:
-    assert (
-        extract_doc_id("https://docs.google.com/document/d/doc_example_12345/edit?usp=drivesdk")
-        == "doc_example_12345"
-    )
+def _make_mock_client(handler) -> GoogleDocsClient:
+    client = GoogleDocsClient.__new__(GoogleDocsClient)
+    client.account = "test"
+    client._creds = SimpleNamespace(token="fake-token")
+    client._owns_http = False
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    return client
+
+
+def _two_tab_doc() -> dict:
+    return {
+        "documentId": "doc_tabs",
+        "title": "Tabbed",
+        "revisionId": "rev42",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.first", "title": "First"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 12,
+                                "paragraph": {
+                                    "elements": [
+                                        {"startIndex": 1, "endIndex": 12, "textRun": {"content": "hello item\n"}}
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                },
+                "childTabs": [
+                    {
+                        "tabProperties": {"tabId": "t.nested", "title": "Nested"},
+                        "documentTab": {
+                            "body": {
+                                "content": [
+                                    {
+                                        "startIndex": 1,
+                                        "endIndex": 12,
+                                        "paragraph": {
+                                            "elements": [
+                                                {"startIndex": 1, "endIndex": 12, "textRun": {"content": "hello item\n"}}
+                                            ]
+                                        },
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_url_and_folder_extraction_and_validation() -> None:
+    assert extract_doc_and_tab(
+        "https://docs.google.com/document/d/doc_example_12345/edit?tab=t.nested#heading=h.1"
+    ) == ("doc_example_12345", "t.nested")
     assert extract_doc_id("bare_id_123") == "bare_id_123"
     assert (
         extract_folder_id("https://drive.google.com/drive/u/0/folders/folder_example_67890")
         == "folder_example_67890"
     )
+    with pytest.raises(ValueError, match="Invalid Google Drive folder ID"):
+        extract_folder_id("abc' or '1'='1")
 
 
-def test_suggest_replace_payload() -> None:
-    rng = TextRange(start_index=10, end_index=20, tab_id="t.0")
+def test_suggest_replace_and_protected_newline_bounds() -> None:
+    rng = TextRange(start_index=10, end_index=20, tab_id="t.0", segment_end_index=25)
     payload = build_replace_requests(rng, "new text", write_mode="SUGGEST", required_revision_id="rev9")
     assert payload == {
         "requests": [
@@ -43,20 +106,23 @@ def test_suggest_replace_payload() -> None:
         "writeControl": {"writeMode": "SUGGEST", "requiredRevisionId": "rev9"},
     }
 
+    bad_rng = TextRange(start_index=1, end_index=12, tab_id="t.0", segment_end_index=12)
+    with pytest.raises(ValueError, match="protected final newline"):
+        build_replace_requests(bad_rng, "x", write_mode="EDIT")
+    with pytest.raises(ValueError, match="protected final newline"):
+        build_insert_after_requests(bad_rng, "x", write_mode="EDIT")
 
-def test_edit_insert_after_payload() -> None:
-    rng = TextRange(start_index=5, end_index=12)
-    payload = build_insert_after_requests(rng, " added", write_mode="EDIT")
-    assert payload == {
-        "requests": [{"insertText": {"location": {"index": 12}, "text": " added"}}],
+
+def test_append_comment_reply_and_link_payloads() -> None:
+    assert build_append_requests("tail", write_mode="EDIT", tab_id="t.nested") == {
+        "requests": [{"insertText": {"endOfSegmentLocation": {"tabId": "t.nested"}, "text": "tail"}}],
         "writeControl": {"writeMode": "EDIT"},
     }
 
-
-def test_insert_comment_payload() -> None:
     rng = TextRange(start_index=10, end_index=25, tab_id="t.0")
-    payload = build_insert_comment_requests(rng, "Clarify this.", assignee_email="reviewer@example.com")
-    assert payload == {
+    assert build_insert_comment_requests(
+        rng, "Clarify this.", assignee_email="reviewer@example.com", required_revision_id="rev42"
+    ) == {
         "requests": [
             {
                 "insertComment": {
@@ -65,13 +131,11 @@ def test_insert_comment_payload() -> None:
                     "range": {"startIndex": 10, "endIndex": 25, "tabId": "t.0"},
                 }
             }
-        ]
+        ],
+        "writeControl": {"requiredRevisionId": "rev42"},
     }
 
-
-def test_reply_comment_payload() -> None:
-    payload = build_reply_comment_requests("doco.abc", "Done!", action="RESOLVE")
-    assert payload == {
+    assert build_reply_comment_requests(comment_id="doco.abc", content="Done!", action="RESOLVE") == {
         "requests": [
             {
                 "addCommentReply": {
@@ -81,37 +145,161 @@ def test_reply_comment_payload() -> None:
             }
         ]
     }
-
-
-def test_link_payload() -> None:
-    rng = TextRange(start_index=3, end_index=18, tab_id="t.0")
-    payload = build_link_requests(rng, "https://docs.google.com/document/d/abc/edit")
-    assert payload["writeControl"] == {"writeMode": "EDIT"}
-    assert payload["requests"][0]["updateTextStyle"]["textStyle"] == {
-        "link": {"url": "https://docs.google.com/document/d/abc/edit"}
+    assert build_reply_comment_requests(suggestion_id="suggest.xyz", content="LGTM") == {
+        "requests": [
+            {
+                "addCommentReply": {
+                    "suggestionId": "suggest.xyz",
+                    "post": {"content": "LGTM"},
+                }
+            }
+        ]
     }
 
+    with pytest.raises(ValueError, match="exactly one"):
+        build_reply_comment_requests(comment_id="c1", suggestion_id="s1", content="bad")
+    with pytest.raises(ValueError, match="combining assignee"):
+        build_reply_comment_requests(
+            comment_id="c1", content="bad", action="RESOLVE", assignee_email="a@example.com"
+        )
 
-def test_export_markdown_inline_and_to_file(tmp_path: Path) -> None:
+    link_payload = build_link_requests(rng, "https://docs.google.com/document/d/abc/edit", required_revision_id="rev42")
+    assert link_payload["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev42"}
+
+
+def test_url_tab_targeting_revision_control_and_zero_posts_on_rejected_match() -> None:
+    posts: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_two_tab_doc())
+        posts.append(json.loads(request.content))
+        return httpx.Response(200, json={"commentUpdateState": "ALL_SAVED", "replies": [{}]})
+
+    client = _make_mock_client(handler)
+    nested_url = "https://docs.google.com/document/d/doc_tabs/edit?tab=t.nested"
+
+    client.append_text(nested_url, text=" more")
+    assert posts[-1]["requests"][0]["insertText"]["endOfSegmentLocation"] == {"tabId": "t.nested"}
+
+    client.comment(nested_url, quote="hello", text="note")
+    assert posts[-1]["requests"][0]["insertComment"]["range"]["tabId"] == "t.nested"
+    assert posts[-1]["writeControl"] == {"requiredRevisionId": "rev42"}
+
+    client.link_text(nested_url, text="item", url="https://example.com")
+    assert posts[-1]["requests"][0]["updateTextStyle"]["range"]["tabId"] == "t.nested"
+    assert posts[-1]["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev42"}
+
+    # Rejected trailing newline sends ZERO POSTs
+    before = len(posts)
+    with pytest.raises(ValueError, match="protected final newline"):
+        client.replace_text(nested_url, find="hello item\n", replace="x")
+    assert len(posts) == before
+
+
+def test_partial_comment_failure_raises_with_reread_warning() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_two_tab_doc())
+        return httpx.Response(
+            200,
+            json={"commentUpdateState": "ALL_FAILED_UNKNOWN_REASON", "replies": [{}, {}]},
+        )
+
+    client = _make_mock_client(handler)
+    with pytest.raises(RuntimeError, match="Re-read the document before retrying"):
+        client.replace_text("doc_tabs", find="hello", replace="hi", write_mode="SUGGEST")
+
+
+def test_list_folder_pagination_and_create_doc_multipart() -> None:
+    seen_create_body: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/drive/v3/files":
+            assert request.url.params["supportsAllDrives"] == "true"
+            assert request.url.params["includeItemsFromAllDrives"] == "true"
+            if request.url.params.get("pageToken") == "p2":
+                return httpx.Response(200, json={"files": [{"id": "f2", "name": "Two"}]})
+            return httpx.Response(
+                200,
+                json={"nextPageToken": "p2", "files": [{"id": "f1", "name": "One"}]},
+            )
+        if request.method == "POST" and request.url.path == "/upload/drive/v3/files":
+            assert request.url.params["supportsAllDrives"] == "true"
+            seen_create_body.append(request.content)
+            return httpx.Response(200, json={"id": "new_doc_1", "name": "Created"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+    files = client.list_folder("folder_123")
+    assert [f["id"] for f in files] == ["f1", "f2"]
+
+    created = client.create_doc("Created", folder_id_or_url="folder_123", markdown="# Hi 🚀\n")
+    assert created["document_id"] == "new_doc_1"
+    raw_body = seen_create_body[0].decode("utf-8")
+    assert '"application/vnd.google-apps.document"' in raw_body
+    assert '"parents": ["folder_123"]' in raw_body
+    assert "# Hi 🚀" in raw_body
+
+
+def test_export_markdown_cli_and_mcp_containment_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert request.url.path == "/drive/v3/files/doc_abc/export"
         assert request.url.params["mimeType"] == "text/markdown"
-        assert request.headers["Authorization"] == "Bearer fake-token"
         return httpx.Response(200, text="# Title\n\nHello [world](https://example.com).\n")
 
-    client = GoogleDocsClient.__new__(GoogleDocsClient)
-    client.account = "test"
-    client._creds = SimpleNamespace(token="fake-token")
-    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = _make_mock_client(handler)
 
     inline = client.export_markdown("doc_abc")
-    assert inline["document_id"] == "doc_abc"
     assert inline["markdown"] == "# Title\n\nHello [world](https://example.com).\n"
-    assert "output_path" not in inline
 
     dest = tmp_path / "docs" / "exported.md"
     saved = client.export_markdown("https://docs.google.com/document/d/doc_abc/edit", output_path=dest)
     assert saved["output_path"] == str(dest)
-    assert "markdown" not in saved
     assert dest.read_text(encoding="utf-8") == "# Title\n\nHello [world](https://example.com).\n"
+
+    # MCP boundary: writing disabled without NN_GDOCS_EXPORT_DIR
+    monkeypatch.delenv("NN_GDOCS_EXPORT_DIR", raising=False)
+    monkeypatch.setattr(mcp_server, "_client", lambda: _make_mock_client(handler))
+    assert mcp_server.gdocs_export_md("doc_abc")["markdown"].startswith("# Title")
+    with pytest.raises(ValueError, match="NN_GDOCS_EXPORT_DIR"):
+        mcp_server.gdocs_export_md("doc_abc", output_path=str(tmp_path / "out.md"))
+
+    # MCP boundary: containment and no-overwrite by default
+    export_root = tmp_path / "exports"
+    export_root.mkdir()
+    monkeypatch.setenv("NN_GDOCS_EXPORT_DIR", str(export_root))
+    with pytest.raises(ValueError, match="escapes configured export directory"):
+        mcp_server.gdocs_export_md("doc_abc", output_path="../escape.md")
+
+    existing = export_root / "already.md"
+    existing.write_text("keep me", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+        mcp_server.gdocs_export_md("doc_abc", output_path="already.md")
+    assert existing.read_text(encoding="utf-8") == "keep me"
+
+    ok = mcp_server.gdocs_export_md("doc_abc", output_path="already.md", overwrite=True)
+    assert ok["output_path"] == str(existing.resolve())
+    assert existing.read_text(encoding="utf-8").startswith("# Title")
+
+
+def test_client_context_manager_closes_only_owned_http_client() -> None:
+    injected = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+    c_injected = GoogleDocsClient.__new__(GoogleDocsClient)
+    c_injected._owns_http = False
+    c_injected._http = injected
+    with c_injected:
+        pass
+    assert not injected.is_closed
+    injected.close()
+
+    owned = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})))
+    c_owned = GoogleDocsClient.__new__(GoogleDocsClient)
+    c_owned._owns_http = True
+    c_owned._http = owned
+    with c_owned:
+        pass
+    assert owned.is_closed

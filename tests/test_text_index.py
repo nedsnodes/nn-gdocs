@@ -1,4 +1,4 @@
-"""Unit tests for UTF-16 index mapping and document rendering."""
+"""Unit tests for UTF-16 index mapping, contiguity, tab selection, and rendering."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from nn_gdocs.text_index import (
     body_end_index,
     find_text_range,
     render_document_markdown,
+    select_tab,
     utf16_len,
 )
 
@@ -60,6 +61,7 @@ def _sample_tabbed_doc() -> dict:
             }
         ],
         "comments": [{"id": "c1", "content": "check this"}],
+        "suggestions": [{"suggestionId": "sug.1", "status": "OPEN"}],
     }
 
 
@@ -69,14 +71,132 @@ def test_utf16_len_surrogate_pair() -> None:
     assert utf16_len("Hi 🚀") == 5
 
 
-def test_find_text_range_across_runs_emoji_and_deleted_suggestion() -> None:
+def test_find_text_range_contiguous_across_emoji_and_runs() -> None:
     doc = _sample_tabbed_doc()
-    # Spans across "bold" (7..11), skips " old" (11..15), continues into " world" (15..21)
-    rng = find_text_range(doc, "bold world")
-    assert rng.start_index == 7
-    assert rng.end_index == 21
+    rng = find_text_range(doc, "Hi 🚀 bold")
+    assert rng.start_index == 1
+    assert rng.end_index == 11
     assert rng.tab_id == "t.0"
-    assert rng.to_api_range() == {"startIndex": 7, "endIndex": 21, "tabId": "t.0"}
+    assert rng.segment_end_index == 22
+    assert rng.to_api_range() == {"startIndex": 1, "endIndex": 11, "tabId": "t.0"}
+
+
+def test_find_text_range_rejects_match_spanning_pending_deletion() -> None:
+    doc = _sample_tabbed_doc()
+    with pytest.raises(ValueError, match="contiguous"):
+        find_text_range(doc, "bold world")
+
+
+def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
+    doc = {
+        "documentId": "doc_gap",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 12,
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 1, "endIndex": 5, "textRun": {"content": "left"}},
+                            {"startIndex": 5, "endIndex": 6, "inlineObjectElement": {"inlineObjectId": "img1"}},
+                            {"startIndex": 6, "endIndex": 12, "textRun": {"content": "right\n"}},
+                        ]
+                    },
+                },
+                {
+                    "startIndex": 12,
+                    "endIndex": 30,
+                    "table": {
+                        "tableRows": [
+                            {
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 14,
+                                                "endIndex": 18,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"startIndex": 14, "endIndex": 18, "textRun": {"content": "foo\n"}}
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 18,
+                                                "endIndex": 22,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"startIndex": 18, "endIndex": 22, "textRun": {"content": "bar\n"}}
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    },
+                                ]
+                            },
+                            {
+                                "suggestedDeletionIds": ["sug.row"],
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 23,
+                                                "endIndex": 29,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"startIndex": 23, "endIndex": 29, "textRun": {"content": "ghost\n"}}
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                },
+            ]
+        },
+    }
+    with pytest.raises(ValueError, match="contiguous"):
+        find_text_range(doc, "leftright")
+    with pytest.raises(ValueError, match="contiguous"):
+        find_text_range(doc, "foo\nbar")
+    with pytest.raises(ValueError, match="not found"):
+        find_text_range(doc, "ghost")
+
+    cell_match = find_text_range(doc, "foo")
+    assert (cell_match.start_index, cell_match.end_index, cell_match.segment_end_index) == (14, 17, 18)
+
+
+def test_select_tab_id_precedence_nested_and_ambiguous_titles() -> None:
+    doc = {
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.first", "title": "t.second"},
+                "documentTab": {"body": {"content": []}},
+                "childTabs": [
+                    {
+                        "tabProperties": {"tabId": "t.second", "title": "Shared"},
+                        "documentTab": {"body": {"content": []}},
+                    }
+                ],
+            },
+            {
+                "tabProperties": {"tabId": "t.third", "title": "Shared"},
+                "documentTab": {"body": {"content": []}},
+            },
+        ]
+    }
+    _, resolved = select_tab(doc, tab_id="t.second")
+    assert resolved == "t.second"
+
+    with pytest.raises(ValueError, match="Ambiguous tab title"):
+        select_tab(doc, tab_id="Shared")
 
 
 def test_find_text_range_not_found() -> None:
@@ -92,9 +212,55 @@ def test_body_end_index() -> None:
     assert tab_id == "t.0"
 
 
-def test_render_document_markdown_includes_suggestions_links_comments() -> None:
-    rendered = render_document_markdown(_sample_tabbed_doc())
+def test_render_document_markdown_preserves_table_links_suggestions_and_threads() -> None:
+    doc = _sample_tabbed_doc()
+    doc["tabs"][0]["documentTab"]["body"]["content"].append(
+        {
+            "startIndex": 22,
+            "endIndex": 40,
+            "table": {
+                "tableRows": [
+                    {
+                        "tableCells": [
+                            {
+                                "content": [
+                                    {
+                                        "startIndex": 24,
+                                        "endIndex": 39,
+                                        "paragraph": {
+                                            "elements": [
+                                                {
+                                                    "startIndex": 24,
+                                                    "endIndex": 31,
+                                                    "textRun": {
+                                                        "content": "DocLink",
+                                                        "textStyle": {"link": {"url": "https://docs.example/1"}},
+                                                    },
+                                                },
+                                                {
+                                                    "startIndex": 31,
+                                                    "endIndex": 39,
+                                                    "textRun": {
+                                                        "content": " added\n",
+                                                        "suggestedInsertionIds": ["sug.cell"],
+                                                    },
+                                                },
+                                            ]
+                                        },
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+        }
+    )
+    rendered = render_document_markdown(doc)
     assert "[-SUGGESTED_DEL: old]" in rendered["text"]
-    assert rendered["links"] == [{"text": "world", "url": "https://example.com"}]
-    assert len(rendered["suggestions"]) == 1
+    assert "[DocLink](https://docs.example/1)" in rendered["text"]
+    assert "[+SUGGESTED_INS: added ]" in rendered["text"]
+    assert any(s["ids"] == ["sug.cell"] for s in rendered["suggestions"])
+    assert {"text": "DocLink", "url": "https://docs.example/1"} in rendered["links"]
+    assert rendered["suggestion_threads"] == [{"suggestionId": "sug.1", "status": "OPEN"}]
     assert rendered["comments"] == [{"id": "c1", "content": "check this"}]

@@ -1,0 +1,251 @@
+"""Offline unit tests for OAuth token persistence, refresh errors, and CLI auth status."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import stat
+from pathlib import Path
+
+import httpx
+import pytest
+from google.auth.exceptions import RefreshError, TransportError
+
+from nn_gdocs import auth, cli
+from nn_gdocs import client as client_mod
+
+_FORBIDDEN_SECRET_KEYS = {"refresh_token", "client_secret", "token", "access_token"}
+
+
+def _write_token_file(
+    cfg_dir: Path,
+    account: str,
+    payload: dict | str,
+    *,
+    mode: int = 0o600,
+) -> Path:
+    tdir = cfg_dir / "tokens"
+    tdir.mkdir(parents=True, exist_ok=True)
+    p = tdir / f"{account}.json"
+    if isinstance(payload, str):
+        p.write_text(payload, encoding="utf-8")
+    else:
+        p.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(p, mode)
+    return p
+
+
+def _valid_token_payload(*, expired: bool = False, refresh_token: str | None = "FIXTURE_REFRESH_SECRET") -> dict:
+    expiry = (
+        dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+        if expired
+        else dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+    )
+    data = {
+        "token": "FIXTURE_ACCESS_SECRET",
+        "client_id": "fixture-client-id",
+        "client_secret": "FIXTURE_CLIENT_SECRET",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "scopes": list(auth.SCOPES),
+        "expiry": expiry.replace(tzinfo=None).isoformat() + "Z",
+    }
+    if refresh_token is not None:
+        data["refresh_token"] = refresh_token
+    return data
+
+
+def _collect_keys(obj: object) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            keys.add(str(k))
+            keys.update(_collect_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            keys.update(_collect_keys(item))
+    return keys
+
+
+def test_load_credentials_refresh_errors_and_atomic_tightening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+
+    # Pre-existing loose 0644 token file should be tightened to 0600 on refresh
+    tok_file = _write_token_file(cfg, "agy", _valid_token_payload(expired=True), mode=0o644)
+
+    def fake_refresh(self, _req) -> None:
+        self.token = "NEW_ACCESS_TOKEN"
+        self.expiry = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)).replace(tzinfo=None)
+
+    monkeypatch.setattr(auth.Credentials, "refresh", fake_refresh)
+    creds = auth.load_credentials("agy")
+    assert creds.token == "NEW_ACCESS_TOKEN"
+    assert stat.S_IMODE(tok_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o700
+    assert stat.S_IMODE((cfg / "tokens").stat().st_mode) == 0o700
+
+    # Valid (non-expired) token still refreshes when force_refresh=True
+    refresh_calls = 0
+
+    def counting_refresh(self, _req) -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        self.token = "FORCED_ACCESS_TOKEN"
+
+    monkeypatch.setattr(auth.Credentials, "refresh", counting_refresh)
+    creds2 = auth.load_credentials("agy", force_refresh=True)
+    assert refresh_calls == 1
+    assert creds2.token == "FORCED_ACCESS_TOKEN"
+
+    # RefreshError -> actionable RuntimeError mentioning invalid_grant & recovery command
+    def fail_refresh(_self, _req) -> None:
+        raise RefreshError("invalid_grant: Token has been expired or revoked. FIXTURE_CLIENT_SECRET")
+
+    monkeypatch.setattr(auth.Credentials, "refresh", fail_refresh)
+    with pytest.raises(RuntimeError) as exc_info:
+        auth.load_credentials("agy", force_refresh=True)
+    msg = str(exc_info.value)
+    assert "agy" in msg
+    assert "invalid_grant" in msg
+    assert "nn-gdocs auth login agy" in msg
+    assert "FIXTURE_CLIENT_SECRET" not in msg
+
+    # TransportError -> retry guidance
+    def fail_transport(_self, _req) -> None:
+        raise TransportError("DNS failure")
+
+    monkeypatch.setattr(auth.Credentials, "refresh", fail_transport)
+    with pytest.raises(RuntimeError, match="retry"):
+        auth.load_credentials("agy", force_refresh=True)
+
+
+def test_load_credentials_missing_refresh_and_malformed_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+
+    # Missing refresh_token key fails during from_authorized_user_info
+    _write_token_file(cfg, "no_key", _valid_token_payload(refresh_token=None))
+    with pytest.raises(RuntimeError, match="nn-gdocs auth login no_key"):
+        auth.load_credentials("no_key", force_refresh=True)
+
+    # Empty refresh_token string
+    _write_token_file(cfg, "empty_rt", _valid_token_payload(refresh_token=""))
+    with pytest.raises(RuntimeError, match="nn-gdocs auth login empty_rt"):
+        auth.load_credentials("empty_rt", force_refresh=True)
+
+    # Malformed JSON
+    _write_token_file(cfg, "bad_json", "{not valid json")
+    with pytest.raises(RuntimeError, match="malformed JSON"):
+        auth.load_credentials("bad_json")
+
+
+def test_atomic_write_preserves_existing_file_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    existing = _write_token_file(cfg, "agy", {"keep": "original"})
+
+    def boom(_src, _dst) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(auth.os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        auth._write_private_json(existing, '{"keep": "corrupted"}')
+
+    assert json.loads(existing.read_text(encoding="utf-8")) == {"keep": "original"}
+    # Temp file cleaned up
+    assert list((cfg / "tokens").glob("*.tmp")) == []
+
+
+def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("NN_GDOCS_ACCOUNT", "agy")
+
+    # Empty accounts -> valid JSON + exit 1
+    assert cli.main(["auth", "status"]) == 1
+    out_empty = json.loads(capsys.readouterr().out)
+    assert out_empty["ok"] is False
+    assert out_empty["accounts"] == []
+
+    # Populate two valid accounts; mock refresh + userinfo
+    _write_token_file(cfg, "agy", _valid_token_payload(expired=False))
+    _write_token_file(cfg, "codex", _valid_token_payload(expired=False))
+
+    def ok_refresh(self, _req) -> None:
+        self.token = "REFRESHED_ACCESS_SECRET"
+
+    monkeypatch.setattr(auth.Credentials, "refresh", ok_refresh)
+
+    def make_transport(email: str) -> httpx.MockTransport:
+        return httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"email": email, "name": "Agent"})
+        )
+
+    orig_init = client_mod.GoogleDocsClient.__init__
+
+    def patched_init(self, account=None, *, http_client=None, force_refresh=False):
+        email = f"{account}@example.com"
+        orig_init(
+            self,
+            account=account,
+            http_client=httpx.Client(transport=make_transport(email)),
+            force_refresh=force_refresh,
+        )
+
+    monkeypatch.setattr(client_mod.GoogleDocsClient, "__init__", patched_init)
+
+    # Omitting -a ignores NN_GDOCS_ACCOUNT and checks BOTH accounts
+    assert cli.main(["auth", "status"]) == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["ok"] is True
+    assert [a["account"] for a in parsed["accounts"]] == ["agy", "codex"]
+    assert all(a["status"] == "ok" and a["has_refresh_token"] for a in parsed["accounts"])
+    assert not (_collect_keys(parsed) & _FORBIDDEN_SECRET_KEYS)
+    for secret_val in ("FIXTURE_REFRESH_SECRET", "FIXTURE_ACCESS_SECRET", "FIXTURE_CLIENT_SECRET", "REFRESHED_ACCESS_SECRET"):
+        assert secret_val not in captured.out
+        assert secret_val not in captured.err
+
+    # Explicit -a (both before and after `auth status`) checks only that account
+    assert cli.main(["-a", "codex", "auth", "status"]) == 0
+    only_codex = json.loads(capsys.readouterr().out)
+    assert [a["account"] for a in only_codex["accounts"]] == ["codex"]
+
+    assert cli.main(["auth", "status", "-a", "agy"]) == 0
+    only_agy = json.loads(capsys.readouterr().out)
+    assert [a["account"] for a in only_agy["accounts"]] == ["agy"]
+
+    # Mixed accounts: one malformed JSON, one good -> both reported, exit 1
+    _write_token_file(cfg, "broken", "{corrupt")
+    assert cli.main(["auth", "status"]) == 1
+    mixed_cap = capsys.readouterr()
+    mixed = json.loads(mixed_cap.out)
+    assert mixed["ok"] is False
+    by_name = {a["account"]: a for a in mixed["accounts"]}
+    assert by_name["agy"]["status"] == "ok"
+    assert by_name["codex"]["status"] == "ok"
+    assert by_name["broken"]["status"] == "error"
+    assert "email" not in by_name["broken"]
+    assert not (_collect_keys(mixed) & _FORBIDDEN_SECRET_KEYS)
+
+
+def test_cli_main_prints_clean_stderr_no_traceback_on_auth_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    rc = cli.main(["-a", "missing", "auth", "whoami"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("Error: ")
+    assert "Traceback" not in captured.err
