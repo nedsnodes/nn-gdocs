@@ -405,24 +405,39 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
         mcp_server.gdocs_export_md("doc_abc", output_path="smb_doc.md", overwrite=False)
 
     # SMB fallback cleans up partial file on mid-write/fsync failure so retries are not blocked
-    monkeypatch.setattr(
-        "nn_gdocs.client.os.fsync",
-        lambda _fd: (_ for _ in ()).throw(OSError("disk full during fsync")),
-    )
-    failed_smb = export_root / "smb_fail.md"
-    with pytest.raises(OSError, match="disk full during fsync"):
-        mcp_server.gdocs_export_md("doc_abc", output_path="smb_fail.md", overwrite=False)
-    assert not failed_smb.exists()
+    real_fsync = __import__("os").fsync
+    fsync_calls = 0
+
+    def fail_second_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:
+            raise OSError("disk full during smb fallback fsync")
+        real_fsync(fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("nn_gdocs.client.os.fsync", fail_second_fsync)
+        failed_smb = export_root / "smb_fail.md"
+        with pytest.raises(OSError, match="disk full during smb fallback fsync"):
+            mcp_server.gdocs_export_md("doc_abc", output_path="smb_fail.md", overwrite=False)
+        assert fsync_calls == 2
+        assert not failed_smb.exists()
 
     # CLI atomic export preserves existing file if os.replace fails
     cli_dest = tmp_path / "keep.md"
     cli_dest.write_text("original bytes", encoding="utf-8")
-    monkeypatch.setattr(
-        "nn_gdocs.client.os.replace",
-        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
-    )
-    with pytest.raises(OSError, match="disk full"):
-        client.export_markdown("doc_abc", output_path=cli_dest, overwrite=True)
+    replace_called = False
+
+    def fail_replace(*_a, **_kw) -> None:
+        nonlocal replace_called
+        replace_called = True
+        raise OSError("disk full during replace")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("nn_gdocs.client.os.replace", fail_replace)
+        with pytest.raises(OSError, match="disk full during replace"):
+            client.export_markdown("doc_abc", output_path=cli_dest, overwrite=True)
+    assert replace_called is True
     assert cli_dest.read_text(encoding="utf-8") == "original bytes"
 
 

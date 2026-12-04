@@ -397,6 +397,7 @@ def _write_contained_file(
                             f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
                             "Pass overwrite=True to replace it."
                         ) from exists_exc
+                    direct_stat = os.fstat(direct_fd)
                     try:
                         with os.fdopen(direct_fd, "wb") as direct_fh:
                             direct_fh.write(data)
@@ -406,7 +407,12 @@ def _write_contained_file(
                                 os.fchmod(direct_fh.fileno(), 0o600)
                     except Exception:
                         try:
-                            os.unlink(filename, dir_fd=current_fd)
+                            cur_stat = os.lstat(filename, dir_fd=current_fd)
+                            if (
+                                cur_stat.st_dev == direct_stat.st_dev
+                                and cur_stat.st_ino == direct_stat.st_ino
+                            ):
+                                os.unlink(filename, dir_fd=current_fd)
                         except OSError:
                             pass
                         raise
