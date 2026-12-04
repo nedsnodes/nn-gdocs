@@ -404,6 +404,16 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
     with pytest.raises(FileExistsError, match="Refusing to overwrite"):
         mcp_server.gdocs_export_md("doc_abc", output_path="smb_doc.md", overwrite=False)
 
+    # SMB fallback cleans up partial file on mid-write/fsync failure so retries are not blocked
+    monkeypatch.setattr(
+        "nn_gdocs.client.os.fsync",
+        lambda _fd: (_ for _ in ()).throw(OSError("disk full during fsync")),
+    )
+    failed_smb = export_root / "smb_fail.md"
+    with pytest.raises(OSError, match="disk full during fsync"):
+        mcp_server.gdocs_export_md("doc_abc", output_path="smb_fail.md", overwrite=False)
+    assert not failed_smb.exists()
+
     # CLI atomic export preserves existing file if os.replace fails
     cli_dest = tmp_path / "keep.md"
     cli_dest.write_text("original bytes", encoding="utf-8")

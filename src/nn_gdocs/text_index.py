@@ -101,6 +101,10 @@ def _has_deletion_marker(obj: dict[str, Any]) -> bool:
     return bool(obj.get("suggestedDeletionIds"))
 
 
+def _has_insertion_marker(obj: dict[str, Any]) -> bool:
+    return bool(obj.get("suggestedInsertionIds"))
+
+
 def _segment_end_of(content: list[dict[str, Any]]) -> int | None:
     if not content:
         return None
@@ -114,6 +118,7 @@ def _iter_container_elements(
     container_id: str,
     segment_end: int | None,
     skip_suggested_deletions: bool,
+    skip_suggested_insertions: bool = False,
     skip_table_of_contents: bool = True,
 ) -> list[tuple[dict[str, Any], str, int | None, set[int]]]:
     """Yield ``(paragraph_element, container_id, segment_end, protected_end_indices)``.
@@ -139,17 +144,25 @@ def _iter_container_elements(
             p = structural["paragraph"]
             if skip_suggested_deletions and _has_deletion_marker(p):
                 continue
+            if skip_suggested_insertions and _has_insertion_marker(p):
+                continue
             for pe in p.get("elements", []):
                 out.append((pe, container_id, segment_end, protected_ends))
         elif "table" in structural:
             table = structural["table"]
             if skip_suggested_deletions and _has_deletion_marker(table):
                 continue
+            if skip_suggested_insertions and _has_insertion_marker(table):
+                continue
             for r_idx, row in enumerate(table.get("tableRows", [])):
                 if skip_suggested_deletions and _has_deletion_marker(row):
                     continue
+                if skip_suggested_insertions and _has_insertion_marker(row):
+                    continue
                 for c_idx, cell in enumerate(row.get("tableCells", [])):
                     if skip_suggested_deletions and _has_deletion_marker(cell):
+                        continue
+                    if skip_suggested_insertions and _has_insertion_marker(cell):
                         continue
                     cell_content = cell.get("content", [])
                     cell_container = f"{container_id}/t{idx}r{r_idx}c{c_idx}"
@@ -160,6 +173,7 @@ def _iter_container_elements(
                             container_id=cell_container,
                             segment_end=cell_end,
                             skip_suggested_deletions=skip_suggested_deletions,
+                            skip_suggested_insertions=skip_suggested_insertions,
                             skip_table_of_contents=skip_table_of_contents,
                         )
                     )
@@ -169,6 +183,8 @@ def _iter_container_elements(
             toc = structural["tableOfContents"]
             if skip_suggested_deletions and _has_deletion_marker(toc):
                 continue
+            if skip_suggested_insertions and _has_insertion_marker(toc):
+                continue
             toc_content = toc.get("content", [])
             out.extend(
                 _iter_container_elements(
@@ -176,6 +192,7 @@ def _iter_container_elements(
                     container_id=f"{container_id}/toc{idx}",
                     segment_end=_segment_end_of(toc_content),
                     skip_suggested_deletions=skip_suggested_deletions,
+                    skip_suggested_insertions=skip_suggested_insertions,
                     skip_table_of_contents=skip_table_of_contents,
                 )
             )
@@ -203,6 +220,7 @@ def build_char_index_map(
         container_id="body",
         segment_end=body_end,
         skip_suggested_deletions=skip_suggested_deletions,
+        skip_suggested_insertions=skip_suggested_insertions,
         skip_table_of_contents=skip_table_of_contents,
     ):
         tr = pe.get("textRun")

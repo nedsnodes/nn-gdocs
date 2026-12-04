@@ -69,7 +69,7 @@ def client_secret_path() -> Path:
 
 
 def _validate_account_name(account: str) -> str:
-    cleaned = account.strip().lower()
+    cleaned = account.strip()
     if (
         not cleaned
         or cleaned in (".", "..")
@@ -77,7 +77,7 @@ def _validate_account_name(account: str) -> str:
         or ".." in cleaned
     ):
         raise ValueError(
-            f"Invalid account name {account!r}; start with a letter or digit and use "
+            f"Invalid account name {account!r}; start with a lowercase letter or digit and use "
             "lowercase letters, digits, '.', '_', '-', or '@'."
         )
     return cleaned
@@ -220,7 +220,10 @@ def login(account: str, *, open_browser: bool = True) -> Path:
             f"Ensure offline consent is granted and retry: nn-gdocs auth login {safe}"
         )
 
-    granted_scopes = set(creds.scopes or ())
+    raw_granted = getattr(creds, "granted_scopes", None)
+    if raw_granted is None:
+        raw_granted = creds.scopes
+    granted_scopes = set(raw_granted or ())
     missing_scopes = [scope for scope in SCOPES if scope not in granted_scopes]
     if missing_scopes:
         raise RuntimeError(

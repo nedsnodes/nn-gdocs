@@ -397,12 +397,19 @@ def _write_contained_file(
                             f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
                             "Pass overwrite=True to replace it."
                         ) from exists_exc
-                    with os.fdopen(direct_fd, "wb") as direct_fh:
-                        direct_fh.write(data)
-                        direct_fh.flush()
-                        os.fsync(direct_fh.fileno())
-                        if hasattr(os, "fchmod"):
-                            os.fchmod(direct_fh.fileno(), 0o600)
+                    try:
+                        with os.fdopen(direct_fd, "wb") as direct_fh:
+                            direct_fh.write(data)
+                            direct_fh.flush()
+                            os.fsync(direct_fh.fileno())
+                            if hasattr(os, "fchmod"):
+                                os.fchmod(direct_fh.fileno(), 0o600)
+                    except Exception:
+                        try:
+                            os.unlink(filename, dir_fd=current_fd)
+                        except OSError:
+                            pass
+                        raise
                 else:
                     os.unlink(tmp_name, dir_fd=current_fd)
             else:

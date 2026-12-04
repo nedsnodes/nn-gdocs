@@ -190,8 +190,9 @@ def test_load_credentials_missing_refresh_and_malformed_json(
     with pytest.raises(ValueError, match="Invalid account name"):
         auth.token_path("._agy")
 
-    # Account names normalize case to avoid case-insensitive filesystem collisions
-    assert auth.resolve_account("Codex") == "codex"
+    # Uppercase handles are rejected explicitly so mixed-case configs cannot silently switch accounts
+    with pytest.raises(ValueError, match="Invalid account name"):
+        auth.resolve_account("Codex")
 
     # Refresh-only authorized_user token (missing token & expiry) refreshes cleanly on normal load
     refresh_only = {
@@ -232,7 +233,8 @@ def test_login_rejects_partial_oauth_scope_grant_without_overwriting_existing_to
         token_uri="https://oauth2.googleapis.com/token",
         client_id="cid",
         client_secret="csec",
-        scopes=[auth.SCOPES[0], auth.SCOPES[2]],  # Missing Drive scope!
+        scopes=list(auth.SCOPES),
+        granted_scopes=[auth.SCOPES[0], auth.SCOPES[2]],  # Missing Drive scope in granted_scopes!
         expiry=(dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)).replace(tzinfo=None),
     )
 

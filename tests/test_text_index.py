@@ -349,6 +349,60 @@ def test_skip_suggested_insertions_for_direct_edit_targeting() -> None:
     live_rng = find_text_range(doc, "Budget", occurrence=1, skip_suggested_insertions=True)
     assert (live_rng.start_index, live_rng.end_index) == (8, 14)
 
+    # Row-level suggestedInsertionIds must also be skipped when skip_suggested_insertions=True
+    row_ins_doc = {
+        "documentId": "doc_row_ins",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 25,
+                    "table": {
+                        "tableRows": [
+                            {
+                                "suggestedInsertionIds": ["sug.row_ins"],
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 3,
+                                                "endIndex": 10,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"startIndex": 3, "endIndex": 10, "textRun": {"content": "Budget\n"}}
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                ],
+                            },
+                            {
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 14,
+                                                "endIndex": 21,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"startIndex": 14, "endIndex": 21, "textRun": {"content": "Budget\n"}}
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                }
+            ]
+        },
+    }
+    row_live = find_text_range(row_ins_doc, "Budget", occurrence=1, skip_suggested_insertions=True)
+    assert (row_live.start_index, row_live.end_index) == (14, 20)
+
 
 def test_select_tab_rejects_explicit_tab_on_legacy_doc_without_tabs() -> None:
     legacy_doc = {"documentId": "legacy", "body": {"content": []}}
