@@ -107,9 +107,9 @@ def test_suggest_replace_and_protected_newline_bounds() -> None:
     }
 
     bad_rng = TextRange(start_index=1, end_index=12, tab_id="t.0", segment_end_index=12)
-    with pytest.raises(ValueError, match="protected final newline"):
+    with pytest.raises(ValueError, match="protected structural newline"):
         build_replace_requests(bad_rng, "x", write_mode="EDIT")
-    with pytest.raises(ValueError, match="protected final newline"):
+    with pytest.raises(ValueError, match="protected structural newline"):
         build_insert_after_requests(bad_rng, "x", write_mode="EDIT")
 
 
@@ -162,6 +162,10 @@ def test_append_comment_reply_and_link_payloads() -> None:
         build_reply_comment_requests(
             comment_id="c1", content="bad", action="RESOLVE", assignee_email="a@example.com"
         )
+    with pytest.raises(ValueError, match="suggestion-thread replies"):
+        build_reply_comment_requests(suggestion_id="s1", content="bad", action="RESOLVE")
+    with pytest.raises(ValueError, match="suggestion-thread replies"):
+        build_reply_comment_requests(suggestion_id="s1", content="bad", assignee_email="a@example.com")
 
     link_payload = build_link_requests(rng, "https://docs.google.com/document/d/abc/edit", required_revision_id="rev42")
     assert link_payload["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev42"}
@@ -192,9 +196,22 @@ def test_url_tab_targeting_revision_control_and_zero_posts_on_rejected_match() -
 
     # Rejected trailing newline sends ZERO POSTs
     before = len(posts)
-    with pytest.raises(ValueError, match="protected final newline"):
+    with pytest.raises(ValueError, match="protected structural newline"):
         client.replace_text(nested_url, find="hello item\n", replace="x")
     assert len(posts) == before
+
+    # Stale URL ?tab= ID must NOT fall back to a tab whose title matches the stale ID
+    doc_with_matching_title = _two_tab_doc()
+    doc_with_matching_title["tabs"][0]["tabProperties"]["title"] = "t.deleted"
+    stale_client = _make_mock_client(
+        lambda r: httpx.Response(200, json=doc_with_matching_title)
+        if r.method == "GET"
+        else (_ for _ in ()).throw(AssertionError("Should not POST for stale URL tab ID"))
+    )
+    with pytest.raises(ValueError, match="not found"):
+        stale_client.append_text(
+            "https://docs.google.com/document/d/doc_tabs/edit?tab=t.deleted", text="nope"
+        )
 
 
 def test_partial_comment_failure_raises_with_reread_warning() -> None:
@@ -274,6 +291,8 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
     monkeypatch.setenv("NN_GDOCS_EXPORT_DIR", str(export_root))
     with pytest.raises(ValueError, match="escapes configured export directory"):
         mcp_server.gdocs_export_md("doc_abc", output_path="../escape.md")
+    with pytest.raises(ValueError, match="export root directory itself"):
+        mcp_server.gdocs_export_md("doc_abc", output_path=".")
 
     existing = export_root / "already.md"
     existing.write_text("keep me", encoding="utf-8")

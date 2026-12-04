@@ -32,10 +32,22 @@ def _default_folder(explicit: str | None) -> str | None:
 
 def _run_auth_status(explicit_account: str | None) -> int:
     """Verify token refreshability and Google userinfo for one or all accounts."""
-    cfg_dir = str(config_dir())
-    secret_exists = client_secret_path().exists()
+    try:
+        cfg_dir = str(config_dir())
+        secret_exists = client_secret_path().exists()
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print_json(
+            {
+                "ok": False,
+                "config_dir": None,
+                "client_secret_exists": False,
+                "accounts": [],
+                "error": f"Failed to resolve nn-gdocs configuration directory: {exc}",
+            }
+        )
+        return 1
 
-    if explicit_account:
+    if explicit_account is not None:
         accounts = [explicit_account]
     else:
         try:

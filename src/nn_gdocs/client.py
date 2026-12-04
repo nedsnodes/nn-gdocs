@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from pathlib import Path
@@ -28,6 +29,31 @@ USERINFO_API = "https://www.googleapis.com/oauth2/v2/userinfo"
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ALLOWLISTED_API_STATUSES: set[str] = {
+    "INVALID_ARGUMENT",
+    "FAILED_PRECONDITION",
+    "UNAUTHENTICATED",
+    "PERMISSION_DENIED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "RESOURCE_EXHAUSTED",
+    "ABORTED",
+    "UNAVAILABLE",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
+}
+_ALLOWLISTED_API_REASONS: set[str] = {
+    "SERVICE_DISABLED",
+    "ACCESS_TOKEN_EXPIRED",
+    "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+    "RATE_LIMIT_EXCEEDED",
+    "notFound",
+    "forbidden",
+    "insufficientFilePermissions",
+    "authError",
+    "invalid",
+    "failedPrecondition",
+}
 
 WriteMode = Literal["EDIT", "SUGGEST"]
 
@@ -65,6 +91,38 @@ def doc_url(doc_id: str) -> str:
     return f"https://docs.google.com/document/d/{doc_id}/edit"
 
 
+def _safe_api_error_message(operation: str, resp: httpx.Response) -> str:
+    """Build a secret-free API error message using only operation, status code, and allowlisted reason."""
+    status_label: str | None = None
+    reason_label: str | None = None
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            raw_status = err.get("status")
+            if isinstance(raw_status, str) and raw_status in _ALLOWLISTED_API_STATUSES:
+                status_label = raw_status
+            for item in err.get("errors") or []:
+                if isinstance(item, dict) and item.get("reason") in _ALLOWLISTED_API_REASONS:
+                    reason_label = str(item["reason"])
+                    break
+            if not reason_label:
+                for detail in err.get("details") or []:
+                    if isinstance(detail, dict) and detail.get("reason") in _ALLOWLISTED_API_REASONS:
+                        reason_label = str(detail["reason"])
+                        break
+    parts = [f"Google API {operation} failed (HTTP {resp.status_code}"]
+    if status_label:
+        parts.append(f", status={status_label}")
+    if reason_label:
+        parts.append(f", reason={reason_label}")
+    parts.append(").")
+    return "".join(parts)
+
+
 class WriteResult(BaseModel):
     document_id: str
     url: str
@@ -74,11 +132,13 @@ class WriteResult(BaseModel):
     replies: list[dict[str, Any]] = []
 
 
-def _validate_not_protected_terminator(target: TextRange, *, operation: str) -> None:
-    if target.segment_end_index is not None and target.end_index >= target.segment_end_index:
+def _validate_not_protected_boundary(target: TextRange, *, operation: str) -> None:
+    if target.ends_on_protected_boundary or (
+        target.segment_end_index is not None and target.end_index >= target.segment_end_index
+    ):
         raise ValueError(
-            f"Cannot {operation} text ending on the protected final newline of a document body "
-            f"or table cell (endIndex={target.end_index}, segmentEnd={target.segment_end_index}). "
+            f"Cannot {operation} text ending on a protected structural newline (body end, "
+            f"table-cell terminator, or newline immediately before a table; endIndex={target.end_index}). "
             "Trim the trailing newline from your match text."
         )
 
@@ -90,12 +150,8 @@ def build_replace_requests(
     write_mode: WriteMode,
     required_revision_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build an atomic batchUpdate payload that works cleanly in both EDIT and SUGGEST mode.
-
-    Inserting at ``end_index`` first keeps ``[start_index, end_index)`` valid
-    for the subsequent ``deleteContentRange`` in both EDIT and SUGGEST modes.
-    """
-    _validate_not_protected_terminator(target, operation="replace")
+    """Build an atomic batchUpdate payload that works cleanly in both EDIT and SUGGEST mode."""
+    _validate_not_protected_boundary(target, operation="replace")
     insert_loc: dict[str, Any] = {"index": target.end_index}
     if target.tab_id:
         insert_loc["tabId"] = target.tab_id
@@ -119,7 +175,7 @@ def build_insert_after_requests(
     required_revision_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a batchUpdate payload inserting ``text`` immediately after ``anchor``."""
-    _validate_not_protected_terminator(anchor, operation="insert after")
+    _validate_not_protected_boundary(anchor, operation="insert after")
     loc: dict[str, Any] = {"index": anchor.end_index}
     if anchor.tab_id:
         loc["tabId"] = anchor.tab_id
@@ -179,6 +235,10 @@ def build_reply_comment_requests(
     """Build a native Google Docs API v1 AddCommentReplyRequest payload."""
     if bool(comment_id) == bool(suggestion_id):
         raise ValueError("Provide exactly one of comment_id or suggestion_id.")
+    if suggestion_id and (action or assignee_email):
+        raise ValueError(
+            "Google Docs API does not allow resolve/reopen or assignee on suggestion-thread replies."
+        )
     if assignee_email and action:
         raise ValueError("Google Docs API does not allow combining assignee with resolve/reopen.")
 
@@ -220,28 +280,85 @@ def build_link_requests(
     }
 
 
-def _resolve_contained_export_path(
-    output_path: str | Path,
+def _validate_contained_relative_parts(output_path: str | Path, allowed_dir: str | Path) -> tuple[Path, tuple[str, ...]]:
+    root = Path(allowed_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Configured export directory does not exist: {root}")
+    raw = Path(output_path).expanduser()
+    candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+    try:
+        rel = candidate.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Export path {output_path!r} escapes configured export directory {root}."
+        ) from exc
+    if not rel.parts:
+        raise ValueError(f"Export path {output_path!r} cannot target the export root directory itself.")
+    return root, rel.parts
+
+
+def _write_contained_file(
+    root: Path,
+    rel_parts: tuple[str, ...],
+    content: str,
     *,
-    allowed_dir: str | Path | None,
     overwrite: bool,
 ) -> Path:
-    dest = Path(output_path).expanduser()
-    if allowed_dir is not None:
-        root = Path(allowed_dir).expanduser().resolve()
-        resolved = dest.resolve() if dest.is_absolute() else (root / dest).resolve()
-        try:
-            resolved.relative_to(root)
-        except ValueError as exc:
-            raise ValueError(
-                f"Export path {output_path!r} escapes configured export directory {root}."
-            ) from exc
-        dest = resolved
-    if not overwrite and dest.exists():
-        raise FileExistsError(
-            f"Refusing to overwrite existing file at {dest}. Pass overwrite=True to replace it."
-        )
-    return dest
+    """Safely write ``content`` inside ``root`` using dir_fd + O_NOFOLLOW + O_EXCL/atomic replace."""
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+
+    current_fd = os.open(root, dir_flags)
+    try:
+        for segment in rel_parts[:-1]:
+            try:
+                os.mkdir(segment, 0o755, dir_fd=current_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(segment, dir_flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+
+        filename = rel_parts[-1]
+        data = content.encode()
+        base_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            base_flags |= os.O_NOFOLLOW
+
+        if not overwrite:
+            try:
+                out_fd = os.open(filename, base_flags, 0o644, dir_fd=current_fd)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
+                    "Pass overwrite=True to replace it."
+                ) from exc
+            with os.fdopen(out_fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        else:
+            tmp_name = f".{filename}.{uuid.uuid4().hex}.tmp"
+            tmp_fd = os.open(tmp_name, base_flags, 0o644, dir_fd=current_fd)
+            try:
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=current_fd)
+                except OSError:
+                    pass
+                raise
+    finally:
+        os.close(current_fd)
+
+    return root.joinpath(*rel_parts)
 
 
 class GoogleDocsClient:
@@ -273,29 +390,29 @@ class GoogleDocsClient:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._creds.token}"}
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+    def _request(self, method: str, url: str, *, operation: str, **kwargs: Any) -> dict[str, Any]:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
         if resp.status_code >= 400:
-            raise RuntimeError(
-                f"Google API {method} {url} failed ({resp.status_code}): {resp.text}"
-            )
+            raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.json() if resp.content else {}
 
-    def _request_text(self, method: str, url: str, **kwargs: Any) -> str:
+    def _request_text(self, method: str, url: str, *, operation: str, **kwargs: Any) -> str:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
         if resp.status_code >= 400:
-            raise RuntimeError(
-                f"Google API {method} {url} failed ({resp.status_code}): {resp.text}"
-            )
+            raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.text
 
     def _resolve_doc_and_tab(
         self, doc_id_or_url: str, tab_id: str | None
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, str | None, bool]:
         doc_id, url_tab = extract_doc_and_tab(doc_id_or_url)
-        return doc_id, tab_id or url_tab
+        if tab_id is not None:
+            return doc_id, tab_id, False
+        if url_tab is not None:
+            return doc_id, url_tab, True
+        return doc_id, None, False
 
     def export_markdown(
         self,
@@ -307,15 +424,14 @@ class GoogleDocsClient:
     ) -> dict[str, Any]:
         """Export a native Google Doc directly to Markdown via Drive API v3."""
         doc_id = extract_doc_id(doc_id_or_url)
-        dest: Path | None = None
-        if output_path is not None:
-            dest = _resolve_contained_export_path(
-                output_path, allowed_dir=allowed_dir, overwrite=overwrite
-            )
+        validated_root_and_parts: tuple[Path, tuple[str, ...]] | None = None
+        if output_path is not None and allowed_dir is not None:
+            validated_root_and_parts = _validate_contained_relative_parts(output_path, allowed_dir)
 
         markdown = self._request_text(
             "GET",
             f"{DRIVE_API}/{doc_id}/export",
+            operation="drive.files.export",
             params={"mimeType": "text/markdown"},
         )
         result: dict[str, Any] = {
@@ -323,17 +439,28 @@ class GoogleDocsClient:
             "url": doc_url(doc_id),
             "bytes": len(markdown.encode()),
         }
-        if dest is not None:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(markdown, encoding="utf-8")
-            result["output_path"] = str(dest)
+        if output_path is not None:
+            if validated_root_and_parts is not None:
+                root, rel_parts = validated_root_and_parts
+                written = _write_contained_file(root, rel_parts, markdown, overwrite=overwrite)
+            else:
+                dest = Path(output_path).expanduser()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not overwrite:
+                    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(markdown)
+                else:
+                    dest.write_text(markdown, encoding="utf-8")
+                written = dest
+            result["output_path"] = str(written)
         else:
             result["markdown"] = markdown
         return result
 
     def whoami(self) -> dict[str, Any]:
         """Return the authenticated Google email and profile for this account."""
-        info = self._request("GET", USERINFO_API)
+        info = self._request("GET", USERINFO_API, operation="oauth2.userinfo")
         return {"account": self.account, "email": info.get("email"), "name": info.get("name")}
 
     def list_folder(self, folder_id_or_url: str, *, page_size: int = 100) -> list[dict[str, Any]]:
@@ -352,7 +479,7 @@ class GoogleDocsClient:
             }
             if page_token:
                 params["pageToken"] = page_token
-            data = self._request("GET", DRIVE_API, params=params)
+            data = self._request("GET", DRIVE_API, operation="drive.files.list", params=params)
             files.extend(data.get("files", []))
             page_token = data.get("nextPageToken")
             if not page_token:
@@ -373,13 +500,13 @@ class GoogleDocsClient:
         }
         if include_comments:
             params["commentsViewMode"] = "COMMENTS_VIEW_MODE_INCLUDED"
-        return self._request("GET", f"{DOCS_API}/{doc_id}", params=params)
+        return self._request("GET", f"{DOCS_API}/{doc_id}", operation="docs.documents.get", params=params)
 
     def read_doc(self, doc_id_or_url: str, *, tab_id: str | None = None) -> dict[str, Any]:
         """Read a Google Doc and return text, inline suggestions, links, comments, and threads."""
-        doc_id, effective_tab = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=True)
-        out = render_document_markdown(raw, tab_id=effective_tab)
+        out = render_document_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
         out["url"] = doc_url(str(out["document_id"]))
         return out
 
@@ -412,6 +539,7 @@ class GoogleDocsClient:
             created = self._request(
                 "POST",
                 DRIVE_UPLOAD_API,
+                operation="drive.files.create",
                 params={
                     "uploadType": "multipart",
                     "fields": "id,name,webViewLink",
@@ -424,6 +552,7 @@ class GoogleDocsClient:
             created = self._request(
                 "POST",
                 DRIVE_API,
+                operation="drive.files.create",
                 params={"fields": "id,name,webViewLink", "supportsAllDrives": "true"},
                 json=metadata,
             )
@@ -439,7 +568,12 @@ class GoogleDocsClient:
         """Send a raw documents.batchUpdate payload and fail loudly on partial comment/suggestion errors."""
         doc_id = extract_doc_id(doc_id_or_url)
         write_mode = payload.get("writeControl", {}).get("writeMode", "EDIT")
-        resp = self._request("POST", f"{DOCS_API}/{doc_id}:batchUpdate", json=payload)
+        resp = self._request(
+            "POST",
+            f"{DOCS_API}/{doc_id}:batchUpdate",
+            operation="docs.documents.batchUpdate",
+            json=payload,
+        )
         comment_state = resp.get("commentUpdateState")
         if comment_state == "ALL_FAILED_UNKNOWN_REASON":
             extra = (
@@ -471,9 +605,11 @@ class GoogleDocsClient:
         tab_id: str | None = None,
     ) -> WriteResult:
         """Replace text either as a native Suggested Edit (default) or direct Edit."""
-        doc_id, effective_tab = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        target = find_text_range(raw, find, occurrence=occurrence, tab_id=effective_tab)
+        target = find_text_range(
+            raw, find, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+        )
         payload = build_replace_requests(
             target,
             replace,
@@ -493,9 +629,11 @@ class GoogleDocsClient:
         tab_id: str | None = None,
     ) -> WriteResult:
         """Insert text immediately after ``after`` as a Suggested Edit (default) or direct Edit."""
-        doc_id, effective_tab = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        anchor = find_text_range(raw, after, occurrence=occurrence, tab_id=effective_tab)
+        anchor = find_text_range(
+            raw, after, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+        )
         payload = build_insert_after_requests(
             anchor,
             text,
@@ -513,9 +651,9 @@ class GoogleDocsClient:
         tab_id: str | None = None,
     ) -> WriteResult:
         """Append text to the end of a doc/tab via endOfSegmentLocation."""
-        doc_id, effective_tab = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        _, resolved_tab = select_tab(raw, tab_id=effective_tab)
+        _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
         payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
         return self.batch_update(doc_id, payload)
 
@@ -529,9 +667,11 @@ class GoogleDocsClient:
         tab_id: str | None = None,
     ) -> WriteResult:
         """Turn an existing text span into a clickable hyperlink."""
-        doc_id, effective_tab = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        target = find_text_range(raw, text, occurrence=occurrence, tab_id=effective_tab)
+        target = find_text_range(
+            raw, text, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+        )
         payload = build_link_requests(target, url, required_revision_id=raw.get("revisionId"))
         return self.batch_update(doc_id, payload)
 
@@ -546,9 +686,11 @@ class GoogleDocsClient:
         tab_id: str | None = None,
     ) -> WriteResult:
         """Create a native text-anchored inline comment on ``quote``."""
-        doc_id, effective_tab = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        anchor = find_text_range(raw, quote, occurrence=occurrence, tab_id=effective_tab)
+        anchor = find_text_range(
+            raw, quote, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
+        )
         payload = build_insert_comment_requests(
             anchor,
             text,

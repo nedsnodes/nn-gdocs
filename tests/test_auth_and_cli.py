@@ -138,10 +138,73 @@ def test_load_credentials_missing_refresh_and_malformed_json(
     with pytest.raises(RuntimeError, match="nn-gdocs auth login empty_rt"):
         auth.load_credentials("empty_rt", force_refresh=True)
 
-    # Malformed JSON
+    # Malformed JSON & wrong field type ("expiry": 123)
     _write_token_file(cfg, "bad_json", "{not valid json")
     with pytest.raises(RuntimeError, match="malformed JSON"):
         auth.load_credentials("bad_json")
+
+    bad_expiry = _valid_token_payload()
+    bad_expiry["expiry"] = 123
+    _write_token_file(cfg, "bad_expiry", bad_expiry)
+    with pytest.raises(RuntimeError, match="invalid type for field 'expiry'"):
+        auth.load_credentials("bad_expiry")
+
+    # Retryable RefreshError advises retry instead of re-login
+    _write_token_file(cfg, "retry_acct", _valid_token_payload(expired=True))
+
+    def fail_retryable(_self, _req) -> None:
+        raise RefreshError("temporary 503", retryable=True)
+
+    monkeypatch.setattr(auth.Credentials, "refresh", fail_retryable)
+    with pytest.raises(RuntimeError, match="Retry the command"):
+        auth.load_credentials("retry_acct", force_refresh=True)
+
+
+def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    _write_token_file(cfg, "agy", _valid_token_payload(expired=False))
+    monkeypatch.setattr(auth.Credentials, "refresh", lambda self, _r: None)
+
+    secret_body = json.dumps(
+        {
+            "error": {
+                "code": 401,
+                "status": "UNAUTHENTICATED",
+                "message": "SUPER_SECRET_API_BODY_VALUE should never leak",
+                "errors": [{"reason": "authError"}],
+            }
+        }
+    )
+    orig_init = client_mod.GoogleDocsClient.__init__
+
+    def failing_init(self, account=None, *, http_client=None, force_refresh=False):
+        orig_init(
+            self,
+            account=account,
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(401, text=secret_body))
+            ),
+            force_refresh=force_refresh,
+        )
+
+    monkeypatch.setattr(client_mod.GoogleDocsClient, "__init__", failing_init)
+
+    assert cli.main(["auth", "status"]) == 1
+    cap = capsys.readouterr()
+    assert "SUPER_SECRET_API_BODY_VALUE" not in cap.out
+    assert "SUPER_SECRET_API_BODY_VALUE" not in cap.err
+    parsed = json.loads(cap.out)
+    assert parsed["ok"] is False
+    assert "UNAUTHENTICATED" in parsed["accounts"][0]["error"]
+
+    # Explicit empty -a "" must fail instead of falling through to all accounts
+    assert cli.main(["-a", "", "auth", "status"]) == 1
+    empty_flag = json.loads(capsys.readouterr().out)
+    assert empty_flag["ok"] is False
+    assert empty_flag["accounts"][0]["status"] == "error"
 
 
 def test_atomic_write_preserves_existing_file_on_failure(

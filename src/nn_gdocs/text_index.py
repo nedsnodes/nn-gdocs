@@ -20,6 +20,7 @@ class TextRange:
     end_index: int
     tab_id: str | None = None
     segment_end_index: int | None = None
+    ends_on_protected_boundary: bool = False
 
     def to_api_range(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -36,11 +37,18 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def select_tab(doc: dict[str, Any], tab_id: str | None = None) -> tuple[dict[str, Any], str | None]:
+def select_tab(
+    doc: dict[str, Any],
+    tab_id: str | None = None,
+    *,
+    id_only: bool = False,
+) -> tuple[dict[str, Any], str | None]:
     """Return ``(document_tab_dict, resolved_tab_id)`` from a ``documents.get`` response.
 
-    Exact ``tabId`` matches are always resolved before ``title`` matches, and
-    ambiguous titles raise ``ValueError``.
+    Exact ``tabId`` matches are always resolved before ``title`` matches.
+    When ``id_only=True`` (used for URL ``?tab=`` selectors), title fallback is
+    disabled so a stale tab ID never routes edits to a surviving tab with the
+    same title. Ambiguous titles raise ``ValueError``.
     """
     tabs = doc.get("tabs")
     if tabs:
@@ -51,18 +59,19 @@ def select_tab(doc: dict[str, Any], tab_id: str | None = None) -> tuple[dict[str
                 if props.get("tabId") == tab_id:
                     return tab["documentTab"], props.get("tabId")
 
-            title_matches = [
-                tab for tab in flat_tabs if tab.get("tabProperties", {}).get("title") == tab_id
-            ]
-            if len(title_matches) == 1:
-                tab = title_matches[0]
-                return tab["documentTab"], tab.get("tabProperties", {}).get("tabId")
-            if len(title_matches) > 1:
-                ids = [t.get("tabProperties", {}).get("tabId") for t in title_matches]
-                raise ValueError(
-                    f"Ambiguous tab title {tab_id!r}; matches multiple tab IDs: {', '.join(map(str, ids))}. "
-                    "Pass an explicit tab ID instead."
-                )
+            if not id_only:
+                title_matches = [
+                    tab for tab in flat_tabs if tab.get("tabProperties", {}).get("title") == tab_id
+                ]
+                if len(title_matches) == 1:
+                    tab = title_matches[0]
+                    return tab["documentTab"], tab.get("tabProperties", {}).get("tabId")
+                if len(title_matches) > 1:
+                    ids = [t.get("tabProperties", {}).get("tabId") for t in title_matches]
+                    raise ValueError(
+                        f"Ambiguous tab title {tab_id!r}; matches multiple tab IDs: {', '.join(map(str, ids))}. "
+                        "Pass an explicit tab ID instead."
+                    )
 
             available = [
                 f"{t.get('tabProperties', {}).get('tabId')} ({t.get('tabProperties', {}).get('title')})"
@@ -101,20 +110,30 @@ def _iter_container_elements(
     container_id: str,
     segment_end: int | None,
     skip_suggested_deletions: bool,
-) -> list[tuple[dict[str, Any], str, int | None]]:
-    """Yield ``(paragraph_element, container_id, segment_end)`` in document order.
+) -> list[tuple[dict[str, Any], str, int | None, set[int]]]:
+    """Yield ``(paragraph_element, container_id, segment_end, protected_end_indices)``.
 
-    Table cells receive distinct container IDs and segment end bounds so a text
-    match can never silently bridge across cell boundaries or deleted tables/rows/cells.
+    Protected end indices include the segment's final newline as well as the
+    newline immediately preceding any table (which Google Docs refuses to delete
+    or use as an insertion point at the table boundary).
     """
-    out: list[tuple[dict[str, Any], str, int | None]] = []
+    protected_ends: set[int] = set()
+    if segment_end is not None:
+        protected_ends.add(segment_end)
+    for i in range(len(content) - 1):
+        if "paragraph" in content[i] and "table" in content[i + 1]:
+            p_end = content[i].get("endIndex")
+            if p_end is not None:
+                protected_ends.add(int(p_end))
+
+    out: list[tuple[dict[str, Any], str, int | None, set[int]]] = []
     for idx, structural in enumerate(content):
         if "paragraph" in structural:
             p = structural["paragraph"]
             if skip_suggested_deletions and _has_deletion_marker(p):
                 continue
             for pe in p.get("elements", []):
-                out.append((pe, container_id, segment_end))
+                out.append((pe, container_id, segment_end, protected_ends))
         elif "table" in structural:
             table = structural["table"]
             if skip_suggested_deletions and _has_deletion_marker(table):
@@ -137,7 +156,10 @@ def _iter_container_elements(
                         )
                     )
         elif "tableOfContents" in structural:
-            toc_content = structural["tableOfContents"].get("content", [])
+            toc = structural["tableOfContents"]
+            if skip_suggested_deletions and _has_deletion_marker(toc):
+                continue
+            toc_content = toc.get("content", [])
             out.extend(
                 _iter_container_elements(
                     toc_content,
@@ -154,16 +176,17 @@ def build_char_index_map(
     *,
     skip_suggested_deletions: bool = True,
     skip_suggested_insertions: bool = False,
-) -> tuple[str, list[int], list[int], list[str], list[int | None]]:
-    """Build character-to-UTF-16 index tables plus structural container metadata."""
+) -> tuple[str, list[int], list[int], list[str], list[int | None], list[bool]]:
+    """Build character-to-UTF-16 index tables plus structural container & boundary metadata."""
     chars: list[str] = []
     starts: list[int] = []
     ends: list[int] = []
     containers: list[str] = []
     seg_ends: list[int | None] = []
+    protected_flags: list[bool] = []
 
     body_end = _segment_end_of(body_content)
-    for pe, container_id, seg_end in _iter_container_elements(
+    for pe, container_id, seg_end, protected_ends in _iter_container_elements(
         body_content,
         container_id="body",
         segment_end=body_end,
@@ -182,14 +205,16 @@ def build_char_index_map(
         cursor = int(pe["startIndex"])
         for ch in text:
             width = utf16_len(ch)
+            end_pos = cursor + width
             chars.append(ch)
             starts.append(cursor)
-            ends.append(cursor + width)
+            ends.append(end_pos)
             containers.append(container_id)
             seg_ends.append(seg_end)
-            cursor += width
+            protected_flags.append(end_pos in protected_ends)
+            cursor = end_pos
 
-    return "".join(chars), starts, ends, containers, seg_ends
+    return "".join(chars), starts, ends, containers, seg_ends, protected_flags
 
 
 def _is_contiguous_span(
@@ -211,60 +236,65 @@ def find_text_range(
     *,
     occurrence: int = 1,
     tab_id: str | None = None,
+    tab_id_only: bool = False,
     skip_suggested_deletions: bool = True,
 ) -> TextRange:
-    """Locate the Nth (1-based) contiguous occurrence of ``needle`` and return its TextRange.
+    """Locate the Nth (1-based) visible occurrence of ``needle`` and validate contiguity.
 
-    Matches that bridge across a skipped pending deletion, an inline object, or a
-    table-cell boundary are rejected so callers never mutate unselected content.
+    Counts visible occurrences first so a discontiguous earlier occurrence never
+    silently shifts ``occurrence=1`` onto a later match; instead, the unsafe
+    occurrence is rejected cleanly with ``ValueError``.
     """
     if not needle:
         raise ValueError("Search text must not be empty.")
     if occurrence < 1:
         raise ValueError("occurrence must be >= 1.")
 
-    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id)
+    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
-    full_text, starts, ends, containers, seg_ends = build_char_index_map(
+    full_text, starts, ends, containers, seg_ends, protected_flags = build_char_index_map(
         body_content, skip_suggested_deletions=skip_suggested_deletions
     )
 
-    contiguous_matches: list[int] = []
-    discontiguous_count = 0
     search_from = 0
-    while True:
-        pos = full_text.find(needle, search_from)
-        if pos == -1:
+    found_pos = -1
+    for _ in range(occurrence):
+        found_pos = full_text.find(needle, search_from)
+        if found_pos == -1:
             break
-        if _is_contiguous_span(pos, len(needle), starts, ends, containers):
-            contiguous_matches.append(pos)
-            if len(contiguous_matches) == occurrence:
-                last_char_idx = pos + len(needle) - 1
-                return TextRange(
-                    start_index=starts[pos],
-                    end_index=ends[last_char_idx],
-                    tab_id=resolved_tab_id,
-                    segment_end_index=seg_ends[last_char_idx],
-                )
-        else:
-            discontiguous_count += 1
-        search_from = pos + 1
+        search_from = found_pos + 1
 
     tab_note = f" tab {resolved_tab_id!r}" if resolved_tab_id else ""
-    if discontiguous_count:
+    if found_pos == -1:
         raise ValueError(
-            f"Text {needle!r} (occurrence {occurrence}) was not found as a contiguous span in document"
-            f"{tab_note} ({discontiguous_count} match(es) spanned a pending deletion, inline object, "
-            "or table-cell boundary and were rejected to avoid modifying unselected content)."
+            f"Text {needle!r} (occurrence {occurrence}) not found in document{tab_note}."
         )
-    raise ValueError(
-        f"Text {needle!r} (occurrence {occurrence}) not found in document{tab_note}."
+
+    if not _is_contiguous_span(found_pos, len(needle), starts, ends, containers):
+        raise ValueError(
+            f"Text {needle!r} (occurrence {occurrence}) in document{tab_note} is not a contiguous "
+            "span (it crosses a pending deletion, inline object, or table-cell boundary) and was "
+            "rejected to avoid modifying unselected content."
+        )
+
+    last_char_idx = found_pos + len(needle) - 1
+    return TextRange(
+        start_index=starts[found_pos],
+        end_index=ends[last_char_idx],
+        tab_id=resolved_tab_id,
+        segment_end_index=seg_ends[last_char_idx],
+        ends_on_protected_boundary=protected_flags[last_char_idx],
     )
 
 
-def body_end_index(doc: dict[str, Any], *, tab_id: str | None = None) -> tuple[int, str | None]:
+def body_end_index(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> tuple[int, str | None]:
     """Return the insertion index just before the final trailing newline of a body."""
-    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id)
+    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     content = doc_tab.get("body", {}).get("content", [])
     if not content:
         return 1, resolved_tab_id
@@ -305,44 +335,73 @@ def _render_paragraph_runs(
     return "".join(parts).rstrip("\n")
 
 
-def render_document_markdown(doc: dict[str, Any], *, tab_id: str | None = None) -> dict[str, Any]:
-    """Render a readable view of text, inline suggestions, links, comments, and suggestion threads."""
-    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id)
-    body_content = doc_tab.get("body", {}).get("content", [])
+def _render_structural_content(
+    content: list[dict[str, Any]],
+    links: list[dict[str, str]],
+    suggestions: list[dict[str, Any]],
+    *,
+    inline: bool = False,
+) -> list[str]:
+    """Recursively render paragraphs and tables (including nested tables inside cells)."""
     lines: list[str] = []
-    links: list[dict[str, str]] = []
-    suggestions: list[dict[str, Any]] = []
-
-    for structural in body_content:
+    for structural in content:
         if "paragraph" in structural:
             p = structural["paragraph"]
-            style = p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
-            prefix = {
-                "TITLE": "# ",
-                "HEADING_1": "# ",
-                "HEADING_2": "## ",
-                "HEADING_3": "### ",
-                "HEADING_4": "#### ",
-            }.get(style, "")
+            prefix = ""
+            if not inline:
+                style = p.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
+                prefix = {
+                    "TITLE": "# ",
+                    "HEADING_1": "# ",
+                    "HEADING_2": "## ",
+                    "HEADING_3": "### ",
+                    "HEADING_4": "#### ",
+                }.get(style, "")
             rendered = _render_paragraph_runs(p.get("elements", []), links, suggestions)
-            lines.append(f"{prefix}{rendered}" if rendered else "")
+            if inline:
+                if rendered:
+                    lines.append(rendered)
+            else:
+                lines.append(f"{prefix}{rendered}" if rendered else "")
         elif "table" in structural:
             rows = structural["table"].get("tableRows", [])
             for r_idx, row in enumerate(rows):
                 cells_txt: list[str] = []
                 for cell in row.get("tableCells", []):
-                    cell_parts: list[str] = []
-                    for cell_el in cell.get("content", []):
-                        if "paragraph" in cell_el:
-                            rendered_cell = _render_paragraph_runs(
-                                cell_el["paragraph"].get("elements", []), links, suggestions
-                            )
-                            if rendered_cell:
-                                cell_parts.append(rendered_cell)
+                    cell_parts = _render_structural_content(
+                        cell.get("content", []), links, suggestions, inline=True
+                    )
                     cells_txt.append(" ".join(cell_parts).strip().replace("\n", " "))
-                lines.append("| " + " | ".join(cells_txt) + " |")
-                if r_idx == 0:
-                    lines.append("| " + " | ".join("---" for _ in cells_txt) + " |")
+                if inline:
+                    lines.append(" | ".join(cells_txt))
+                else:
+                    lines.append("| " + " | ".join(cells_txt) + " |")
+                    if r_idx == 0:
+                        lines.append("| " + " | ".join("---" for _ in cells_txt) + " |")
+        elif "tableOfContents" in structural:
+            lines.extend(
+                _render_structural_content(
+                    structural["tableOfContents"].get("content", []),
+                    links,
+                    suggestions,
+                    inline=inline,
+                )
+            )
+    return lines
+
+
+def render_document_markdown(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> dict[str, Any]:
+    """Render a readable view of text, inline suggestions, links, comments, and suggestion threads."""
+    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
+    body_content = doc_tab.get("body", {}).get("content", [])
+    links: list[dict[str, str]] = []
+    suggestions: list[dict[str, Any]] = []
+    lines = _render_structural_content(body_content, links, suggestions, inline=False)
 
     return {
         "document_id": doc.get("documentId"),

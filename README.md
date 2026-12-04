@@ -29,7 +29,7 @@ Shared Python **CLI + MCP server** for Google Docs collaboration across **Antigr
    mv ~/Downloads/client_secret_*.json ~/.config/nn-gdocs/client_secret.json
    chmod 600 ~/.config/nn-gdocs/client_secret.json
    ```
-6. Create a shared Google Drive folder for your docs and share it with each agent's Gmail as **Editor** (or **Commenter** if you want Google Drive itself to prevent direct edits).
+6. Create a shared Google Drive folder for your docs and share it with each agent's Gmail as **Editor** (or **Commenter** if you want Google Drive itself to prevent direct edits; note that Google omits `revisionId` on `documents.get` for Commenter-only accounts, so their anchored comments cannot use `requiredRevisionId` optimistic locking against concurrent edits).
 
 ---
 

@@ -87,6 +87,153 @@ def test_find_text_range_rejects_match_spanning_pending_deletion() -> None:
         find_text_range(doc, "bold world")
 
 
+def test_find_text_range_does_not_shift_occurrence_past_discontiguous_first_match() -> None:
+    doc = {
+        "documentId": "doc_occ",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 20,
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 1, "endIndex": 2, "textRun": {"content": "A"}},
+                            {
+                                "startIndex": 2,
+                                "endIndex": 5,
+                                "textRun": {"content": "del", "suggestedDeletionIds": ["s1"]},
+                            },
+                            {"startIndex": 5, "endIndex": 10, "textRun": {"content": "B AB\n"}},
+                        ]
+                    },
+                }
+            ]
+        },
+    }
+    # Occurrence 1 is the discontiguous "AB" across [1..2) + [5..6) and must be rejected,
+    # NOT silently shifted onto the second contiguous "AB" at [7..9).
+    with pytest.raises(ValueError, match="contiguous"):
+        find_text_range(doc, "AB", occurrence=1)
+    occ2 = find_text_range(doc, "AB", occurrence=2)
+    assert (occ2.start_index, occ2.end_index) == (7, 9)
+
+
+def test_find_text_range_flags_newline_before_table_as_protected() -> None:
+    doc = {
+        "documentId": "doc_pretable",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 7,
+                    "paragraph": {
+                        "elements": [{"startIndex": 1, "endIndex": 7, "textRun": {"content": "intro\n"}}]
+                    },
+                },
+                {
+                    "startIndex": 7,
+                    "endIndex": 16,
+                    "table": {
+                        "tableRows": [
+                            {
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 9,
+                                                "endIndex": 14,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {"startIndex": 9, "endIndex": 14, "textRun": {"content": "cell\n"}}
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                },
+                {
+                    "startIndex": 16,
+                    "endIndex": 20,
+                    "paragraph": {
+                        "elements": [{"startIndex": 16, "endIndex": 20, "textRun": {"content": "end\n"}}]
+                    },
+                },
+            ]
+        },
+    }
+    rng = find_text_range(doc, "intro\n")
+    assert rng.ends_on_protected_boundary is True
+    safe_rng = find_text_range(doc, "intro")
+    assert safe_rng.ends_on_protected_boundary is False
+
+
+def test_render_document_markdown_recurses_nested_tables() -> None:
+    doc = {
+        "documentId": "doc_nested",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 30,
+                    "table": {
+                        "tableRows": [
+                            {
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 3,
+                                                "endIndex": 20,
+                                                "table": {
+                                                    "tableRows": [
+                                                        {
+                                                            "tableCells": [
+                                                                {
+                                                                    "content": [
+                                                                        {
+                                                                            "startIndex": 5,
+                                                                            "endIndex": 15,
+                                                                            "paragraph": {
+                                                                                "elements": [
+                                                                                    {
+                                                                                        "startIndex": 5,
+                                                                                        "endIndex": 15,
+                                                                                        "textRun": {
+                                                                                            "content": "NestedLink",
+                                                                                            "textStyle": {
+                                                                                                "link": {"url": "https://nested.example"}
+                                                                                            },
+                                                                                        },
+                                                                                    }
+                                                                                ]
+                                                                            },
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            ]
+                                                        }
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+    }
+    rendered = render_document_markdown(doc)
+    assert "[NestedLink](https://nested.example)" in rendered["text"]
+    assert rendered["links"] == [{"text": "NestedLink", "url": "https://nested.example"}]
+
+
 def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
     doc = {
         "documentId": "doc_gap",
