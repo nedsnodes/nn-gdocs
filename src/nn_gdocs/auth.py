@@ -37,7 +37,7 @@ SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/userinfo.email",
 )
 
-_SAFE_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
+_SAFE_ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._@-]*$")
 _ALLOWLISTED_OAUTH_ERRORS: tuple[str, ...] = (
     "invalid_grant",
     "unauthorized_client",
@@ -69,7 +69,7 @@ def client_secret_path() -> Path:
 
 
 def _validate_account_name(account: str) -> str:
-    cleaned = account.strip()
+    cleaned = account.strip().lower()
     if (
         not cleaned
         or cleaned in (".", "..")
@@ -77,7 +77,8 @@ def _validate_account_name(account: str) -> str:
         or ".." in cleaned
     ):
         raise ValueError(
-            f"Invalid account name {account!r}; use letters, digits, '.', '_', '-', or '@'."
+            f"Invalid account name {account!r}; start with a letter or digit and use "
+            "lowercase letters, digits, '.', '_', '-', or '@'."
         )
     return cleaned
 
@@ -105,11 +106,11 @@ def _ensure_private_app_dirs(target: Path) -> None:
     """Ensure app-owned config/tokens directories exist with mode 0700 on POSIX."""
     cfg = config_dir()
     tok = tokens_dir()
-    cfg.mkdir(parents=True, exist_ok=True)
+    cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         os.chmod(cfg, 0o700)
     if target.parent == tok or tok in target.parents:
-        tok.mkdir(parents=True, exist_ok=True)
+        tok.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(tok, 0o700)
     else:
@@ -146,7 +147,10 @@ def _account_lock(account: str) -> Iterator[None]:
     safe = _validate_account_name(account)
     lock_file = tokens_dir() / f".{safe}.lock"
     _ensure_private_app_dirs(lock_file)
-    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    lock_flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        lock_flags |= os.O_NOFOLLOW
+    fd = os.open(lock_file, lock_flags, 0o600)
     try:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -216,6 +220,15 @@ def login(account: str, *, open_browser: bool = True) -> Path:
             f"Ensure offline consent is granted and retry: nn-gdocs auth login {safe}"
         )
 
+    granted_scopes = set(creds.scopes or ())
+    missing_scopes = [scope for scope in SCOPES if scope not in granted_scopes]
+    if missing_scopes:
+        raise RuntimeError(
+            f"OAuth login for account {safe!r} did not grant all required scopes "
+            f"(missing: {', '.join(missing_scopes)}). "
+            f"Check all permission boxes on the consent screen and retry: nn-gdocs auth login {safe}"
+        )
+
     out = token_path(safe)
     with _account_lock(safe):
         _write_private_json(out, creds.to_json())
@@ -239,7 +252,7 @@ def load_credentials(
     with _account_lock(acct):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise RuntimeError(
                 f"Token file for account {acct!r} at {path} contains malformed JSON. "
                 f"Re-authenticate with: nn-gdocs auth login {acct}"
@@ -267,7 +280,7 @@ def load_credentials(
             )
 
         refreshed = False
-        if (creds.expired or force_refresh) and creds.refresh_token:
+        if (not creds.valid or force_refresh) and creds.refresh_token:
             try:
                 creds.refresh(Request())
             except RefreshError as exc:
@@ -315,8 +328,9 @@ def list_accounts() -> list[str]:
     with os.scandir(tdir) as entries:
         for entry in entries:
             name = entry.name
-            if name.endswith(".json") and not name.endswith((".lock", ".tmp")):
-                accounts.append(name[:-5])
+            if name.startswith(".") or not name.endswith(".json") or not entry.is_file():
+                continue
+            accounts.append(name[:-5])
     return sorted(accounts)
 
 

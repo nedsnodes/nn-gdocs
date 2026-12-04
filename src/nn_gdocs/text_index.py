@@ -82,6 +82,8 @@ def select_tab(
             raise ValueError(f"Tab {tab_id!r} not found. Available tabs: {', '.join(available)}")
         first = flat_tabs[0]
         return first["documentTab"], first.get("tabProperties", {}).get("tabId")
+    if tab_id is not None:
+        raise ValueError(f"Tab {tab_id!r} not found; document has no tabs.")
     return doc, None
 
 
@@ -112,18 +114,21 @@ def _iter_container_elements(
     container_id: str,
     segment_end: int | None,
     skip_suggested_deletions: bool,
+    skip_table_of_contents: bool = True,
 ) -> list[tuple[dict[str, Any], str, int | None, set[int]]]:
     """Yield ``(paragraph_element, container_id, segment_end, protected_end_indices)``.
 
     Protected end indices include the segment's final newline as well as the
-    newline immediately preceding any table (which Google Docs refuses to delete
-    or use as an insertion point at the table boundary).
+    newline immediately preceding any table, tableOfContents, or sectionBreak
+    (which Google Docs refuses to delete or use as an insertion point).
     """
     protected_ends: set[int] = set()
     if segment_end is not None:
         protected_ends.add(segment_end)
     for i in range(len(content) - 1):
-        if "paragraph" in content[i] and "table" in content[i + 1]:
+        if "paragraph" in content[i] and any(
+            k in content[i + 1] for k in ("table", "tableOfContents", "sectionBreak")
+        ):
             p_end = content[i].get("endIndex")
             if p_end is not None:
                 protected_ends.add(int(p_end))
@@ -155,9 +160,12 @@ def _iter_container_elements(
                             container_id=cell_container,
                             segment_end=cell_end,
                             skip_suggested_deletions=skip_suggested_deletions,
+                            skip_table_of_contents=skip_table_of_contents,
                         )
                     )
         elif "tableOfContents" in structural:
+            if skip_table_of_contents:
+                continue
             toc = structural["tableOfContents"]
             if skip_suggested_deletions and _has_deletion_marker(toc):
                 continue
@@ -168,6 +176,7 @@ def _iter_container_elements(
                     container_id=f"{container_id}/toc{idx}",
                     segment_end=_segment_end_of(toc_content),
                     skip_suggested_deletions=skip_suggested_deletions,
+                    skip_table_of_contents=skip_table_of_contents,
                 )
             )
     return out
@@ -178,6 +187,7 @@ def build_char_index_map(
     *,
     skip_suggested_deletions: bool = True,
     skip_suggested_insertions: bool = False,
+    skip_table_of_contents: bool = True,
 ) -> tuple[str, list[int], list[int], list[str], list[int | None], list[bool]]:
     """Build character-to-UTF-16 index tables plus structural container & boundary metadata."""
     chars: list[str] = []
@@ -193,6 +203,7 @@ def build_char_index_map(
         container_id="body",
         segment_end=body_end,
         skip_suggested_deletions=skip_suggested_deletions,
+        skip_table_of_contents=skip_table_of_contents,
     ):
         tr = pe.get("textRun")
         if not tr:
@@ -240,6 +251,7 @@ def find_text_range(
     tab_id: str | None = None,
     tab_id_only: bool = False,
     skip_suggested_deletions: bool = True,
+    skip_suggested_insertions: bool = False,
 ) -> TextRange:
     """Locate the Nth (1-based) visible occurrence of ``needle`` and validate contiguity.
 
@@ -255,7 +267,9 @@ def find_text_range(
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
     full_text, starts, ends, containers, seg_ends, protected_flags = build_char_index_map(
-        body_content, skip_suggested_deletions=skip_suggested_deletions
+        body_content,
+        skip_suggested_deletions=skip_suggested_deletions,
+        skip_suggested_insertions=skip_suggested_insertions,
     )
 
     search_from = 0
@@ -331,12 +345,16 @@ def _render_paragraph_runs(
                 {"type": "deletion", "ids": del_ids, "text": txt, "start": pe.get("startIndex")}
             )
 
-        if del_ids:
-            parts.append(f"[-SUGGESTED_DEL:{txt}]")
-        elif ins_ids:
-            parts.append(f"[+SUGGESTED_INS:{txt}]")
-        elif link_url and txt.strip():
-            parts.append(f"[{txt}]({link_url})")
+        has_nl = txt.endswith("\n")
+        body = txt[:-1] if has_nl else txt
+        nl = "\n" if has_nl else ""
+
+        if del_ids and body:
+            parts.append(f"[-SUGGESTED_DEL:{body}]{nl}")
+        elif ins_ids and body:
+            parts.append(f"[+SUGGESTED_INS:{body}]{nl}")
+        elif link_url and body.strip():
+            parts.append(f"[{body}]({link_url}){nl}")
         else:
             parts.append(txt)
     return "".join(parts).rstrip("\n")
@@ -390,7 +408,9 @@ def _render_structural_content(
                         inline=True,
                         inherited_deletion_ids=c_del_ids,
                     )
-                    cells_txt.append(" ".join(cell_parts).strip().replace("\n", " "))
+                    cells_txt.append(
+                        " ".join(cell_parts).strip().replace("\n", " ").replace("|", r"\|")
+                    )
                 if inline:
                     lines.append(" | ".join(cells_txt))
                 else:
@@ -425,11 +445,20 @@ def render_document_markdown(
     suggestions: list[dict[str, Any]] = []
     lines = _render_structural_content(body_content, links, suggestions, inline=False)
 
+    available_tabs = [
+        {
+            "tab_id": t.get("tabProperties", {}).get("tabId"),
+            "title": t.get("tabProperties", {}).get("title"),
+        }
+        for t in _flatten_tabs(doc.get("tabs") or [])
+    ]
+
     return {
         "document_id": doc.get("documentId"),
         "title": doc.get("title"),
         "revision_id": doc.get("revisionId"),
         "tab_id": resolved_tab_id,
+        "tabs": available_tabs,
         "text": "\n".join(lines).strip(),
         "links": links,
         "suggestions": suggestions,

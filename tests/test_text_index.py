@@ -270,9 +270,125 @@ def test_deleted_table_of_contents_is_marked_in_read_and_skipped_in_find() -> No
         },
     }
     rendered = render_document_markdown(doc)
-    assert "[-SUGGESTED_DEL:Budget\n]" in rendered["text"]
+    assert "[-SUGGESTED_DEL:Budget]" in rendered["text"]
     rng = find_text_range(doc, "Budget", occurrence=1)
     assert (rng.start_index, rng.end_index) == (10, 16)
+
+
+def test_live_table_of_contents_is_skipped_in_find_and_newline_before_toc_protected() -> None:
+    doc = {
+        "documentId": "doc_live_toc",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 7,
+                    "paragraph": {
+                        "elements": [{"startIndex": 1, "endIndex": 7, "textRun": {"content": "Title\n"}}]
+                    },
+                },
+                {
+                    "startIndex": 7,
+                    "endIndex": 20,
+                    "tableOfContents": {
+                        "content": [
+                            {
+                                "startIndex": 8,
+                                "endIndex": 20,
+                                "paragraph": {
+                                    "elements": [
+                                        {"startIndex": 8, "endIndex": 20, "textRun": {"content": "Architecture\n"}}
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                },
+                {
+                    "startIndex": 20,
+                    "endIndex": 33,
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 20, "endIndex": 33, "textRun": {"content": "Architecture\n"}}
+                        ]
+                    },
+                },
+            ]
+        },
+    }
+    rng = find_text_range(doc, "Architecture", occurrence=1)
+    assert (rng.start_index, rng.end_index) == (20, 32)
+    pre_toc = find_text_range(doc, "Title\n")
+    assert pre_toc.ends_on_protected_boundary is True
+
+
+def test_skip_suggested_insertions_for_direct_edit_targeting() -> None:
+    doc = {
+        "documentId": "doc_ins",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 20,
+                    "paragraph": {
+                        "elements": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 8,
+                                "textRun": {"content": "Budget ", "suggestedInsertionIds": ["sug.1"]},
+                            },
+                            {"startIndex": 8, "endIndex": 15, "textRun": {"content": "Budget\n"}},
+                        ]
+                    },
+                }
+            ]
+        },
+    }
+    suggest_rng = find_text_range(doc, "Budget", occurrence=1, skip_suggested_insertions=False)
+    assert (suggest_rng.start_index, suggest_rng.end_index) == (1, 7)
+    live_rng = find_text_range(doc, "Budget", occurrence=1, skip_suggested_insertions=True)
+    assert (live_rng.start_index, live_rng.end_index) == (8, 14)
+
+
+def test_select_tab_rejects_explicit_tab_on_legacy_doc_without_tabs() -> None:
+    legacy_doc = {"documentId": "legacy", "body": {"content": []}}
+    with pytest.raises(ValueError, match="document has no tabs"):
+        select_tab(legacy_doc, tab_id="t.0")
+
+
+def test_render_escapes_table_pipes_and_lists_tabs() -> None:
+    doc = _sample_tabbed_doc()
+    doc["tabs"][0]["documentTab"]["body"]["content"].append(
+        {
+            "startIndex": 22,
+            "endIndex": 40,
+            "table": {
+                "tableRows": [
+                    {
+                        "tableCells": [
+                            {
+                                "content": [
+                                    {
+                                        "startIndex": 24,
+                                        "endIndex": 39,
+                                        "paragraph": {
+                                            "elements": [
+                                                {"startIndex": 24, "endIndex": 39, "textRun": {"content": "Sales | Support\n"}}
+                                            ]
+                                        },
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+        }
+    )
+    rendered = render_document_markdown(doc)
+    assert r"Sales \| Support" in rendered["text"]
+    assert rendered["tabs"] == [{"tab_id": "t.0", "title": "Main"}]
+    assert "[ world](https://example.com)" in rendered["text"]
 
 
 def test_enclosing_deletion_takes_precedence_over_inner_suggested_insertion() -> None:
@@ -326,7 +442,7 @@ def test_enclosing_deletion_takes_precedence_over_inner_suggested_insertion() ->
         },
     }
     rendered = render_document_markdown(doc)
-    assert "[-SUGGESTED_DEL:Target ]" in rendered["text"]
+    assert "[-SUGGESTED_DEL:Target]" in rendered["text"]
     assert "[+SUGGESTED_INS:Target" not in rendered["text"]
     assert any(s["type"] == "insertion" and s["ids"] == ["sug.ins_run"] for s in rendered["suggestions"])
     assert any(s["type"] == "deletion" and s["ids"] == ["sug.del_row"] for s in rendered["suggestions"])
@@ -506,7 +622,7 @@ def test_render_document_markdown_preserves_table_links_suggestions_and_threads(
     rendered = render_document_markdown(doc)
     assert "[-SUGGESTED_DEL: old]" in rendered["text"]
     assert "[DocLink](https://docs.example/1)" in rendered["text"]
-    assert "[+SUGGESTED_INS: added ]" in rendered["text"]
+    assert "[+SUGGESTED_INS: added]" in rendered["text"]
     assert any(s["ids"] == ["sug.cell"] for s in rendered["suggestions"])
     assert {"text": "DocLink", "url": "https://docs.example/1"} in rendered["links"]
     assert rendered["suggestion_threads"] == [{"suggestionId": "sug.1", "status": "OPEN"}]

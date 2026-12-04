@@ -93,6 +93,16 @@ def test_url_and_folder_extraction_and_validation() -> None:
     )
     with pytest.raises(ValueError, match="Invalid Google Drive folder ID"):
         extract_folder_id("abc' or '1'='1")
+    for bad_doc in (
+        "",
+        "   ",
+        "ANY_FILE_ID?alt=media#",
+        "../files?q=all#",
+        "https://drive.google.com/file/d/abc123/view",
+        "https://docs.google.com/document/d/doc_123/edit?tab=",
+    ):
+        with pytest.raises(ValueError):
+            extract_doc_and_tab(bad_doc)
 
 
 def test_suggest_replace_and_protected_newline_bounds() -> None:
@@ -167,6 +177,13 @@ def test_append_comment_reply_and_link_payloads() -> None:
     with pytest.raises(ValueError, match="suggestion-thread replies"):
         build_reply_comment_requests(suggestion_id="s1", content="bad", assignee_email="a@example.com")
 
+    with pytest.raises(ValueError, match="must not be empty"):
+        build_insert_after_requests(rng, "", write_mode="EDIT")
+    with pytest.raises(ValueError, match="must not be empty"):
+        build_append_requests("", write_mode="EDIT")
+    with pytest.raises(ValueError, match="must not be empty"):
+        build_insert_comment_requests(rng, "")
+
     link_payload = build_link_requests(rng, "https://docs.google.com/document/d/abc/edit", required_revision_id="rev42")
     assert link_payload["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev42"}
 
@@ -216,6 +233,44 @@ def test_url_tab_targeting_revision_control_and_zero_posts_on_rejected_match() -
     # Explicitly empty --tab "" must fail with zero POSTs even when URL has ?tab=t.nested
     with pytest.raises(ValueError, match="Tab selector must not be empty"):
         stale_client.append_text(nested_url, text="nope", tab_id="")
+
+    # Comment write_mode reports COMMENT and handles null writeControl safely
+    comment_res = client.comment(nested_url, quote="hello", text="note")
+    assert comment_res.write_mode == "COMMENT"
+
+    # Direct EDIT mode skips pending insertions when resolving duplicate occurrences
+    ins_doc = {
+        "documentId": "doc_ins_edit",
+        "revisionId": "rev7",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 20,
+                    "paragraph": {
+                        "elements": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 8,
+                                "textRun": {"content": "Budget ", "suggestedInsertionIds": ["sug.1"]},
+                            },
+                            {"startIndex": 8, "endIndex": 15, "textRun": {"content": "Budget\n"}},
+                        ]
+                    },
+                }
+            ]
+        },
+    }
+    edit_posts: list[dict] = []
+    edit_client = _make_mock_client(
+        lambda r: httpx.Response(200, json=ins_doc)
+        if r.method == "GET"
+        else (edit_posts.append(json.loads(r.content)) or httpx.Response(200, json={"writeControl": None}))
+    )
+    edit_client.replace_text("doc_ins_edit", find="Budget", replace="Plan", write_mode="EDIT")
+    assert edit_posts[-1]["requests"][1]["deleteContentRange"]["range"] == {"startIndex": 8, "endIndex": 14}
+    edit_client.link_text("doc_ins_edit", text="Budget", url="https://example.com")
+    assert edit_posts[-1]["requests"][0]["updateTextStyle"]["range"] == {"startIndex": 8, "endIndex": 14}
 
 
 def test_partial_comment_failure_raises_with_reread_warning() -> None:
@@ -324,6 +379,59 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
     long_name = "a" * 217 + ".md"
     long_res = mcp_server.gdocs_export_md("doc_abc", output_path=long_name, overwrite=False)
     assert Path(long_res["output_path"]).exists()
+
+    # Symlink escape inside export_root must be rejected
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret", encoding="utf-8")
+    symlink_file = export_root / "escape_link.md"
+    symlink_file.symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes configured export directory"):
+        mcp_server.gdocs_export_md("doc_abc", output_path="escape_link.md", overwrite=True)
+    assert outside.read_text(encoding="utf-8") == "secret"
+
+    # SMB fallback when os.link raises EOPNOTSUPP preserves overwrite=False and 0600 mode
+    import errno as _errno
+
+    def fake_link(*_args, **_kwargs):
+        raise OSError(_errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr("nn_gdocs.client.os.link", fake_link)
+    monkeypatch.setattr("nn_gdocs.client._supports_safe_dir_fd", lambda: True)
+    smb_file = export_root / "smb_doc.md"
+    mcp_server.gdocs_export_md("doc_abc", output_path="smb_doc.md", overwrite=False)
+    assert smb_file.read_text(encoding="utf-8").startswith("# Title")
+    assert (smb_file.stat().st_mode & 0o777) == 0o600
+    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+        mcp_server.gdocs_export_md("doc_abc", output_path="smb_doc.md", overwrite=False)
+
+    # CLI atomic export preserves existing file if os.replace fails
+    cli_dest = tmp_path / "keep.md"
+    cli_dest.write_text("original bytes", encoding="utf-8")
+    monkeypatch.setattr(
+        "nn_gdocs.client.os.replace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        client.export_markdown("doc_abc", output_path=cli_dest, overwrite=True)
+    assert cli_dest.read_text(encoding="utf-8") == "original bytes"
+
+
+def test_drive_error_reasons_are_surfaced_without_raw_message_leak() -> None:
+    body = json.dumps(
+        {
+            "error": {
+                "code": 403,
+                "message": "PRIVATE_FILENAME_SHOULD_NOT_LEAK",
+                "errors": [{"reason": "exportSizeLimitExceeded"}],
+            }
+        }
+    )
+    client = _make_mock_client(lambda _r: httpx.Response(403, text=body))
+    with pytest.raises(RuntimeError) as exc_info:
+        client.export_markdown("doc_big")
+    msg = str(exc_info.value)
+    assert "exportSizeLimitExceeded" in msg
+    assert "PRIVATE_FILENAME_SHOULD_NOT_LEAK" not in msg
 
 
 def test_mcp_export_unsupported_platform_fails_before_fetch(
