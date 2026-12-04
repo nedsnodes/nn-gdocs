@@ -3,26 +3,33 @@
 Shared Python **CLI + MCP server** for Google Docs collaboration across **Antigravity**, **Claude Code**, and **Codex**, built directly on Google Docs API v1 and Google Drive API v3:
 
 - **Native Suggested Edits** (`writeControl.writeMode = "SUGGEST"`)
-- **Inline text-anchored comments** (`insertComment` with exact UTF-16 ranges)
-- **Thread replies & resolution** (`addCommentReply`)
+- **Inline text-anchored comments** (`insertComment` with exact UTF-16 ranges & concurrency checks)
+- **Comment & suggestion thread replies / resolution** (`addCommentReply` with `commentId` or `suggestionId`)
 - **Direct edits, clickable hyperlinks & Markdown doc creation** (`writeMode = "EDIT"`, Drive v3 `text/markdown` upload)
-- **Markdown export** (`gdocs_export_md` / `nn-gdocs export` via Drive v3 `text/markdown` export)
+- **Markdown export** (`gdocs_export_md` / `nn-gdocs export` via Drive v3 `text/markdown` export; 10 MB Drive export limit; uploads >5 MB require resumable upload)
 - **Per-agent Gmail identities** (each agent pins its own `NN_GDOCS_ACCOUNT` in its MCP config)
 
 ---
 
-## 1. One-Time Google Cloud Setup
+## 1. One-Time Google Cloud Setup (Long-Lived Tokens, \$0)
+
+> **Why per-agent Gmail OAuth instead of Service Accounts?** Google Cloud Service Accounts display raw `...@<project>.iam.gserviceaccount.com` robot identities on Google Docs comments and Suggested Edits. Using dedicated free Gmail accounts gives each agent a clean display name and avatar at \$0 cost.
 
 1. Create (or select) a Google Cloud project in [Google Cloud Console](https://console.cloud.google.com/).
 2. Enable both **Google Docs API** and **Google Drive API**.
-3. Under **Google Auth Platform → Audience**, choose **External**, keep publishing status in **Testing**, and add your personal Gmail plus each agent's dedicated Gmail under **Test users**.
-4. Under **Google Auth Platform → Clients**, create a **Desktop app** OAuth 2.0 client, download its JSON, and save it with `0600` permissions:
+3. Configure **Google Auth Platform → Branding**:
+   - Fill in **App name**, **User support email**, **Application home page**, **Application privacy policy link**, and **Authorized domains**.
+   - Leave **App logo** empty (uploading a logo triggers Google verification).
+4. Under **Google Auth Platform → Audience**, choose **External** and click **Publish app** to switch from *Testing* to **In production** (do **not** submit for Google verification):
+   - **Why:** External apps left in *Testing* forcibly expire OAuth refresh tokens after **7 days**. Switching to **In production (unverified)** is free (\$0), supports up to 100 users, and makes newly minted refresh tokens **long-lived** (valid indefinitely unless unused for 6 months, revoked, or exceeding Google's 100-token per-client limit).
+   - **Important:** Any token minted *before* clicking **Publish app** still expires after 7 days—re-run `nn-gdocs auth login <agent>` once per agent after publishing (click **Advanced → Go to \<App Name\> (unsafe) → Continue** on the unverified interstitial).
+5. Under **Google Auth Platform → Clients**, create a **Desktop app** OAuth 2.0 client, download its JSON, and save it with private permissions:
    ```bash
-   mkdir -p ~/.config/nn-gdocs
+   mkdir -p -m 700 ~/.config/nn-gdocs
    mv ~/Downloads/client_secret_*.json ~/.config/nn-gdocs/client_secret.json
    chmod 600 ~/.config/nn-gdocs/client_secret.json
    ```
-5. Create a shared Google Drive folder for your docs and share it with each agent's Gmail as **Editor** (or **Commenter** if you want Google Drive itself to prevent direct edits).
+6. Create a shared Google Drive folder for your docs and share it with each agent's Gmail as **Editor** (or **Commenter** if you want Google Drive itself to prevent direct edits; note that Google omits `revisionId` on `documents.get` for Commenter-only accounts, so their anchored comments cannot use `requiredRevisionId` optimistic locking against concurrent edits).
 
 ---
 
@@ -40,16 +47,25 @@ uv sync
 "$UV_PROJECT_ENVIRONMENT/bin/nn-gdocs" auth login claude
 "$UV_PROJECT_ENVIRONMENT/bin/nn-gdocs" auth login codex
 
-# Verify:
-"$UV_PROJECT_ENVIRONMENT/bin/nn-gdocs" auth list
-"$UV_PROJECT_ENVIRONMENT/bin/nn-gdocs" -a agy auth whoami
+# Verify all tokens refresh cleanly and authenticate:
+"$UV_PROJECT_ENVIRONMENT/bin/nn-gdocs" auth status
 ```
+
+### Headless Linux Server Setup (No Browser Needed)
+OAuth token JSON files are OS-independent. On a headless Linux server:
+1. Create a local Linux virtualenv using `UV_PROJECT_ENVIRONMENT="$HOME/.local/share/nn-gdocs-venv" uv sync`.
+2. Either:
+   - **One-time copy from desktop:** Copy `~/.config/nn-gdocs/` to the server and enforce `chmod 700 ~/.config/nn-gdocs ~/.config/nn-gdocs/tokens` and `chmod 600 ~/.config/nn-gdocs/client_secret.json ~/.config/nn-gdocs/tokens/*.json`.
+   - **Shared config store:** Place `client_secret.json` and `tokens/` in a private, non-git directory (`0700` dirs / `0600` files) accessible to both machines, and set `NN_GDOCS_CONFIG_DIR` in your shell **and** in each agent's MCP `env` block below. Token refreshes write atomically with per-account locking.
+   - **Trust boundary note:** Any process that can read a shared `NN_GDOCS_CONFIG_DIR` can access every agent token stored in it. If you want strict OS-level separation between agents, give each agent its own `NN_GDOCS_CONFIG_DIR`.
 
 ---
 
 ## 3. Wire Into Antigravity, Claude Code, and Codex
 
-Each agent runs the same local MCP server binary, locked to its own Gmail identity via `NN_GDOCS_ACCOUNT` (and defaulting folder listing / doc creation to `NN_GDOCS_DEFAULT_FOLDER`):
+Each agent runs the same local MCP server binary, locked to its own Gmail identity via `NN_GDOCS_ACCOUNT` (and defaulting folder listing / doc creation to `NN_GDOCS_DEFAULT_FOLDER`). Optional env vars:
+- `NN_GDOCS_CONFIG_DIR`: custom config/token directory (default `~/.config/nn-gdocs`).
+- `NN_GDOCS_EXPORT_DIR`: enables writing exported Markdown files over MCP strictly inside this directory (when unset, `gdocs_export_md` returns Markdown inline only).
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`)
 ```json
@@ -91,10 +107,14 @@ NN_GDOCS_DEFAULT_FOLDER = "<YOUR_SHARED_FOLDER_ID>"
 ## 4. CLI Quick Reference
 
 ```bash
+# Check token refreshability & identity across all saved accounts (or one with -a):
+nn-gdocs auth status
+nn-gdocs -a agy auth status
+
 # Browse shared folder:
 nn-gdocs -a agy list-folder <FOLDER_ID>
 
-# Read doc (text, clickable links, inline suggestions, comments):
+# Read doc (text, clickable links, inline suggestions, comments, suggestion threads):
 nn-gdocs -a agy read <DOC_ID>
 
 # Export a Google Doc straight to Markdown (.md):
@@ -106,8 +126,9 @@ nn-gdocs -a agy suggest-replace <DOC_ID> --find "old phrase" --replace "better p
 # Add a native text-anchored inline comment:
 nn-gdocs -a agy comment <DOC_ID> --quote "exact phrase in doc" --text "Should we tighten this?"
 
-# Reply to (or resolve) a comment thread:
+# Reply to (or resolve) a comment or suggestion thread:
 nn-gdocs -a agy reply <DOC_ID> --comment-id <COMMENT_ID> --text "Looks good!" --resolve
+nn-gdocs -a agy reply <DOC_ID> --suggestion-id <SUGGESTION_ID> --text "Accepting this wording."
 
 # Direct edit + clickable link (when explicitly writing/editing):
 nn-gdocs -a agy edit-replace <DOC_ID> --find "TBD" --replace "NN Naming Rules"

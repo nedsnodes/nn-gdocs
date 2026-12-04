@@ -28,7 +28,8 @@ def _folder(folder_id_or_url: str | None) -> str | None:
 @mcp.tool()
 def gdocs_whoami() -> dict[str, Any]:
     """Return the agent handle and Google email currently active for this MCP server."""
-    return _client().whoami()
+    with _client() as client:
+        return client.whoami()
 
 
 @mcp.tool()
@@ -37,22 +38,44 @@ def gdocs_list_folder(folder_id_or_url: str | None = None) -> list[dict[str, Any
     folder = _folder(folder_id_or_url)
     if not folder:
         raise ValueError("Provide folder_id_or_url or set NN_GDOCS_DEFAULT_FOLDER.")
-    return _client().list_folder(folder)
+    with _client() as client:
+        return client.list_folder(folder)
 
 
 @mcp.tool()
 def gdocs_read(doc_id_or_url: str, tab_id: str | None = None) -> dict[str, Any]:
-    """Read a Google Doc including text, clickable links, inline suggestions, and comments."""
-    return _client().read_doc(doc_id_or_url, tab_id=tab_id)
+    """Read a Google Doc including text, clickable links, inline suggestions, comments, and threads."""
+    with _client() as client:
+        return client.read_doc(doc_id_or_url, tab_id=tab_id)
 
 
 @mcp.tool()
 def gdocs_export_md(
     doc_id_or_url: str,
     output_path: str | None = None,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Export a Google Doc directly to Markdown (returns text, or writes to output_path if given)."""
-    return _client().export_markdown(doc_id_or_url, output_path=output_path)
+    """Export a Google Doc directly to Markdown.
+
+    Returns Markdown inline by default. Writing to ``output_path`` over MCP is
+    only permitted when ``NN_GDOCS_EXPORT_DIR`` is configured and the resolved
+    target stays strictly inside that directory.
+    """
+    allowed_dir: str | None = None
+    if output_path is not None:
+        allowed_dir = os.environ.get("NN_GDOCS_EXPORT_DIR")
+        if not allowed_dir:
+            raise ValueError(
+                "Writing exported files over MCP is disabled unless NN_GDOCS_EXPORT_DIR is set. "
+                "Omit output_path to return Markdown inline."
+            )
+    with _client() as client:
+        return client.export_markdown(
+            doc_id_or_url,
+            output_path=output_path,
+            allowed_dir=allowed_dir,
+            overwrite=overwrite,
+        )
 
 
 @mcp.tool()
@@ -62,11 +85,12 @@ def gdocs_create(
     folder_id_or_url: str | None = None,
 ) -> dict[str, Any]:
     """Create a new Google Doc in the shared folder (optionally populated from Markdown with links/tables)."""
-    return _client().create_doc(
-        title,
-        folder_id_or_url=_folder(folder_id_or_url),
-        markdown=markdown,
-    )
+    with _client() as client:
+        return client.create_doc(
+            title,
+            folder_id_or_url=_folder(folder_id_or_url),
+            markdown=markdown,
+        )
 
 
 @mcp.tool()
@@ -78,14 +102,15 @@ def gdocs_suggest_replace(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Submit a native green-bracket Suggested Edit replacing ``find`` with ``replace``."""
-    return _client().replace_text(
-        doc_id_or_url,
-        find=find,
-        replace=replace,
-        write_mode="SUGGEST",
-        occurrence=occurrence,
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.replace_text(
+            doc_id_or_url,
+            find=find,
+            replace=replace,
+            write_mode="SUGGEST",
+            occurrence=occurrence,
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
@@ -97,14 +122,15 @@ def gdocs_suggest_insert(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Submit a native green-bracket Suggested Insertion immediately after ``after``."""
-    return _client().insert_after(
-        doc_id_or_url,
-        after=after,
-        text=text,
-        write_mode="SUGGEST",
-        occurrence=occurrence,
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.insert_after(
+            doc_id_or_url,
+            after=after,
+            text=text,
+            write_mode="SUGGEST",
+            occurrence=occurrence,
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
@@ -116,14 +142,15 @@ def gdocs_edit_replace(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Directly replace live text (writeMode=EDIT). Use only when asked to edit directly."""
-    return _client().replace_text(
-        doc_id_or_url,
-        find=find,
-        replace=replace,
-        write_mode="EDIT",
-        occurrence=occurrence,
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.replace_text(
+            doc_id_or_url,
+            find=find,
+            replace=replace,
+            write_mode="EDIT",
+            occurrence=occurrence,
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
@@ -135,14 +162,15 @@ def gdocs_edit_insert(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Directly insert live text after ``after`` (writeMode=EDIT). Use only when asked to edit directly."""
-    return _client().insert_after(
-        doc_id_or_url,
-        after=after,
-        text=text,
-        write_mode="EDIT",
-        occurrence=occurrence,
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.insert_after(
+            doc_id_or_url,
+            after=after,
+            text=text,
+            write_mode="EDIT",
+            occurrence=occurrence,
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
@@ -153,12 +181,13 @@ def gdocs_edit_append(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Append text to the end of a doc/tab (live edit by default, or Suggested Edit if as_suggestion=True)."""
-    return _client().append_text(
-        doc_id_or_url,
-        text=text,
-        write_mode="SUGGEST" if as_suggestion else "EDIT",
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.append_text(
+            doc_id_or_url,
+            text=text,
+            write_mode="SUGGEST" if as_suggestion else "EDIT",
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
@@ -170,13 +199,14 @@ def gdocs_edit_link(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Make an existing text span in the doc a clickable hyperlink."""
-    return _client().link_text(
-        doc_id_or_url,
-        text=text,
-        url=url,
-        occurrence=occurrence,
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.link_text(
+            doc_id_or_url,
+            text=text,
+            url=url,
+            occurrence=occurrence,
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
@@ -189,34 +219,38 @@ def gdocs_comment(
     tab_id: str | None = None,
 ) -> dict[str, Any]:
     """Add a native inline comment anchored to the exact highlighted ``quote`` text."""
-    return _client().comment(
-        doc_id_or_url,
-        quote=quote,
-        text=text,
-        occurrence=occurrence,
-        assignee=assignee,
-        tab_id=tab_id,
-    ).model_dump()
+    with _client() as client:
+        return client.comment(
+            doc_id_or_url,
+            quote=quote,
+            text=text,
+            occurrence=occurrence,
+            assignee=assignee,
+            tab_id=tab_id,
+        ).model_dump()
 
 
 @mcp.tool()
 def gdocs_reply(
     doc_id_or_url: str,
-    comment_id: str,
     text: str,
+    comment_id: str | None = None,
+    suggestion_id: str | None = None,
     resolve: bool = False,
     reopen: bool = False,
     assignee: str | None = None,
 ) -> dict[str, Any]:
     """Reply to (and optionally resolve/reopen) an existing comment or suggestion thread."""
-    return _client().reply(
-        doc_id_or_url,
-        comment_id=comment_id,
-        text=text,
-        resolve=resolve,
-        reopen=reopen,
-        assignee=assignee,
-    ).model_dump()
+    with _client() as client:
+        return client.reply(
+            doc_id_or_url,
+            comment_id=comment_id,
+            suggestion_id=suggestion_id,
+            text=text,
+            resolve=resolve,
+            reopen=reopen,
+            assignee=assignee,
+        ).model_dump()
 
 
 def main() -> None:
