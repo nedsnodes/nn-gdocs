@@ -275,6 +275,65 @@ def test_deleted_table_of_contents_is_marked_in_read_and_skipped_in_find() -> No
     assert (rng.start_index, rng.end_index) == (10, 16)
 
 
+def test_enclosing_deletion_takes_precedence_over_inner_suggested_insertion() -> None:
+    doc = {
+        "documentId": "doc_mixed_sug",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 15,
+                    "table": {
+                        "tableRows": [
+                            {
+                                "suggestedDeletionIds": ["sug.del_row"],
+                                "tableCells": [
+                                    {
+                                        "content": [
+                                            {
+                                                "startIndex": 3,
+                                                "endIndex": 10,
+                                                "paragraph": {
+                                                    "elements": [
+                                                        {
+                                                            "startIndex": 3,
+                                                            "endIndex": 10,
+                                                            "textRun": {
+                                                                "content": "Target\n",
+                                                                "suggestedInsertionIds": ["sug.ins_run"],
+                                                            },
+                                                        }
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+                {
+                    "startIndex": 15,
+                    "endIndex": 23,
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 15, "endIndex": 22, "textRun": {"content": "Target\n"}}
+                        ]
+                    },
+                },
+            ]
+        },
+    }
+    rendered = render_document_markdown(doc)
+    assert "[-SUGGESTED_DEL:Target ]" in rendered["text"]
+    assert "[+SUGGESTED_INS:Target" not in rendered["text"]
+    assert any(s["type"] == "insertion" and s["ids"] == ["sug.ins_run"] for s in rendered["suggestions"])
+    assert any(s["type"] == "deletion" and s["ids"] == ["sug.del_row"] for s in rendered["suggestions"])
+    rng = find_text_range(doc, "Target", occurrence=1)
+    assert (rng.start_index, rng.end_index) == (15, 21)
+
+
 def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
     doc = {
         "documentId": "doc_gap",

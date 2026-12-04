@@ -263,6 +263,11 @@ def test_list_folder_pagination_and_create_doc_multipart() -> None:
     assert "# Hi 🚀" in raw_body
 
 
+@pytest.mark.skipif(
+    not hasattr(__import__("os"), "supports_dir_fd")
+    or __import__("os").name != "posix",
+    reason="POSIX dir_fd containment test",
+)
 def test_export_markdown_cli_and_mcp_containment_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -315,7 +320,18 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
     assert (fresh.stat().st_mode & 0o777) == 0o600
     assert list(export_root.glob("*.tmp")) == []
 
-    # Non-POSIX (no dir_fd) fails cleanly BEFORE fetching the document
+    # Long valid filename (220 bytes) succeeds because temp filename is fixed-length
+    long_name = "a" * 217 + ".md"
+    long_res = mcp_server.gdocs_export_md("doc_abc", output_path=long_name, overwrite=False)
+    assert Path(long_res["output_path"]).exists()
+
+
+def test_mcp_export_unsupported_platform_fails_before_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    export_root = tmp_path / "exports"
+    export_root.mkdir()
+    monkeypatch.setenv("NN_GDOCS_EXPORT_DIR", str(export_root))
     monkeypatch.setattr("nn_gdocs.client._supports_safe_dir_fd", lambda: False)
     fetch_called = False
 

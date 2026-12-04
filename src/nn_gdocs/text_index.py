@@ -326,12 +326,15 @@ def _render_paragraph_runs(
             suggestions.append(
                 {"type": "insertion", "ids": ins_ids, "text": txt, "start": pe.get("startIndex")}
             )
-            parts.append(f"[+SUGGESTED_INS:{txt}]")
-        elif del_ids:
+        if del_ids:
             suggestions.append(
                 {"type": "deletion", "ids": del_ids, "text": txt, "start": pe.get("startIndex")}
             )
+
+        if del_ids:
             parts.append(f"[-SUGGESTED_DEL:{txt}]")
+        elif ins_ids:
+            parts.append(f"[+SUGGESTED_INS:{txt}]")
         elif link_url and txt.strip():
             parts.append(f"[{txt}]({link_url})")
         else:

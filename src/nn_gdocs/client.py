@@ -339,7 +339,7 @@ def _write_contained_file(
 
         filename = rel_parts[-1]
         data = content.encode()
-        tmp_name = f".{filename}.{uuid.uuid4().hex}.tmp"
+        tmp_name = f".nn-gdocs-{uuid.uuid4().hex}.tmp"
         tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             tmp_flags |= os.O_NOFOLLOW
