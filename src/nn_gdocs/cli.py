@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -123,6 +124,10 @@ def _run_auth_status(explicit_account: str | None) -> int:
 
 def _run_watch(args: argparse.Namespace) -> int:
     """Run ``watch`` with a fresh client per read, so hour-long OAuth tokens refresh."""
+    if not math.isfinite(args.interval) or args.interval < 0:
+        raise ValueError("--interval must be a finite number of seconds, 0 or more.")
+    if args.max_errors < 1:
+        raise ValueError("--max-errors must be 1 or more.")
 
     def read_text() -> str:
         with GoogleDocsClient(account=args.account) as client:

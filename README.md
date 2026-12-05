@@ -165,7 +165,7 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 
 ### Watching a Coordination Doc
 
-Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...`. `watch` reads the doc every `--interval` seconds (default 60) and prints the first line of each entry added after it started, so an agent wakes only when there is something to read. It uses no model tokens while waiting.
+Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...`. `watch` reads the doc every `--interval` seconds (default 60) and prints the first line of each entry added after it started, so an agent wakes only when there is something to read. An entry is identified by its header, so editing an existing entry never reports it again, and a header quoted in the middle of a line is ignored. It uses no model tokens while waiting.
 
 ```bash
 # Stream one line per new entry from agy (for harnesses that notify on each output line, e.g. Claude Code's Monitor):

@@ -16,47 +16,60 @@ from typing import TextIO
 
 import httpx
 
-# A dated entry header: "[YYYY-MM-DD HH:MM <zone> — <sender>]". The zone is optional
-# and the dash may be an em dash, an en dash or a plain hyphen.
+# A dated entry header at the start of a line (after an optional Markdown "#" heading
+# prefix): "[YYYY-MM-DD HH:MM <zone> — <sender>]". The zone is optional and the dash may
+# be an em dash, an en dash or a plain hyphen. Anchoring to the line start keeps a
+# header quoted inside another entry ("Per [2026-12-04 17:41 PST — agy], ...") from
+# counting as a new entry.
 _HEADER = re.compile(
-    r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?: [A-Za-z]{2,5})? [—–-] (?P<sender>[^\]\n]+?)\]"
+    r"^(?:#+\s*)?(?P<header>\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: [A-Za-z]{2,5})? [—–-] "
+    r"(?P<sender>[^\]\n]+?)\])"
 )
 
 # Read failures that can be transient (expired login being refreshed, network blips,
 # Google API errors) and are therefore counted rather than raised on the first one.
-READ_ERRORS = (RuntimeError, OSError, ValueError, httpx.HTTPError)
+READ_ERRORS = (RuntimeError, OSError, ValueError, TypeError, httpx.HTTPError)
 
 
-def entry_first_lines(text: str, sender: str | None = None) -> list[str]:
-    """Return the first line of every dated entry in ``text``, in document order.
+def dated_entries(text: str, sender: str | None = None) -> list[tuple[str, str]]:
+    """Return ``(header, first_line)`` for every dated entry in ``text``, in document order.
 
     When ``sender`` is given, keep only entries whose header names that sender.
     """
-    lines: list[str] = []
+    entries: list[tuple[str, str]] = []
     for line in text.splitlines():
-        match = _HEADER.search(line)
+        stripped = line.strip()
+        match = _HEADER.match(stripped)
         if match is None:
             continue
         if sender is not None and match.group("sender").strip() != sender:
             continue
-        lines.append(line.strip())
-    return lines
+        entries.append((match.group("header"), stripped))
+    return entries
 
 
-def new_entries(previous: list[str], current: list[str]) -> list[str]:
-    """Return the entries in ``current`` that ``previous`` did not have.
+def new_entries(
+    previous: list[tuple[str, str]], current: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """Return the entries in ``current`` whose header ``previous`` did not have.
 
-    Entries are compared as a multiset of first lines, so editing or deleting an old
-    entry never reports it as new, and two identical first lines count twice.
+    Entries are identified by their dated header only, compared as a multiset, so
+    editing an old entry's text, or deleting it, never reports it as new, and two
+    entries with the same header count twice.
     """
-    remaining = Counter(previous)
-    fresh: list[str] = []
-    for line in current:
-        if remaining[line] > 0:
-            remaining[line] -= 1
+    remaining = Counter(header for header, _ in previous)
+    fresh: list[tuple[str, str]] = []
+    for header, line in current:
+        if remaining[header] > 0:
+            remaining[header] -= 1
         else:
-            fresh.append(line)
+            fresh.append((header, line))
     return fresh
+
+
+def _one_line(message: object) -> str:
+    """Collapse whitespace so an error is exactly one output line for line-based harnesses."""
+    return " ".join(str(message).split())
 
 
 def watch(
@@ -75,22 +88,26 @@ def watch(
     line on ``out`` if the first read fails, or once ``max_errors`` later reads in a
     row fail, so a dead watcher never looks like a quiet doc.
     """
-    baseline: list[str] | None = None
+    baseline: list[tuple[str, str]] | None = None
     failures = 0
     while True:
         try:
-            current = entry_first_lines(read_text(), sender)
+            current = dated_entries(read_text(), sender)
         except READ_ERRORS as exc:
             if baseline is None:
                 # The first read failing means a wrong doc ID, account or login,
                 # not a blip: report it now instead of after max_errors polls.
-                print(f"nn-gdocs watch: ERROR: first read failed: {exc}", file=out, flush=True)
+                print(
+                    f"nn-gdocs watch: ERROR: first read failed: {_one_line(exc)}",
+                    file=out,
+                    flush=True,
+                )
                 return 1
             failures += 1
             if failures >= max_errors:
                 print(
                     f"nn-gdocs watch: ERROR: {failures} reads in a row failed; "
-                    f"stopping. Last error: {exc}",
+                    f"stopping. Last error: {_one_line(exc)}",
                     file=out,
                     flush=True,
                 )
@@ -101,7 +118,7 @@ def watch(
                 baseline = current
             else:
                 fresh = new_entries(baseline, current)
-                for line in fresh:
+                for _header, line in fresh:
                     print(line, file=out, flush=True)
                 baseline = current
                 if fresh and once:

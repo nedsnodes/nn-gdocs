@@ -7,7 +7,7 @@ from typing import Self
 import pytest
 
 from nn_gdocs import cli
-from nn_gdocs.watch import entry_first_lines, new_entries, watch
+from nn_gdocs.watch import dated_entries, new_entries, watch
 
 AGY_1 = "[2026-12-04 17:41 PST — agy] Sharp catches."
 CLAUDE_1 = "[2026-12-04 17:58 PST — claude] PASS 2 COMPLETE."
@@ -61,22 +61,43 @@ def run(reads: list[str | Exception], **kwargs: object) -> tuple[int | None, str
     return code, out.getvalue()
 
 
-def test_entry_first_lines_finds_headers_and_filters_by_sender() -> None:
-    text = BASE + "[2026-12-04 21:00 — codex] no zone\n[2026-12-04 21:01 PST - agy] hyphen\n"
-    assert entry_first_lines(text) == [
+def first_lines(text: str, sender: str | None = None) -> list[str]:
+    return [line for _header, line in dated_entries(text, sender)]
+
+
+def test_dated_entries_finds_headers_and_filters_by_sender() -> None:
+    text = BASE + "[2026-12-04 21:00 — codex] no zone\n### [2026-12-04 21:01 PST - agy] heading\n"
+    assert first_lines(text) == [
         AGY_1,
         CLAUDE_1,
         "[2026-12-04 21:00 — codex] no zone",
-        "[2026-12-04 21:01 PST - agy] hyphen",
+        "### [2026-12-04 21:01 PST - agy] heading",
     ]
-    assert entry_first_lines(text, "agy") == [AGY_1, "[2026-12-04 21:01 PST - agy] hyphen"]
-    assert entry_first_lines("Post dated entries ([YYYY-MM-DD HH:MM PST — agy]).") == []
+    assert first_lines(text, "agy") == [AGY_1, "### [2026-12-04 21:01 PST - agy] heading"]
+    assert dated_entries(text, "agy")[1][0] == "[2026-12-04 21:01 PST - agy]"
+    assert first_lines("Post dated entries ([YYYY-MM-DD HH:MM PST — agy]).") == []
+
+
+def test_header_quoted_mid_line_is_not_an_entry() -> None:
+    text = BASE + "Per [2026-12-04 22:30 PST — agy], fixed.\n"
+    assert first_lines(text, "agy") == [AGY_1]
 
 
 def test_new_entries_ignores_edits_and_deletions_of_old_entries() -> None:
-    assert new_entries([AGY_1, CLAUDE_1], [CLAUDE_1, AGY_2]) == [AGY_2]
-    assert new_entries([AGY_1], [AGY_1, AGY_1]) == [AGY_1]
-    assert new_entries([AGY_1, CLAUDE_1], [AGY_1]) == []
+    old = dated_entries(BASE)
+    edited = dated_entries(BASE.replace("Sharp catches.", "Sharp catches, all fixed."))
+    assert new_entries(old, edited) == []
+    assert new_entries(old, dated_entries(f"{CLAUDE_1}\n{AGY_2}\n")) == dated_entries(AGY_2)
+    assert new_entries(dated_entries(AGY_1), dated_entries(f"{AGY_1}\n{AGY_1}\n")) == dated_entries(
+        AGY_1
+    )
+
+
+def test_editing_an_old_first_line_does_not_end_a_once_watch() -> None:
+    edited = BASE.replace("Sharp catches.", "Sharp catches, all fixed.")
+    code, out = run([BASE, edited, edited + AGY_2 + "\n"], once=True)
+    assert code == 0
+    assert out.splitlines() == [AGY_2]
 
 
 def test_existing_entries_are_not_reported_and_new_ones_stream() -> None:
@@ -105,10 +126,39 @@ def test_first_read_failure_exits_one_immediately() -> None:
 
 def test_consecutive_failures_exit_one_but_a_success_resets_the_count() -> None:
     err = OSError("network down")
-    code, out = run([BASE, err, err, BASE, err, err, err], max_errors=3)
+    reads: list[str | Exception] = [BASE, err, err, BASE, err, err, OSError("third in a row")]
+    code, out = run(reads, max_errors=3)
     assert code == 1
     assert "3 reads in a row failed" in out
-    assert "network down" in out
+    assert "third in a row" in out
+
+
+def test_type_errors_count_as_read_failures() -> None:
+    code, out = run([BASE, TypeError("bad token file")], max_errors=1)
+    assert code == 1
+    assert "bad token file" in out
+
+
+def test_multi_line_errors_print_as_one_line() -> None:
+    code, out = run([RuntimeError("Google API error\n{\n  'status': 500\n}")])
+    assert code == 1
+    assert len(out.splitlines()) == 1
+    assert "Google API error { 'status': 500 }" in out
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--interval", "-1"], "--interval must be"),
+        (["--interval", "nan"], "--interval must be"),
+        (["--max-errors", "0"], "--max-errors must be"),
+    ],
+)
+def test_cli_watch_rejects_bad_interval_and_max_errors(
+    flags: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["watch", "DOC", *flags]) == 1
+    assert message in capsys.readouterr().err
 
 
 def test_cli_watch_builds_a_fresh_client_per_read(monkeypatch: pytest.MonkeyPatch) -> None:
