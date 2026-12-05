@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ from nn_gdocs.auth import (
     token_path,
 )
 from nn_gdocs.client import GoogleDocsClient
+from nn_gdocs.watch import watch
 
 
 def _print_json(data: Any) -> None:
@@ -120,6 +122,30 @@ def _run_auth_status(explicit_account: str | None) -> int:
     return 0 if all_ok else 1
 
 
+def _run_watch(args: argparse.Namespace) -> int:
+    """Run ``watch`` with a fresh client per read, so hour-long OAuth tokens refresh."""
+    if not math.isfinite(args.interval) or args.interval < 0:
+        raise ValueError("--interval must be a finite number of seconds, 0 or more.")
+    if args.max_errors < 1:
+        raise ValueError("--max-errors must be 1 or more.")
+
+    def read_text() -> str:
+        with GoogleDocsClient(account=args.account) as client:
+            return str(client.read_doc(args.doc, tab_id=args.tab)["text"])
+
+    try:
+        return watch(
+            read_text,
+            sender=args.sender,
+            interval=args.interval,
+            once=args.once,
+            max_errors=args.max_errors,
+            out=sys.stdout,
+        )
+    except KeyboardInterrupt:
+        return 130
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nn-gdocs",
@@ -162,6 +188,33 @@ def build_parser() -> argparse.ArgumentParser:
     rd = sub.add_parser("read", help="Read doc text, inline suggestions, links, and comments.")
     rd.add_argument("doc", help="Document ID or URL.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
+
+    # watch
+    wt = sub.add_parser(
+        "watch",
+        help="Print each new dated entry ([YYYY-MM-DD HH:MM ... — sender]) added to a doc.",
+    )
+    wt.add_argument("doc", help="Document ID or URL.")
+    wt.add_argument("--tab", help="Optional tab ID or title.")
+    wt.add_argument(
+        "--from",
+        dest="sender",
+        help="Only report entries whose header names this sender, e.g. agy.",
+    )
+    wt.add_argument(
+        "--interval", type=float, default=60.0, help="Seconds between reads (default: 60)."
+    )
+    wt.add_argument(
+        "--once",
+        action="store_true",
+        help="Exit 0 after the first read that finds new entries (prints every entry it found).",
+    )
+    wt.add_argument(
+        "--max-errors",
+        type=int,
+        default=5,
+        help="Exit 1 after this many failed reads in a row (default: 5).",
+    )
 
     # export
     ex = sub.add_parser("export", help="Export a Google Doc directly to Markdown (.md).")
@@ -288,6 +341,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             return 0
         if args.auth_cmd == "status":
             return _run_auth_status(args.account)
+
+    if args.command == "watch":
+        return _run_watch(args)
 
     with GoogleDocsClient(account=args.account) as client:
         if args.command == "list-folder":
