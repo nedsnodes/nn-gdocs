@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from nn_gdocs.text_index import (
+from nn_gdocs.doc_text_index import (
     body_end_index,
     find_text_range,
     render_document_markdown,

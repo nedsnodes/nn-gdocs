@@ -12,7 +12,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from nn_gdocs.client import GoogleDocsClient
+from nn_gdocs.google_docs_client import GoogleDocsClient
 
 mcp = MCPServer("nn-gdocs")
 
@@ -295,9 +295,9 @@ def gdocs_delete_suggestion(
         ).model_dump()
 
 
-def main() -> None:
+def run_nn_gdocs_mcp_server() -> None:
     mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":
-    main()
+    run_nn_gdocs_mcp_server()
