@@ -35,6 +35,7 @@ _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
+_DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f]")
 _ALLOWLISTED_API_STATUSES: set[str] = {
     "INVALID_ARGUMENT",
     "FAILED_PRECONDITION",
@@ -173,18 +174,20 @@ class InlineLinkSpan:
     url: str
 
 
-def _normalize_docs_newlines(text: str) -> str:
-    """Normalize CRLF/CR to LF before calculating Google Docs UTF-16 offsets."""
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+def _normalize_docs_text(text: str) -> str:
+    """Normalize newlines and strip control chars that Google Docs drops on ``insertText``."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _DOCS_STRIPPED_CTRL_RE.sub("", normalized)
 
 
 def parse_inline_links(text: str) -> tuple[str, list[InlineLinkSpan]]:
     """Strip inline Markdown ``[label](https://...)`` syntax into plain text + UTF-16 link spans.
 
     Supports balanced parentheses inside URLs (e.g. Wikipedia links) and normalizes
-    CRLF/CR newlines first so UTF-16 link offsets stay exact after Google Docs ingestion.
+    CRLF/CR newlines plus Docs-stripped control characters first so UTF-16 link offsets
+    stay exact after Google Docs ingestion.
     """
-    normalized = _normalize_docs_newlines(text)
+    normalized = _normalize_docs_text(text)
     if "](" not in normalized:
         return normalized, []
 
@@ -257,7 +260,8 @@ def _build_inline_link_style_requests(
     plain_text: str,
     inline_links: list[InlineLinkSpan],
     tab_id: str | None,
-    uniform_link_url: str | None,
+    uniform_link: dict[str, Any] | None = None,
+    uniform_link_url: str | None = None,
     ends_in_link: bool,
     preserve_link: bool,
 ) -> list[dict[str, Any]]:
@@ -265,7 +269,12 @@ def _build_inline_link_style_requests(
     if not plain_text:
         return []
     inserted_len = utf16_len(plain_text)
-    boundary_has_link = bool(ends_in_link or uniform_link_url)
+    effective_uniform_link = (
+        dict(uniform_link)
+        if uniform_link
+        else ({"url": uniform_link_url} if uniform_link_url else None)
+    )
+    boundary_has_link = bool(ends_in_link or effective_uniform_link)
     reqs: list[dict[str, Any]] = []
     if inline_links:
         if boundary_has_link:
@@ -292,18 +301,18 @@ def _build_inline_link_style_requests(
                     }
                 }
             )
-    elif uniform_link_url and preserve_link:
+    elif effective_uniform_link and preserve_link:
         reqs.append(
             {
                 "updateTextStyle": {
                     "range": _api_range(base_index, base_index + inserted_len, tab_id),
-                    "textStyle": {"link": {"url": uniform_link_url}},
+                    "textStyle": {"link": effective_uniform_link},
                     "fields": "link",
                 }
             }
         )
     elif boundary_has_link:
-        # Either preserve_link=False or a mixed/internal-link boundary: clear inherited link.
+        # Either preserve_link=False or a mixed/trailing link boundary: clear inherited link.
         reqs.append(
             {
                 "updateTextStyle": {
@@ -345,6 +354,7 @@ def build_replace_requests(
                 plain_text=plain_replacement,
                 inline_links=inline_links,
                 tab_id=target.tab_id,
+                uniform_link=target.link,
                 uniform_link_url=target.link_url,
                 ends_in_link=target.ends_in_link,
                 preserve_link=preserve_link,
@@ -370,6 +380,8 @@ def build_insert_after_requests(
         raise ValueError("Inserted text must not be empty.")
     _validate_not_protected_boundary(anchor, operation="insert after")
     plain_text, inline_links = parse_inline_links(text)
+    if not plain_text:
+        raise ValueError("Inserted text must not be empty after normalizing control characters.")
     loc: dict[str, Any] = {"index": anchor.end_index}
     if anchor.tab_id:
         loc["tabId"] = anchor.tab_id
@@ -380,8 +392,9 @@ def build_insert_after_requests(
             plain_text=plain_text,
             inline_links=inline_links,
             tab_id=anchor.tab_id,
+            uniform_link=None,
             uniform_link_url=None,
-            ends_in_link=bool(anchor.ends_in_link or anchor.link_url),
+            ends_in_link=bool(anchor.ends_in_link or anchor.link or anchor.link_url),
             preserve_link=False,
         )
     )
@@ -407,6 +420,8 @@ def build_append_requests(
     if not text:
         raise ValueError("Appended text must not be empty.")
     plain_text, inline_links = parse_inline_links(text)
+    if not plain_text:
+        raise ValueError("Appended text must not be empty after normalizing control characters.")
     write_control: dict[str, Any] = {"writeMode": write_mode}
     if required_revision_id:
         write_control["requiredRevisionId"] = required_revision_id

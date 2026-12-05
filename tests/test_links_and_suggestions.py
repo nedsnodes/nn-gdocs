@@ -137,6 +137,110 @@ def test_render_document_markdown_clears_suggested_removed_link_on_insertion() -
     assert "[+SUGGESTED_INS:Plain text]" in rendered["text"]
 
 
+def test_parse_inline_links_strips_docs_control_chars_before_offsets() -> None:
+    plain, spans = parse_inline_links("\x0c[Home](https://example.com) now")
+    assert plain == "Home now"
+    assert len(spans) == 1
+    assert (spans[0].utf16_start, spans[0].utf16_end, spans[0].url) == (0, 4, "https://example.com")
+
+
+def test_replace_preserves_internal_bookmark_link_by_default() -> None:
+    doc: dict[str, Any] = {
+        "body": {
+            "content": [
+                {
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 1, "endIndex": 5, "textRun": {"content": "See "}},
+                            {
+                                "startIndex": 5,
+                                "endIndex": 14,
+                                "textRun": {
+                                    "content": "Section 2",
+                                    "textStyle": {"link": {"bookmarkId": "kix.bm42"}},
+                                },
+                            },
+                            {"startIndex": 14, "endIndex": 16, "textRun": {"content": ".\n"}},
+                        ]
+                    },
+                    "startIndex": 1,
+                    "endIndex": 16,
+                }
+            ]
+        }
+    }
+    target = find_text_range(doc, "Section 2")
+    assert target.link == {"bookmarkId": "kix.bm42"}
+    assert target.link_url is None
+    assert target.ends_in_link is True
+
+    preserved = build_replace_requests(target, "Section 2b", write_mode="EDIT", preserve_link=True)
+    assert preserved["requests"][1]["updateTextStyle"]["textStyle"] == {
+        "link": {"bookmarkId": "kix.bm42"}
+    }
+
+    cleared = build_replace_requests(target, "Section 2b", write_mode="EDIT", preserve_link=False)
+    assert cleared["requests"][1]["updateTextStyle"]["textStyle"] == {}
+
+
+def test_render_document_markdown_marks_style_only_suggested_link_removal() -> None:
+    raw_doc: dict[str, Any] = {
+        "documentId": "doc_1",
+        "title": "Demo",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 15,
+                                "paragraph": {
+                                    "elements": [
+                                        {
+                                            "startIndex": 1,
+                                            "endIndex": 12,
+                                            "textRun": {
+                                                "content": "NN Glossary\n",
+                                                "textStyle": {
+                                                    "link": {"url": "https://old.example.com"}
+                                                },
+                                                "suggestedTextStyleChanges": {
+                                                    "suggest.rm1": {
+                                                        "textStyle": {},
+                                                        "textStyleSuggestionState": {
+                                                            "linkSuggested": True
+                                                        },
+                                                    },
+                                                    "suggest.rm2": {
+                                                        "textStyle": {},
+                                                        "textStyleSuggestionState": {
+                                                            "linkSuggested": True
+                                                        },
+                                                    },
+                                                },
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    rendered = render_document_markdown(raw_doc)
+    assert rendered["links"] == []
+    assert "[-SUGGESTED_LINK:NN Glossary]" in rendered["text"]
+    assert "(https://old.example.com)" not in rendered["text"]
+    assert any(
+        s["type"] == "style" and s["ids"] == ["suggest.rm1", "suggest.rm2"] and s["url"] is None
+        for s in rendered["suggestions"]
+    )
+
+
 def test_pageless_builder_resolves_tab_title_on_update_document_style() -> None:
     raw_doc: dict[str, Any] = {
         "tabs": [
