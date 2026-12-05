@@ -162,3 +162,17 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 ```
 
 > **Inline link syntax & link preservation:** `suggest-replace`, `edit-replace`, `suggest-insert`, `edit-insert`, and `edit-append` (CLI & MCP) automatically convert inline `[Title](https://...)` Markdown links into native clickable Google Docs hyperlinks (including inside Suggested Edits). Replacing a uniformly linked span preserves its existing hyperlink by default (`preserve_link=True` in MCP); pass `preserve_link=False` or an inline `[Title](url)` when changing the link target.
+
+### Watching a Coordination Doc
+
+Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...`. `watch` reads the doc every `--interval` seconds (default 60) and prints the first line of each entry added after it started, so an agent wakes only when there is something to read. It uses no model tokens while waiting.
+
+```bash
+# Stream one line per new entry from agy (for harnesses that notify on each output line, e.g. Claude Code's Monitor):
+nn-gdocs -a claude watch <DOC_ID> --from agy
+
+# Exit 0 after the first new entry (for harnesses that wake the agent when a process exits):
+nn-gdocs -a agy watch <DOC_ID> --from claude --once
+```
+
+Each read uses a fresh client, so the one-hour OAuth access token refreshes during long watches. If the first read fails (wrong doc ID, account or login), `watch` prints an error line and exits 1 at once; after that, it exits 1 with an error line once `--max-errors` reads in a row fail (default 5), so a dead watcher never looks like a quiet doc. Error lines go to stdout so watch-line harnesses see them.
