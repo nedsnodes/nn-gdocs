@@ -104,7 +104,12 @@ def gdocs_suggest_replace(
     tab_id: str | None = None,
     preserve_link: bool = True,
 ) -> dict[str, Any]:
-    """Submit a Suggested Edit replacing ``find`` with ``replace`` (supports inline ``[Title](https://...)`` links and preserves existing hyperlinks by default)."""
+    """Submit a Suggested Edit replacing ``find`` with ``replace``.
+
+    Supports inline ``[Title](https://...)`` links. When ``preserve_link=True`` (default),
+    replacing a uniformly linked span keeps its existing URL—pass ``preserve_link=False``
+    or an inline ``[Title](url)`` when changing the link target.
+    """
     with _client() as client:
         return client.replace_text(
             doc_id_or_url,
@@ -146,7 +151,12 @@ def gdocs_edit_replace(
     tab_id: str | None = None,
     preserve_link: bool = True,
 ) -> dict[str, Any]:
-    """Directly replace live text (writeMode=EDIT; supports inline ``[Title](https://...)`` links and preserves existing hyperlinks by default)."""
+    """Directly replace live text (writeMode=EDIT).
+
+    Supports inline ``[Title](https://...)`` links. When ``preserve_link=True`` (default),
+    replacing a uniformly linked span keeps its existing URL—pass ``preserve_link=False``
+    or an inline ``[Title](url)`` when changing the link target.
+    """
     with _client() as client:
         return client.replace_text(
             doc_id_or_url,

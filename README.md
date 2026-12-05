@@ -150,6 +150,15 @@ nn-gdocs -a agy reply <DOC_ID> --comment-id <COMMENT_ID> --text "Looks good!" --
 nn-gdocs -a agy reply <DOC_ID> --suggestion-id <SUGGESTION_ID> --text "Accepting this wording."
 
 # Direct edit + clickable link (when explicitly writing/editing):
-nn-gdocs -a agy edit-replace <DOC_ID> --find "TBD" --replace "NN Naming Rules"
+nn-gdocs -a agy edit-replace <DOC_ID> --find "TBD" --replace "[NN Naming Rules](https://docs.google.com/document/d/.../edit)"
 nn-gdocs -a agy edit-link <DOC_ID> --text "NN Naming Rules" --url "https://docs.google.com/document/d/.../edit"
+
+# Reject or delete your own bad/stale pending suggestion:
+nn-gdocs -a agy reject-suggestion <DOC_ID> --suggestion-id <SUGGESTION_ID>
+nn-gdocs -a agy delete-suggestion <DOC_ID> --suggestion-id <SUGGESTION_ID>
+
+# Create a new doc (Pageless + wide tables by default; pass --no-pageless for Pages mode):
+nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 ```
+
+> **Inline link syntax & link preservation:** `suggest-replace`, `edit-replace`, `suggest-insert`, `edit-insert`, and `edit-append` (CLI & MCP) automatically convert inline `[Title](https://...)` Markdown links into native clickable Google Docs hyperlinks (including inside Suggested Edits). Replacing a uniformly linked span preserves its existing hyperlink by default (`preserve_link=True` in MCP); pass `preserve_link=False` or an inline `[Title](url)` when changing the link target.

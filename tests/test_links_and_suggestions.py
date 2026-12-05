@@ -39,6 +39,239 @@ def test_parse_inline_links_ignores_non_http_and_plain_brackets() -> None:
     assert spans == []
 
 
+def test_parse_inline_links_handles_balanced_parens_and_crlf_with_emoji() -> None:
+    plain, spans = parse_inline_links(
+        "Line 1\r\n🚀 [Mercury](https://en.wikipedia.org/wiki/Mercury_(planet)) ok"
+    )
+    assert plain == "Line 1\n🚀 Mercury ok"
+    assert len(spans) == 1
+    # "Line 1\n" (7) + "🚀" (2 UTF-16) + " " (1) = 10
+    assert spans[0].utf16_start == 10
+    assert spans[0].utf16_end == 10 + len("Mercury")
+    assert spans[0].url == "https://en.wikipedia.org/wiki/Mercury_(planet)"
+
+
+def test_build_replace_clears_inherited_link_on_mixed_trailing_anchor() -> None:
+    doc: dict[str, Any] = {
+        "body": {
+            "content": [
+                {
+                    "paragraph": {
+                        "elements": [
+                            {"startIndex": 1, "endIndex": 5, "textRun": {"content": "See "}},
+                            {
+                                "startIndex": 5,
+                                "endIndex": 13,
+                                "textRun": {
+                                    "content": "Glossary",
+                                    "textStyle": {"link": {"url": "https://old.example.com"}},
+                                },
+                            },
+                            {"startIndex": 13, "endIndex": 15, "textRun": {"content": ".\n"}},
+                        ]
+                    },
+                    "startIndex": 1,
+                    "endIndex": 15,
+                }
+            ]
+        }
+    }
+    mixed = find_text_range(doc, "See Gloss")
+    assert mixed.link_url is None
+    assert mixed.ends_in_link is True
+
+    payload = build_replace_requests(mixed, "Plain replacement", write_mode="EDIT")
+    reqs = payload["requests"]
+    assert [next(iter(r)) for r in reqs] == ["insertText", "updateTextStyle", "deleteContentRange"]
+    assert reqs[1]["updateTextStyle"]["textStyle"] == {}
+    assert reqs[1]["updateTextStyle"]["fields"] == "link"
+
+    # Also verify internal link (headingId) clears on insert_after and suggested link removal renders cleanly!
+    internal_anchor = TextRange(start_index=1, end_index=8, tab_id="t.0", link_url=None, ends_in_link=True)
+    ins_after_link = build_insert_after_requests(internal_anchor, " (note)", write_mode="EDIT")
+    assert [next(iter(r)) for r in ins_after_link["requests"]] == ["insertText", "updateTextStyle"]
+    assert ins_after_link["requests"][1]["updateTextStyle"]["textStyle"] == {}
+
+
+def test_render_document_markdown_clears_suggested_removed_link_on_insertion() -> None:
+    raw_doc: dict[str, Any] = {
+        "documentId": "doc_1",
+        "title": "Demo",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 15,
+                                "paragraph": {
+                                    "elements": [
+                                        {
+                                            "startIndex": 1,
+                                            "endIndex": 12,
+                                            "textRun": {
+                                                "content": "Plain text\n",
+                                                "suggestedInsertionIds": ["suggest.1"],
+                                                "textStyle": {"link": {"url": "https://old.example.com"}},
+                                                "suggestedTextStyleChanges": {
+                                                    "suggest.1": {
+                                                        "textStyle": {},
+                                                        "textStyleSuggestionState": {"linkSuggested": True},
+                                                    }
+                                                },
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    rendered = render_document_markdown(raw_doc)
+    assert rendered["links"] == []
+    assert "[+SUGGESTED_INS:Plain text]" in rendered["text"]
+
+
+def test_pageless_builder_resolves_tab_title_on_update_document_style() -> None:
+    raw_doc: dict[str, Any] = {
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.real", "title": "Notes"},
+                "documentTab": {"body": {"content": []}},
+            }
+        ]
+    }
+    payload = build_pageless_and_table_width_requests(raw_doc, tab_id="Notes")
+    assert payload["requests"][0]["updateDocumentStyle"]["tabId"] == "t.real"
+
+
+def test_build_append_requests_rejects_inline_links_without_insert_index() -> None:
+    with pytest.raises(ValueError, match="insert_index"):
+        build_append_requests(
+            "See [Home](https://example.com)",
+            write_mode="EDIT",
+        )
+
+
+def test_create_doc_pageless_failure_reports_created_doc_id_and_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "drive/v3/files" in str(request.url):
+            return httpx.Response(200, json={"id": "ORPHANDOC1234567890", "name": "Test"})
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            return httpx.Response(
+                500,
+                json={"error": {"code": 500, "status": "INTERNAL", "message": "secret_internal_detail"}},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    class _FakeCreds:
+        token = "tok"
+        valid = True
+
+    monkeypatch.setattr("nn_gdocs.client.resolve_account", lambda a: "agy")
+    monkeypatch.setattr("nn_gdocs.client.load_credentials", lambda a, force_refresh=False: _FakeCreds())
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleDocsClient("agy", http_client=http) as client, pytest.raises(RuntimeError) as exc_info:
+        client.create_doc("Test")
+    msg = str(exc_info.value)
+    assert "ORPHANDOC1234567890" in msg
+    assert "https://docs.google.com/document/d/ORPHANDOC1234567890/edit" in msg
+    assert "secret_internal_detail" not in msg
+
+
+def test_reject_and_delete_suggestion_403_error_does_not_leak_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            json={
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": "RAW_SECRET_LEAK_TOKEN_999",
+                }
+            },
+        )
+
+    class _FakeCreds:
+        token = "tok"
+        valid = True
+
+    monkeypatch.setattr("nn_gdocs.client.resolve_account", lambda a: "agy")
+    monkeypatch.setattr("nn_gdocs.client.load_credentials", lambda a, force_refresh=False: _FakeCreds())
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    with GoogleDocsClient("agy", http_client=http) as client:
+        with pytest.raises(RuntimeError) as exc1:
+            client.delete_suggestion("DOC12345678901234567", suggestion_id="suggest.other")
+        with pytest.raises(RuntimeError) as exc2:
+            client.reject_suggestion("DOC12345678901234567", suggestion_id="suggest.bad")
+    for err in (str(exc1.value), str(exc2.value)):
+        assert "HTTP 403" in err
+        assert "PERMISSION_DENIED" in err
+        assert "RAW_SECRET_LEAK_TOKEN_999" not in err
+
+
+def test_render_document_markdown_surfaces_style_only_suggested_link() -> None:
+    raw_doc: dict[str, Any] = {
+        "documentId": "doc_1",
+        "title": "Demo",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 20,
+                                "paragraph": {
+                                    "elements": [
+                                        {
+                                            "startIndex": 1,
+                                            "endIndex": 12,
+                                            "textRun": {
+                                                "content": "NN Glossary\n",
+                                                "textStyle": {"link": {"url": "https://old.example.com"}},
+                                                "suggestedTextStyleChanges": {
+                                                    "suggest.link1": {
+                                                        "textStyle": {
+                                                            "link": {"url": "https://new.example.com"}
+                                                        },
+                                                        "textStyleSuggestionState": {
+                                                            "linkSuggested": True
+                                                        },
+                                                    }
+                                                },
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    rendered = render_document_markdown(raw_doc)
+    assert "[+SUGGESTED_LINK:[NN Glossary](https://new.example.com)]" in rendered["text"]
+    assert rendered["links"] == [{"text": "NN Glossary", "url": "https://new.example.com"}]
+    assert any(
+        s["type"] == "style" and s["ids"] == ["suggest.link1"] and s["url"] == "https://new.example.com"
+        for s in rendered["suggestions"]
+    )
+
+
 def test_find_text_range_captures_uniform_link_url_only() -> None:
     doc: dict[str, Any] = {
         "body": {

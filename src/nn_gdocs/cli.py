@@ -20,7 +20,6 @@ from nn_gdocs.auth import (
     token_path,
 )
 from nn_gdocs.client import GoogleDocsClient
-from nn_gdocs.watch import watch_doc
 
 
 def _print_json(data: Any) -> None:
@@ -195,6 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--occurrence", type=int, default=1, help="1-based occurrence (default: 1)."
         )
         rp.add_argument("--tab", help="Optional tab ID or title.")
+        rp.add_argument(
+            "--no-preserve-link",
+            action="store_true",
+            help="Do not preserve an existing hyperlink when replacing uniformly linked text.",
+        )
 
     # suggest-insert / edit-insert
     for name, mode_desc in [
@@ -258,41 +262,6 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("doc", help="Document ID or URL.")
         sp.add_argument("--suggestion-id", required=True, help="Suggestion ID (e.g. suggest.abc123).")
 
-    # watch
-    wp = sub.add_parser(
-        "watch",
-        help="Poll a shared Google Doc for new entries at zero LLM token cost.",
-    )
-    wp.add_argument("doc", help="Document ID or URL.")
-    wp.add_argument(
-        "--interval",
-        type=float,
-        default=60.0,
-        help="Polling interval in seconds (default: 60).",
-    )
-    wp.add_argument(
-        "--from",
-        dest="sender",
-        help="Only wake on new dated '[YYYY-MM-DD HH:MM ... — <sender>]' entries from this sender.",
-    )
-    wp.add_argument(
-        "--once",
-        action="store_true",
-        help="Exit 0 after emitting the first new entry (exit-based wakeup mode).",
-    )
-    wp.add_argument(
-        "--max-errors",
-        type=int,
-        default=5,
-        help="Exit nonzero after this many consecutive read failures (default: 5).",
-    )
-    wp.add_argument(
-        "--plain",
-        action="store_true",
-        help="Emit plain entry text instead of one JSON object per line.",
-    )
-    wp.add_argument("--tab", help="Optional tab ID or title.")
-
     return parser
 
 
@@ -319,18 +288,6 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             return 0
         if args.auth_cmd == "status":
             return _run_auth_status(args.account)
-
-    if args.command == "watch":
-        return watch_doc(
-            args.doc,
-            account=args.account,
-            sender=args.sender,
-            interval=args.interval,
-            once=args.once,
-            max_errors=args.max_errors,
-            tab_id=args.tab,
-            plain=args.plain,
-        )
 
     with GoogleDocsClient(account=args.account) as client:
         if args.command == "list-folder":
@@ -361,6 +318,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 write_mode=mode,
                 occurrence=args.occurrence,
                 tab_id=args.tab,
+                preserve_link=not args.no_preserve_link,
             )
             _print_json(res.model_dump())
         elif args.command in ("suggest-insert", "edit-insert"):

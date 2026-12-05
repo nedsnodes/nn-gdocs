@@ -22,6 +22,7 @@ class TextRange:
     segment_end_index: int | None = None
     ends_on_protected_boundary: bool = False
     link_url: str | None = None
+    ends_in_link: bool = False
 
     def to_api_range(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -206,7 +207,9 @@ def _build_char_index_map_with_links(
     skip_suggested_deletions: bool = True,
     skip_suggested_insertions: bool = False,
     skip_table_of_contents: bool = True,
-) -> tuple[str, list[int], list[int], list[str], list[int | None], list[bool], list[str | None]]:
+) -> tuple[
+    str, list[int], list[int], list[str], list[int | None], list[bool], list[str | None], list[bool]
+]:
     """Build character-to-UTF-16 index tables plus structural, boundary, and hyperlink metadata."""
     chars: list[str] = []
     starts: list[int] = []
@@ -215,6 +218,7 @@ def _build_char_index_map_with_links(
     seg_ends: list[int | None] = []
     protected_flags: list[bool] = []
     link_urls: list[str | None] = []
+    has_any_link: list[bool] = []
 
     body_end = _segment_end_of(body_content)
     for pe, container_id, seg_end, protected_ends in _iter_container_elements(
@@ -235,7 +239,9 @@ def _build_char_index_map_with_links(
         text = tr.get("content", "")
         if not text:
             continue
-        run_link = tr.get("textStyle", {}).get("link", {}).get("url")
+        raw_link_obj = tr.get("textStyle", {}).get("link")
+        any_link = isinstance(raw_link_obj, dict) and bool(raw_link_obj)
+        run_link = raw_link_obj.get("url") if isinstance(raw_link_obj, dict) else None
         link_val = str(run_link) if run_link else None
         cursor = int(pe["startIndex"])
         for ch in text:
@@ -248,9 +254,19 @@ def _build_char_index_map_with_links(
             seg_ends.append(seg_end)
             protected_flags.append(end_pos in protected_ends)
             link_urls.append(link_val)
+            has_any_link.append(any_link)
             cursor = end_pos
 
-    return "".join(chars), starts, ends, containers, seg_ends, protected_flags, link_urls
+    return (
+        "".join(chars),
+        starts,
+        ends,
+        containers,
+        seg_ends,
+        protected_flags,
+        link_urls,
+        has_any_link,
+    )
 
 
 def build_char_index_map(
@@ -261,11 +277,13 @@ def build_char_index_map(
     skip_table_of_contents: bool = True,
 ) -> tuple[str, list[int], list[int], list[str], list[int | None], list[bool]]:
     """Build character-to-UTF-16 index tables plus structural container & boundary metadata."""
-    text, starts, ends, containers, seg_ends, protected_flags, _ = _build_char_index_map_with_links(
-        body_content,
-        skip_suggested_deletions=skip_suggested_deletions,
-        skip_suggested_insertions=skip_suggested_insertions,
-        skip_table_of_contents=skip_table_of_contents,
+    text, starts, ends, containers, seg_ends, protected_flags, _, _ = (
+        _build_char_index_map_with_links(
+            body_content,
+            skip_suggested_deletions=skip_suggested_deletions,
+            skip_suggested_insertions=skip_suggested_insertions,
+            skip_table_of_contents=skip_table_of_contents,
+        )
     )
     return text, starts, ends, containers, seg_ends, protected_flags
 
@@ -306,7 +324,7 @@ def find_text_range(
 
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
-    full_text, starts, ends, containers, seg_ends, protected_flags, link_urls = (
+    full_text, starts, ends, containers, seg_ends, protected_flags, link_urls, has_any_link = (
         _build_char_index_map_with_links(
             body_content,
             skip_suggested_deletions=skip_suggested_deletions,
@@ -345,7 +363,31 @@ def find_text_range(
         segment_end_index=seg_ends[last_char_idx],
         ends_on_protected_boundary=protected_flags[last_char_idx],
         link_url=uniform_link,
+        ends_in_link=has_any_link[last_char_idx],
     )
+
+
+def body_ends_in_link(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> bool:
+    """Return True if the character immediately before the body's final newline has any link."""
+    insert_idx, resolved_tab = body_end_index(doc, tab_id=tab_id, tab_id_only=tab_id_only)
+    if insert_idx <= 1:
+        return False
+    doc_tab, _ = select_tab(doc, tab_id=resolved_tab, id_only=bool(resolved_tab))
+    body_content = doc_tab.get("body", {}).get("content", [])
+    _, _, ends, _, _, _, _, has_any_link = _build_char_index_map_with_links(
+        body_content,
+        skip_suggested_deletions=True,
+        skip_suggested_insertions=False,
+    )
+    for end_pos, is_linked in zip(ends, has_any_link, strict=True):
+        if end_pos == insert_idx:
+            return is_linked
+    return False
 
 
 def body_end_index(
@@ -379,17 +421,27 @@ def _render_paragraph_runs(
         ins_ids = tr.get("suggestedInsertionIds") or []
         del_ids = tr.get("suggestedDeletionIds") or inherited_deletion_ids or []
         link_url = tr.get("textStyle", {}).get("link", {}).get("url")
-        if not link_url and isinstance(tr.get("suggestedTextStyleChanges"), dict):
-            for change in tr["suggestedTextStyleChanges"].values():
+        suggested_link_suggested = False
+        suggested_link_url: str | None = None
+        suggested_link_ids: list[str] = []
+        if isinstance(tr.get("suggestedTextStyleChanges"), dict):
+            # Prefer style changes belonging to this run's own suggested insertion IDs first.
+            ordered_items = sorted(
+                tr["suggestedTextStyleChanges"].items(),
+                key=lambda kv: (0 if kv[0] in ins_ids else 1, kv[0]),
+            )
+            for sid, change in ordered_items:
                 if not isinstance(change, dict):
                     continue
                 if change.get("textStyleSuggestionState", {}).get("linkSuggested"):
-                    suggested_url = change.get("textStyle", {}).get("link", {}).get("url")
-                    if suggested_url:
-                        link_url = suggested_url
-                        break
-        if link_url and txt.strip():
-            links.append({"text": txt.strip(), "url": link_url})
+                    suggested_link_suggested = True
+                    s_url = change.get("textStyle", {}).get("link", {}).get("url")
+                    suggested_link_url = str(s_url) if s_url else None
+                    suggested_link_ids.append(str(sid))
+                    break
+        effective_link_url = suggested_link_url if suggested_link_suggested else link_url
+        if effective_link_url and txt.strip():
+            links.append({"text": txt.strip(), "url": effective_link_url})
         if ins_ids:
             suggestions.append(
                 {"type": "insertion", "ids": ins_ids, "text": txt, "start": pe.get("startIndex")}
@@ -397,6 +449,16 @@ def _render_paragraph_runs(
         if del_ids:
             suggestions.append(
                 {"type": "deletion", "ids": del_ids, "text": txt, "start": pe.get("startIndex")}
+            )
+        if suggested_link_ids and not ins_ids and not del_ids:
+            suggestions.append(
+                {
+                    "type": "style",
+                    "ids": suggested_link_ids,
+                    "text": txt,
+                    "url": suggested_link_url,
+                    "start": pe.get("startIndex"),
+                }
             )
 
         has_nl = txt.endswith("\n")
@@ -406,8 +468,10 @@ def _render_paragraph_runs(
         if del_ids and body:
             parts.append(f"[-SUGGESTED_DEL:{body}]{nl}")
         elif ins_ids and body:
-            rendered = f"[{body}]({link_url})" if (link_url and body.strip()) else body
+            rendered = f"[{body}]({effective_link_url})" if (effective_link_url and body.strip()) else body
             parts.append(f"[+SUGGESTED_INS:{rendered}]{nl}")
+        elif suggested_link_suggested and suggested_link_url and body.strip():
+            parts.append(f"[+SUGGESTED_LINK:[{body}]({suggested_link_url})]{nl}")
         elif link_url and body.strip():
             parts.append(f"[{body}]({link_url}){nl}")
         else:

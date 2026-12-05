@@ -19,6 +19,7 @@ from nn_gdocs.auth import load_credentials, resolve_account
 from nn_gdocs.text_index import (
     TextRange,
     body_end_index,
+    body_ends_in_link,
     find_text_range,
     render_document_markdown,
     select_tab,
@@ -33,7 +34,7 @@ USERINFO_API = "https://www.googleapis.com/oauth2/v2/userinfo"
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_INLINE_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^\s\)\]]+)\)")
+_INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
 _ALLOWLISTED_API_STATUSES: set[str] = {
     "INVALID_ARGUMENT",
     "FAILED_PRECONDITION",
@@ -172,30 +173,72 @@ class InlineLinkSpan:
     url: str
 
 
+def _normalize_docs_newlines(text: str) -> str:
+    """Normalize CRLF/CR to LF before calculating Google Docs UTF-16 offsets."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def parse_inline_links(text: str) -> tuple[str, list[InlineLinkSpan]]:
-    """Strip inline Markdown ``[label](https://...)`` syntax into plain text + UTF-16 link spans."""
-    if "](" not in text:
-        return text, []
+    """Strip inline Markdown ``[label](https://...)`` syntax into plain text + UTF-16 link spans.
+
+    Supports balanced parentheses inside URLs (e.g. Wikipedia links) and normalizes
+    CRLF/CR newlines first so UTF-16 link offsets stay exact after Google Docs ingestion.
+    """
+    normalized = _normalize_docs_newlines(text)
+    if "](" not in normalized:
+        return normalized, []
 
     parts: list[str] = []
     spans: list[InlineLinkSpan] = []
     cursor_in_src = 0
     utf16_cursor = 0
+    n = len(normalized)
 
-    for match in _INLINE_LINK_RE.finditer(text):
-        prefix = text[cursor_in_src : match.start()]
+    while cursor_in_src < n:
+        match = _INLINE_LINK_HEAD_RE.search(normalized, cursor_in_src)
+        if not match:
+            break
+        label = match.group(1)
+        url_start = match.start(2)
+        # Walk URL allowing balanced parentheses and stopping at whitespace or unmatched ')'.
+        idx = url_start
+        depth = 0
+        closed_at: int | None = None
+        while idx < n:
+            ch = normalized[idx]
+            if ch in " \t\n\r":
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    closed_at = idx
+                    break
+                depth -= 1
+            idx += 1
+
+        if closed_at is None or closed_at == url_start:
+            # Malformed / unclosed URL: emit up through '](' literally and continue scanning.
+            literal_end = match.start(2)
+            chunk = normalized[cursor_in_src:literal_end]
+            parts.append(chunk)
+            utf16_cursor += utf16_len(chunk)
+            cursor_in_src = literal_end
+            continue
+
+        prefix = normalized[cursor_in_src : match.start()]
         if prefix:
             parts.append(prefix)
             utf16_cursor += utf16_len(prefix)
-        label = match.group(1)
-        url = match.group(2)
+
+        url = normalized[url_start:closed_at]
         label_len = utf16_len(label)
         parts.append(label)
         spans.append(InlineLinkSpan(utf16_cursor, utf16_cursor + label_len, url))
         utf16_cursor += label_len
-        cursor_in_src = match.end()
+        cursor_in_src = closed_at + 1
 
-    tail = text[cursor_in_src:]
+    tail = normalized[cursor_in_src:]
     if tail:
         parts.append(tail)
     return "".join(parts), spans
@@ -214,16 +257,18 @@ def _build_inline_link_style_requests(
     plain_text: str,
     inline_links: list[InlineLinkSpan],
     tab_id: str | None,
-    inherited_link_url: str | None,
+    uniform_link_url: str | None,
+    ends_in_link: bool,
     preserve_link: bool,
 ) -> list[dict[str, Any]]:
     """Build ``updateTextStyle`` link requests immediately after ``insertText`` at ``base_index``."""
     if not plain_text:
         return []
     inserted_len = utf16_len(plain_text)
+    boundary_has_link = bool(ends_in_link or uniform_link_url)
     reqs: list[dict[str, Any]] = []
     if inline_links:
-        if inherited_link_url:
+        if boundary_has_link:
             reqs.append(
                 {
                     "updateTextStyle": {
@@ -247,17 +292,18 @@ def _build_inline_link_style_requests(
                     }
                 }
             )
-    elif inherited_link_url and preserve_link:
+    elif uniform_link_url and preserve_link:
         reqs.append(
             {
                 "updateTextStyle": {
                     "range": _api_range(base_index, base_index + inserted_len, tab_id),
-                    "textStyle": {"link": {"url": inherited_link_url}},
+                    "textStyle": {"link": {"url": uniform_link_url}},
                     "fields": "link",
                 }
             }
         )
-    elif inherited_link_url and not preserve_link:
+    elif boundary_has_link:
+        # Either preserve_link=False or a mixed/internal-link boundary: clear inherited link.
         reqs.append(
             {
                 "updateTextStyle": {
@@ -299,7 +345,8 @@ def build_replace_requests(
                 plain_text=plain_replacement,
                 inline_links=inline_links,
                 tab_id=target.tab_id,
-                inherited_link_url=target.link_url,
+                uniform_link_url=target.link_url,
+                ends_in_link=target.ends_in_link,
                 preserve_link=preserve_link,
             )
         )
@@ -327,17 +374,17 @@ def build_insert_after_requests(
     if anchor.tab_id:
         loc["tabId"] = anchor.tab_id
     requests: list[dict[str, Any]] = [{"insertText": {"location": loc, "text": plain_text}}]
-    if inline_links:
-        requests.extend(
-            _build_inline_link_style_requests(
-                base_index=anchor.end_index,
-                plain_text=plain_text,
-                inline_links=inline_links,
-                tab_id=anchor.tab_id,
-                inherited_link_url=anchor.link_url,
-                preserve_link=False,
-            )
+    requests.extend(
+        _build_inline_link_style_requests(
+            base_index=anchor.end_index,
+            plain_text=plain_text,
+            inline_links=inline_links,
+            tab_id=anchor.tab_id,
+            uniform_link_url=None,
+            ends_in_link=bool(anchor.ends_in_link or anchor.link_url),
+            preserve_link=False,
         )
+    )
     write_control: dict[str, Any] = {"writeMode": write_mode}
     if required_revision_id:
         write_control["requiredRevisionId"] = required_revision_id
@@ -354,6 +401,7 @@ def build_append_requests(
     tab_id: str | None = None,
     insert_index: int | None = None,
     required_revision_id: str | None = None,
+    ends_in_link: bool = False,
 ) -> dict[str, Any]:
     """Build a batchUpdate payload appending ``text`` (with optional inline ``[label](url)`` links)."""
     if not text:
@@ -363,7 +411,11 @@ def build_append_requests(
     if required_revision_id:
         write_control["requiredRevisionId"] = required_revision_id
 
-    if inline_links and insert_index is not None:
+    if inline_links or (ends_in_link and insert_index is not None):
+        if insert_index is None:
+            raise ValueError(
+                "insert_index is required when building append requests with inline links."
+            )
         loc: dict[str, Any] = {"index": insert_index}
         if tab_id:
             loc["tabId"] = tab_id
@@ -374,7 +426,8 @@ def build_append_requests(
                 plain_text=plain_text,
                 inline_links=inline_links,
                 tab_id=tab_id,
-                inherited_link_url=None,
+                uniform_link_url=None,
+                ends_in_link=ends_in_link,
                 preserve_link=False,
             )
         )
@@ -514,7 +567,7 @@ def build_pageless_and_table_width_requests(
         return {"requests": requests}
 
     doc_tab, resolved_tab = select_tab(raw_doc, tab_id=tab_id)
-    if resolved_tab and not tab_id:
+    if resolved_tab:
         doc_style_req["tabId"] = resolved_tab
 
     for el in doc_tab.get("body", {}).get("content", []):
@@ -907,14 +960,21 @@ class GoogleDocsClient:
             )
 
         doc_id = created["id"]
+        created_url = doc_url(doc_id)
         if pageless:
-            raw_doc = self.get_raw_doc(doc_id, include_comments=False) if markdown is not None else None
-            self.batch_update(doc_id, build_pageless_and_table_width_requests(raw_doc))
+            try:
+                raw_doc = self.get_raw_doc(doc_id, include_comments=False) if markdown else None
+                self.batch_update(doc_id, build_pageless_and_table_width_requests(raw_doc))
+            except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+                raise RuntimeError(
+                    f"Created Google Doc {doc_id} ({created_url}), but failed to apply "
+                    f"Pageless/table formatting (do not retry create blindly or you will create a duplicate): {exc}"
+                ) from exc
 
         return {
             "document_id": doc_id,
             "title": created.get("name", title),
-            "url": doc_url(doc_id),
+            "url": created_url,
             "pageless": pageless,
         }
 
@@ -1031,7 +1091,8 @@ class GoogleDocsClient:
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         _, inline_links = parse_inline_links(text)
-        if inline_links:
+        trailing_link = body_ends_in_link(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+        if inline_links or trailing_link:
             insert_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
             payload = build_append_requests(
                 text,
@@ -1039,6 +1100,7 @@ class GoogleDocsClient:
                 tab_id=resolved_tab,
                 insert_index=insert_idx,
                 required_revision_id=raw.get("revisionId"),
+                ends_in_link=trailing_link,
             )
         else:
             _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
