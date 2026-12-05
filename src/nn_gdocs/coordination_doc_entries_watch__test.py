@@ -6,8 +6,8 @@ from typing import Self
 
 import pytest
 
-from nn_gdocs import cli
-from nn_gdocs.watch import dated_entries, new_entries, watch
+from nn_gdocs import nn_gdocs__cli as cli
+from nn_gdocs.coordination_doc_entries_watch import dated_entries, new_entries, watch
 
 AGY_1 = "[2026-12-04 17:41 PST — agy] Sharp catches."
 CLAUDE_1 = "[2026-12-04 17:58 PST — claude] PASS 2 COMPLETE."
@@ -175,7 +175,7 @@ def test_multi_line_errors_print_as_one_line() -> None:
 def test_cli_watch_rejects_bad_interval_and_max_errors(
     flags: list[str], message: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert cli.main(["watch", "DOC", *flags]) == 1
+    assert cli.run_nn_gdocs_cli(["watch", "DOC", *flags]) == 1
     assert message in capsys.readouterr().err
 
 
@@ -197,7 +197,7 @@ def test_cli_watch_builds_a_fresh_client_per_read(monkeypatch: pytest.MonkeyPatc
             return {"text": next(texts)}
 
     monkeypatch.setattr(cli, "GoogleDocsClient", FakeClient)
-    code = cli.main(["-a", "claude", "watch", "DOC", "--from", "agy", "--once", "--interval", "0"])
+    code = cli.run_nn_gdocs_cli(["-a", "claude", "watch", "DOC", "--from", "agy", "--once", "--interval", "0"])
     assert code == 0
     assert created == ["claude", "claude"]
 
@@ -207,4 +207,4 @@ def test_cli_watch_returns_130_on_ctrl_c(monkeypatch: pytest.MonkeyPatch) -> Non
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "watch", interrupted)
-    assert cli.main(["watch", "DOC"]) == 130
+    assert cli.run_nn_gdocs_cli(["watch", "DOC"]) == 130

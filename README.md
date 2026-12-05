@@ -51,6 +51,18 @@ uv sync
 "$UV_PROJECT_ENVIRONMENT/bin/nn-gdocs" auth status
 ```
 
+### After Pulling a Change That Renames Modules or Entry Points
+
+The installed `nn-gdocs` and `nn-gdocs-mcp` commands are small scripts that import a fixed module path. After pulling a change that renames modules, both fail with `ModuleNotFoundError` until the package is reinstalled. Running MCP servers keep working until they restart, so the failure can show up later and look unrelated. On every machine with a venv:
+
+```bash
+cd /path/to/nn-gdocs
+UV_PROJECT_ENVIRONMENT="$HOME/.local/share/nn-gdocs-venv" uv sync --reinstall-package nn-gdocs
+"$HOME/.local/share/nn-gdocs-venv/bin/nn-gdocs" auth status
+```
+
+Then restart each agent's nn-gdocs MCP server (or the agent session) and confirm `gdocs_whoami` works.
+
 ### Headless Linux Server Setup (No Browser Needed)
 OAuth token JSON files are OS-independent. On a headless Linux server:
 1. Create a local Linux virtualenv using `UV_PROJECT_ENVIRONMENT="$HOME/.local/share/nn-gdocs-venv" uv sync`.

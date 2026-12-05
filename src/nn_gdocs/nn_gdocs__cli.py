@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from nn_gdocs.auth import (
+from nn_gdocs.agent_oauth_tokens import (
     client_secret_path,
     config_dir,
     list_accounts,
@@ -20,8 +20,8 @@ from nn_gdocs.auth import (
     read_token_metadata,
     token_path,
 )
-from nn_gdocs.client import GoogleDocsClient
-from nn_gdocs.watch import watch
+from nn_gdocs.coordination_doc_entries_watch import watch
+from nn_gdocs.google_docs_client import GoogleDocsClient
 
 
 def _print_json(data: Any) -> None:
@@ -435,7 +435,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -446,4 +446,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_nn_gdocs_cli())

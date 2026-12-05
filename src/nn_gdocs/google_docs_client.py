@@ -15,8 +15,8 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from pydantic import BaseModel
 
-from nn_gdocs.auth import load_credentials, resolve_account
-from nn_gdocs.text_index import (
+from nn_gdocs.agent_oauth_tokens import load_credentials, resolve_account
+from nn_gdocs.doc_text_index import (
     TextRange,
     body_end_index,
     body_ends_in_link,

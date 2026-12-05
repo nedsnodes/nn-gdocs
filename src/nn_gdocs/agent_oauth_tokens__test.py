@@ -12,8 +12,9 @@ import httpx
 import pytest
 from google.auth.exceptions import RefreshError, TransportError
 
-from nn_gdocs import auth, cli
-from nn_gdocs import client as client_mod
+from nn_gdocs import agent_oauth_tokens as auth
+from nn_gdocs import google_docs_client as client_mod
+from nn_gdocs import nn_gdocs__cli as cli
 
 _FORBIDDEN_SECRET_KEYS = {"refresh_token", "client_secret", "token", "access_token"}
 
@@ -280,7 +281,7 @@ def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
 
     monkeypatch.setattr(client_mod.GoogleDocsClient, "__init__", failing_init)
 
-    assert cli.main(["auth", "status"]) == 1
+    assert cli.run_nn_gdocs_cli(["auth", "status"]) == 1
     cap = capsys.readouterr()
     assert "SUPER_SECRET_API_BODY_VALUE" not in cap.out
     assert "SUPER_SECRET_API_BODY_VALUE" not in cap.err
@@ -289,7 +290,7 @@ def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
     assert "UNAUTHENTICATED" in parsed["accounts"][0]["error"]
 
     # Explicit empty -a "" must fail instead of falling through to all accounts
-    assert cli.main(["-a", "", "auth", "status"]) == 1
+    assert cli.run_nn_gdocs_cli(["-a", "", "auth", "status"]) == 1
     empty_flag = json.loads(capsys.readouterr().out)
     assert empty_flag["ok"] is False
     assert empty_flag["accounts"][0]["status"] == "error"
@@ -322,7 +323,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     monkeypatch.setenv("NN_GDOCS_ACCOUNT", "agy")
 
     # Empty accounts -> valid JSON + exit 1
-    assert cli.main(["auth", "status"]) == 1
+    assert cli.run_nn_gdocs_cli(["auth", "status"]) == 1
     out_empty = json.loads(capsys.readouterr().out)
     assert out_empty["ok"] is False
     assert out_empty["accounts"] == []
@@ -355,7 +356,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     monkeypatch.setattr(client_mod.GoogleDocsClient, "__init__", patched_init)
 
     # Omitting -a ignores NN_GDOCS_ACCOUNT and checks BOTH accounts
-    assert cli.main(["auth", "status"]) == 0
+    assert cli.run_nn_gdocs_cli(["auth", "status"]) == 0
     captured = capsys.readouterr()
     parsed = json.loads(captured.out)
     assert parsed["ok"] is True
@@ -367,17 +368,17 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
         assert secret_val not in captured.err
 
     # Explicit -a (both before and after `auth status`) checks only that account
-    assert cli.main(["-a", "codex", "auth", "status"]) == 0
+    assert cli.run_nn_gdocs_cli(["-a", "codex", "auth", "status"]) == 0
     only_codex = json.loads(capsys.readouterr().out)
     assert [a["account"] for a in only_codex["accounts"]] == ["codex"]
 
-    assert cli.main(["auth", "status", "-a", "agy"]) == 0
+    assert cli.run_nn_gdocs_cli(["auth", "status", "-a", "agy"]) == 0
     only_agy = json.loads(capsys.readouterr().out)
     assert [a["account"] for a in only_agy["accounts"]] == ["agy"]
 
     # Mixed accounts: one malformed JSON, one good -> both reported, exit 1
     _write_token_file(cfg, "broken", "{corrupt")
-    assert cli.main(["auth", "status"]) == 1
+    assert cli.run_nn_gdocs_cli(["auth", "status"]) == 1
     mixed_cap = capsys.readouterr()
     mixed = json.loads(mixed_cap.out)
     assert mixed["ok"] is False
@@ -389,12 +390,12 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     assert not (_collect_keys(mixed) & _FORBIDDEN_SECRET_KEYS)
 
 
-def test_cli_main_prints_clean_stderr_no_traceback_on_auth_error(
+def test_cli_prints_clean_stderr_no_traceback_on_auth_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
-    rc = cli.main(["-a", "missing", "auth", "whoami"])
+    rc = cli.run_nn_gdocs_cli(["-a", "missing", "auth", "whoami"])
     assert rc == 1
     captured = capsys.readouterr()
     assert captured.out == ""

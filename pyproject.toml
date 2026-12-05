@@ -23,15 +23,17 @@ dev = [
 ]
 
 [project.scripts]
-nn-gdocs = "nn_gdocs.cli:main"
-nn-gdocs-mcp = "nn_gdocs.mcp_server:main"
+nn-gdocs = "nn_gdocs.nn_gdocs__cli:run_nn_gdocs_cli"
+nn-gdocs-mcp = "nn_gdocs.nn_gdocs_mcp_server:run_nn_gdocs_mcp_server"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nn_gdocs"]
+exclude = ["*__test.py"]
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib"]
-testpaths = ["tests"]
+testpaths = ["src"]
+python_files = ["*__test.py"]
 
 [tool.ruff.lint]
 # SMB mounts report all files as executable on macOS.
