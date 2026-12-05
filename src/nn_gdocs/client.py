@@ -35,7 +35,7 @@ _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
-_DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ue000-\uf8ff\U000f0000-\U0010ffff]")
+_DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ue000-\uf8ff]")
 _ALLOWLISTED_API_STATUSES: set[str] = {
     "INVALID_ARGUMENT",
     "FAILED_PRECONDITION",

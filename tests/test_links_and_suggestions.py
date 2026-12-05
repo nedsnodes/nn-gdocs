@@ -143,6 +143,16 @@ def test_parse_inline_links_strips_docs_control_and_pua_chars_before_offsets() -
     assert len(spans) == 1
     assert (spans[0].utf16_start, spans[0].utf16_end, spans[0].url) == (0, 4, "https://example.com")
 
+    # Supplementary private-use chars (outside BMP U+E000-U+F8FF) are preserved as 2 UTF-16 units.
+    supp_plain, supp_spans = parse_inline_links("\U000f0001[Home](https://example.com) now")
+    assert supp_plain == "\U000f0001Home now"
+    assert len(supp_spans) == 1
+    assert (supp_spans[0].utf16_start, supp_spans[0].utf16_end, supp_spans[0].url) == (
+        2,
+        6,
+        "https://example.com",
+    )
+
 
 def test_build_replace_requests_rejects_replacement_that_normalizes_to_empty() -> None:
     target = TextRange(start_index=1, end_index=5, tab_id="t.0")
