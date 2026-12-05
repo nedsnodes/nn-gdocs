@@ -20,6 +20,7 @@ from nn_gdocs.auth import (
     token_path,
 )
 from nn_gdocs.client import GoogleDocsClient
+from nn_gdocs.watch import watch_doc
 
 
 def _print_json(data: Any) -> None:
@@ -175,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     cr.add_argument(
         "--from-md", type=Path, help="Optional Markdown file to import with formatting & links."
     )
+    cr.add_argument(
+        "--no-pageless",
+        action="store_true",
+        help="Keep default Google Docs Pages mode instead of enabling Pageless + wide tables.",
+    )
 
     # suggest-replace / edit-replace
     for name, mode_desc in [
@@ -243,6 +249,50 @@ def build_parser() -> argparse.ArgumentParser:
     ry.add_argument("--reopen", action="store_true", help="Reopen the thread with this reply.")
     ry.add_argument("--assignee", help="Optional email address to reassign the thread to.")
 
+    # reject-suggestion / delete-suggestion
+    for name, desc in [
+        ("reject-suggestion", "Reject a pending suggestion via Google Docs API rejectSuggestion."),
+        ("delete-suggestion", "Delete your own pending suggestion via Google Docs API deleteSuggestion."),
+    ]:
+        sp = sub.add_parser(name, help=desc)
+        sp.add_argument("doc", help="Document ID or URL.")
+        sp.add_argument("--suggestion-id", required=True, help="Suggestion ID (e.g. suggest.abc123).")
+
+    # watch
+    wp = sub.add_parser(
+        "watch",
+        help="Poll a shared Google Doc for new entries at zero LLM token cost.",
+    )
+    wp.add_argument("doc", help="Document ID or URL.")
+    wp.add_argument(
+        "--interval",
+        type=float,
+        default=60.0,
+        help="Polling interval in seconds (default: 60).",
+    )
+    wp.add_argument(
+        "--from",
+        dest="sender",
+        help="Only wake on new dated '[YYYY-MM-DD HH:MM ... — <sender>]' entries from this sender.",
+    )
+    wp.add_argument(
+        "--once",
+        action="store_true",
+        help="Exit 0 after emitting the first new entry (exit-based wakeup mode).",
+    )
+    wp.add_argument(
+        "--max-errors",
+        type=int,
+        default=5,
+        help="Exit nonzero after this many consecutive read failures (default: 5).",
+    )
+    wp.add_argument(
+        "--plain",
+        action="store_true",
+        help="Emit plain entry text instead of one JSON object per line.",
+    )
+    wp.add_argument("--tab", help="Optional tab ID or title.")
+
     return parser
 
 
@@ -270,6 +320,18 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.auth_cmd == "status":
             return _run_auth_status(args.account)
 
+    if args.command == "watch":
+        return watch_doc(
+            args.doc,
+            account=args.account,
+            sender=args.sender,
+            interval=args.interval,
+            once=args.once,
+            max_errors=args.max_errors,
+            tab_id=args.tab,
+            plain=args.plain,
+        )
+
     with GoogleDocsClient(account=args.account) as client:
         if args.command == "list-folder":
             folder = _default_folder(args.folder)
@@ -287,6 +349,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                     args.title,
                     folder_id_or_url=_default_folder(args.folder),
                     markdown=md,
+                    pageless=not args.no_pageless,
                 )
             )
         elif args.command in ("suggest-replace", "edit-replace"):
@@ -348,6 +411,12 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 reopen=args.reopen,
                 assignee=args.assignee,
             )
+            _print_json(res.model_dump())
+        elif args.command == "reject-suggestion":
+            res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
+            _print_json(res.model_dump())
+        elif args.command == "delete-suggestion":
+            res = client.delete_suggestion(args.doc, suggestion_id=args.suggestion_id)
             _print_json(res.model_dump())
     return 0
 

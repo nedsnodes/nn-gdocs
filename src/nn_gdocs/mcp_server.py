@@ -83,13 +83,15 @@ def gdocs_create(
     title: str,
     markdown: str | None = None,
     folder_id_or_url: str | None = None,
+    pageless: bool = True,
 ) -> dict[str, Any]:
-    """Create a new Google Doc in the shared folder (optionally populated from Markdown with links/tables)."""
+    """Create a new Google Doc in the shared folder (Pageless + wide tables by default)."""
     with _client() as client:
         return client.create_doc(
             title,
             folder_id_or_url=_folder(folder_id_or_url),
             markdown=markdown,
+            pageless=pageless,
         )
 
 
@@ -100,8 +102,9 @@ def gdocs_suggest_replace(
     replace: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    preserve_link: bool = True,
 ) -> dict[str, Any]:
-    """Submit a native green-bracket Suggested Edit replacing ``find`` with ``replace``."""
+    """Submit a Suggested Edit replacing ``find`` with ``replace`` (supports inline ``[Title](https://...)`` links and preserves existing hyperlinks by default)."""
     with _client() as client:
         return client.replace_text(
             doc_id_or_url,
@@ -110,6 +113,7 @@ def gdocs_suggest_replace(
             write_mode="SUGGEST",
             occurrence=occurrence,
             tab_id=tab_id,
+            preserve_link=preserve_link,
         ).model_dump()
 
 
@@ -121,7 +125,7 @@ def gdocs_suggest_insert(
     occurrence: int = 1,
     tab_id: str | None = None,
 ) -> dict[str, Any]:
-    """Submit a native green-bracket Suggested Insertion immediately after ``after``."""
+    """Submit a Suggested Insertion immediately after ``after`` (supports inline ``[Title](https://...)`` links)."""
     with _client() as client:
         return client.insert_after(
             doc_id_or_url,
@@ -140,8 +144,9 @@ def gdocs_edit_replace(
     replace: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    preserve_link: bool = True,
 ) -> dict[str, Any]:
-    """Directly replace live text (writeMode=EDIT). Use only when asked to edit directly."""
+    """Directly replace live text (writeMode=EDIT; supports inline ``[Title](https://...)`` links and preserves existing hyperlinks by default)."""
     with _client() as client:
         return client.replace_text(
             doc_id_or_url,
@@ -150,6 +155,7 @@ def gdocs_edit_replace(
             write_mode="EDIT",
             occurrence=occurrence,
             tab_id=tab_id,
+            preserve_link=preserve_link,
         ).model_dump()
 
 
@@ -161,7 +167,7 @@ def gdocs_edit_insert(
     occurrence: int = 1,
     tab_id: str | None = None,
 ) -> dict[str, Any]:
-    """Directly insert live text after ``after`` (writeMode=EDIT). Use only when asked to edit directly."""
+    """Directly insert live text after ``after`` (writeMode=EDIT; supports inline ``[Title](https://...)`` links)."""
     with _client() as client:
         return client.insert_after(
             doc_id_or_url,
@@ -180,7 +186,7 @@ def gdocs_edit_append(
     as_suggestion: bool = False,
     tab_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append text to the end of a doc/tab (live edit by default, or Suggested Edit if as_suggestion=True)."""
+    """Append text to the end of a doc/tab (supports inline ``[Title](https://...)`` links; live edit by default)."""
     with _client() as client:
         return client.append_text(
             doc_id_or_url,
@@ -250,6 +256,32 @@ def gdocs_reply(
             resolve=resolve,
             reopen=reopen,
             assignee=assignee,
+        ).model_dump()
+
+
+@mcp.tool()
+def gdocs_reject_suggestion(
+    doc_id_or_url: str,
+    suggestion_id: str,
+) -> dict[str, Any]:
+    """Reject a pending suggestion via Google Docs API v1 ``rejectSuggestion``."""
+    with _client() as client:
+        return client.reject_suggestion(
+            doc_id_or_url,
+            suggestion_id=suggestion_id,
+        ).model_dump()
+
+
+@mcp.tool()
+def gdocs_delete_suggestion(
+    doc_id_or_url: str,
+    suggestion_id: str,
+) -> dict[str, Any]:
+    """Delete this agent's own pending suggestion via Google Docs API v1 ``deleteSuggestion``."""
+    with _client() as client:
+        return client.delete_suggestion(
+            doc_id_or_url,
+            suggestion_id=suggestion_id,
         ).model_dump()
 
 

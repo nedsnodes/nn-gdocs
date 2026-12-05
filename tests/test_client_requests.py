@@ -304,6 +304,15 @@ def test_list_folder_pagination_and_create_doc_multipart() -> None:
             assert request.url.params["supportsAllDrives"] == "true"
             seen_create_body.append(request.content)
             return httpx.Response(200, json={"id": "new_doc_1", "name": "Created"})
+        if request.method == "GET" and request.url.path == "/v1/documents/new_doc_1":
+            return httpx.Response(
+                200,
+                json={"documentId": "new_doc_1", "tabs": [{"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": []}}}]},
+            )
+        if request.method == "POST" and request.url.path == "/v1/documents/new_doc_1:batchUpdate":
+            payload = json.loads(request.content)
+            assert payload["requests"][0]["updateDocumentStyle"]["documentStyle"]["documentFormat"]["documentMode"] == "PAGELESS"
+            return httpx.Response(200, json={"replies": [{}]})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     client = _make_mock_client(handler)
