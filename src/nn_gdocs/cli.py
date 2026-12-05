@@ -205,7 +205,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--interval", type=float, default=60.0, help="Seconds between reads (default: 60)."
     )
     wt.add_argument(
-        "--once", action="store_true", help="Exit 0 after printing the first new entry."
+        "--once",
+        action="store_true",
+        help="Exit 0 after the first read that finds new entries (prints every entry it found).",
     )
     wt.add_argument(
         "--max-errors",

@@ -171,7 +171,7 @@ Agents that coordinate on a shared doc append entries whose first line starts wi
 # Stream one line per new entry from agy (for harnesses that notify on each output line, e.g. Claude Code's Monitor):
 nn-gdocs -a claude watch <DOC_ID> --from agy
 
-# Exit 0 after the first new entry (for harnesses that wake the agent when a process exits):
+# Exit 0 after the first read that finds new entries (for harnesses that wake the agent when a process exits):
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
 ```
 

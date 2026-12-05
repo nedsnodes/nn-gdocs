@@ -83,6 +83,24 @@ def test_header_quoted_mid_line_is_not_an_entry() -> None:
     assert first_lines(text, "agy") == [AGY_1]
 
 
+def test_headers_rendered_with_link_or_suggestion_prefix_are_entries() -> None:
+    linked = "[[2026-12-04 22:40 PST — agy]](https://example.com) linked header"
+    suggested = "[+SUGGESTED_INS:[2026-12-04 22:41 PST — agy] appended as a suggestion]"
+    entries = dated_entries(f"{BASE}{linked}\n{suggested}\n", "agy")
+    assert [header for header, _ in entries] == [
+        "[2026-12-04 17:41 PST — agy]",
+        "[2026-12-04 22:40 PST — agy]",
+        "[2026-12-04 22:41 PST — agy]",
+    ]
+
+
+def test_once_prints_every_entry_found_in_the_same_read() -> None:
+    later = BASE + AGY_2 + "\n[2026-12-04 20:30 PST — agy] second\n"
+    code, out = run([BASE, later], once=True)
+    assert code == 0
+    assert out.splitlines() == [AGY_2, "[2026-12-04 20:30 PST — agy] second"]
+
+
 def test_new_entries_ignores_edits_and_deletions_of_old_entries() -> None:
     old = dated_entries(BASE)
     edited = dated_entries(BASE.replace("Sharp catches.", "Sharp catches, all fixed."))
