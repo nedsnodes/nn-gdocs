@@ -175,6 +175,11 @@ def build_parser() -> argparse.ArgumentParser:
     cr.add_argument(
         "--from-md", type=Path, help="Optional Markdown file to import with formatting & links."
     )
+    cr.add_argument(
+        "--no-pageless",
+        action="store_true",
+        help="Keep default Google Docs Pages mode instead of enabling Pageless + wide tables.",
+    )
 
     # suggest-replace / edit-replace
     for name, mode_desc in [
@@ -189,6 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--occurrence", type=int, default=1, help="1-based occurrence (default: 1)."
         )
         rp.add_argument("--tab", help="Optional tab ID or title.")
+        rp.add_argument(
+            "--no-preserve-link",
+            action="store_true",
+            help="Do not preserve an existing hyperlink when replacing uniformly linked text.",
+        )
 
     # suggest-insert / edit-insert
     for name, mode_desc in [
@@ -243,6 +253,15 @@ def build_parser() -> argparse.ArgumentParser:
     ry.add_argument("--reopen", action="store_true", help="Reopen the thread with this reply.")
     ry.add_argument("--assignee", help="Optional email address to reassign the thread to.")
 
+    # reject-suggestion / delete-suggestion
+    for name, desc in [
+        ("reject-suggestion", "Reject a pending suggestion via Google Docs API rejectSuggestion."),
+        ("delete-suggestion", "Delete your own pending suggestion via Google Docs API deleteSuggestion."),
+    ]:
+        sp = sub.add_parser(name, help=desc)
+        sp.add_argument("doc", help="Document ID or URL.")
+        sp.add_argument("--suggestion-id", required=True, help="Suggestion ID (e.g. suggest.abc123).")
+
     return parser
 
 
@@ -287,6 +306,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                     args.title,
                     folder_id_or_url=_default_folder(args.folder),
                     markdown=md,
+                    pageless=not args.no_pageless,
                 )
             )
         elif args.command in ("suggest-replace", "edit-replace"):
@@ -298,6 +318,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 write_mode=mode,
                 occurrence=args.occurrence,
                 tab_id=args.tab,
+                preserve_link=not args.no_preserve_link,
             )
             _print_json(res.model_dump())
         elif args.command in ("suggest-insert", "edit-insert"):
@@ -348,6 +369,12 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 reopen=args.reopen,
                 assignee=args.assignee,
             )
+            _print_json(res.model_dump())
+        elif args.command == "reject-suggestion":
+            res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
+            _print_json(res.model_dump())
+        elif args.command == "delete-suggestion":
+            res = client.delete_suggestion(args.doc, suggestion_id=args.suggestion_id)
             _print_json(res.model_dump())
     return 0
 

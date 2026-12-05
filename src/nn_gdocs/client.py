@@ -7,6 +7,7 @@ import json
 import os
 import re
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, urlparse
@@ -17,9 +18,12 @@ from pydantic import BaseModel
 from nn_gdocs.auth import load_credentials, resolve_account
 from nn_gdocs.text_index import (
     TextRange,
+    body_end_index,
+    body_ends_in_link,
     find_text_range,
     render_document_markdown,
     select_tab,
+    utf16_len,
 )
 
 DOCS_API = "https://docs.googleapis.com/v1/documents"
@@ -30,6 +34,8 @@ USERINFO_API = "https://www.googleapis.com/oauth2/v2/userinfo"
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
+_DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ue000-\uf8ff]")
 _ALLOWLISTED_API_STATUSES: set[str] = {
     "INVALID_ARGUMENT",
     "FAILED_PRECONDITION",
@@ -159,22 +165,206 @@ def _validate_not_protected_boundary(target: TextRange, *, operation: str) -> No
         )
 
 
+@dataclass(frozen=True)
+class InlineLinkSpan:
+    """UTF-16 range and target URL parsed from an inline ``[label](https://...)`` link."""
+
+    utf16_start: int
+    utf16_end: int
+    url: str
+
+
+def _normalize_docs_text(text: str) -> str:
+    """Normalize newlines and strip control chars that Google Docs drops on ``insertText``."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _DOCS_STRIPPED_CTRL_RE.sub("", normalized)
+
+
+def parse_inline_links(text: str) -> tuple[str, list[InlineLinkSpan]]:
+    """Strip inline Markdown ``[label](https://...)`` syntax into plain text + UTF-16 link spans.
+
+    Supports balanced parentheses inside URLs (e.g. Wikipedia links) and normalizes
+    CRLF/CR newlines plus Docs-stripped control characters first so UTF-16 link offsets
+    stay exact after Google Docs ingestion.
+    """
+    normalized = _normalize_docs_text(text)
+    if "](" not in normalized:
+        return normalized, []
+
+    parts: list[str] = []
+    spans: list[InlineLinkSpan] = []
+    cursor_in_src = 0
+    utf16_cursor = 0
+    n = len(normalized)
+
+    while cursor_in_src < n:
+        match = _INLINE_LINK_HEAD_RE.search(normalized, cursor_in_src)
+        if not match:
+            break
+        label = match.group(1)
+        url_start = match.start(2)
+        # Walk URL allowing balanced parentheses and stopping at whitespace or unmatched ')'.
+        idx = url_start
+        depth = 0
+        closed_at: int | None = None
+        while idx < n:
+            ch = normalized[idx]
+            if ch in " \t\n\r":
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    closed_at = idx
+                    break
+                depth -= 1
+            idx += 1
+
+        if closed_at is None or closed_at == url_start:
+            # Malformed / unclosed URL: emit up through '](' literally and continue scanning.
+            literal_end = match.start(2)
+            chunk = normalized[cursor_in_src:literal_end]
+            parts.append(chunk)
+            utf16_cursor += utf16_len(chunk)
+            cursor_in_src = literal_end
+            continue
+
+        prefix = normalized[cursor_in_src : match.start()]
+        if prefix:
+            parts.append(prefix)
+            utf16_cursor += utf16_len(prefix)
+
+        url = normalized[url_start:closed_at]
+        label_len = utf16_len(label)
+        parts.append(label)
+        spans.append(InlineLinkSpan(utf16_cursor, utf16_cursor + label_len, url))
+        utf16_cursor += label_len
+        cursor_in_src = closed_at + 1
+
+    tail = normalized[cursor_in_src:]
+    if tail:
+        parts.append(tail)
+    return "".join(parts), spans
+
+
+def _api_range(start_index: int, end_index: int, tab_id: str | None) -> dict[str, Any]:
+    rng: dict[str, Any] = {"startIndex": start_index, "endIndex": end_index}
+    if tab_id:
+        rng["tabId"] = tab_id
+    return rng
+
+
+def _build_inline_link_style_requests(
+    *,
+    base_index: int,
+    plain_text: str,
+    inline_links: list[InlineLinkSpan],
+    tab_id: str | None,
+    uniform_link: dict[str, Any] | None = None,
+    uniform_link_url: str | None = None,
+    ends_in_link: bool,
+    preserve_link: bool,
+) -> list[dict[str, Any]]:
+    """Build ``updateTextStyle`` link requests immediately after ``insertText`` at ``base_index``."""
+    if not plain_text:
+        return []
+    inserted_len = utf16_len(plain_text)
+    effective_uniform_link = (
+        dict(uniform_link)
+        if uniform_link
+        else ({"url": uniform_link_url} if uniform_link_url else None)
+    )
+    boundary_has_link = bool(ends_in_link or effective_uniform_link)
+    reqs: list[dict[str, Any]] = []
+    if inline_links:
+        if boundary_has_link:
+            reqs.append(
+                {
+                    "updateTextStyle": {
+                        "range": _api_range(base_index, base_index + inserted_len, tab_id),
+                        "textStyle": {},
+                        "fields": "link",
+                    }
+                }
+            )
+        for span in inline_links:
+            reqs.append(
+                {
+                    "updateTextStyle": {
+                        "range": _api_range(
+                            base_index + span.utf16_start,
+                            base_index + span.utf16_end,
+                            tab_id,
+                        ),
+                        "textStyle": {"link": {"url": span.url}},
+                        "fields": "link",
+                    }
+                }
+            )
+    elif effective_uniform_link and preserve_link:
+        reqs.append(
+            {
+                "updateTextStyle": {
+                    "range": _api_range(base_index, base_index + inserted_len, tab_id),
+                    "textStyle": {"link": effective_uniform_link},
+                    "fields": "link",
+                }
+            }
+        )
+    elif boundary_has_link:
+        # Either preserve_link=False or a mixed/trailing link boundary: clear inherited link.
+        reqs.append(
+            {
+                "updateTextStyle": {
+                    "range": _api_range(base_index, base_index + inserted_len, tab_id),
+                    "textStyle": {},
+                    "fields": "link",
+                }
+            }
+        )
+    return reqs
+
+
 def build_replace_requests(
     target: TextRange,
     replacement: str,
     *,
     write_mode: WriteMode,
     required_revision_id: str | None = None,
+    preserve_link: bool = True,
 ) -> dict[str, Any]:
-    """Build an atomic batchUpdate payload that works cleanly in both EDIT and SUGGEST mode."""
+    """Build an atomic batchUpdate payload that works cleanly in both EDIT and SUGGEST mode.
+
+    Supports inline ``[label](https://...)`` Markdown links in ``replacement`` and
+    preserves ``target.link_url`` by default when replacing uniformly linked text.
+    """
     _validate_not_protected_boundary(target, operation="replace")
+    plain_replacement, inline_links = parse_inline_links(replacement)
+    if replacement and not plain_replacement:
+        raise ValueError(
+            "Replacement text must not become empty after normalizing stripped characters; "
+            "pass an empty string explicitly to delete."
+        )
     insert_loc: dict[str, Any] = {"index": target.end_index}
     if target.tab_id:
         insert_loc["tabId"] = target.tab_id
 
     requests: list[dict[str, Any]] = []
-    if replacement:
-        requests.append({"insertText": {"location": insert_loc, "text": replacement}})
+    if plain_replacement:
+        requests.append({"insertText": {"location": insert_loc, "text": plain_replacement}})
+        # Apply link styling before deleteContentRange so inserted indices match in EDIT and SUGGEST modes.
+        requests.extend(
+            _build_inline_link_style_requests(
+                base_index=target.end_index,
+                plain_text=plain_replacement,
+                inline_links=inline_links,
+                tab_id=target.tab_id,
+                uniform_link=target.link,
+                uniform_link_url=target.link_url,
+                ends_in_link=target.ends_in_link,
+                preserve_link=preserve_link,
+            )
+        )
     requests.append({"deleteContentRange": {"range": target.to_api_range()}})
 
     write_control: dict[str, Any] = {"writeMode": write_mode}
@@ -194,14 +384,30 @@ def build_insert_after_requests(
     if not text:
         raise ValueError("Inserted text must not be empty.")
     _validate_not_protected_boundary(anchor, operation="insert after")
+    plain_text, inline_links = parse_inline_links(text)
+    if not plain_text:
+        raise ValueError("Inserted text must not be empty after normalizing control characters.")
     loc: dict[str, Any] = {"index": anchor.end_index}
     if anchor.tab_id:
         loc["tabId"] = anchor.tab_id
+    requests: list[dict[str, Any]] = [{"insertText": {"location": loc, "text": plain_text}}]
+    requests.extend(
+        _build_inline_link_style_requests(
+            base_index=anchor.end_index,
+            plain_text=plain_text,
+            inline_links=inline_links,
+            tab_id=anchor.tab_id,
+            uniform_link=None,
+            uniform_link_url=None,
+            ends_in_link=bool(anchor.ends_in_link or anchor.link or anchor.link_url),
+            preserve_link=False,
+        )
+    )
     write_control: dict[str, Any] = {"writeMode": write_mode}
     if required_revision_id:
         write_control["requiredRevisionId"] = required_revision_id
     return {
-        "requests": [{"insertText": {"location": loc, "text": text}}],
+        "requests": requests,
         "writeControl": write_control,
     }
 
@@ -211,16 +417,48 @@ def build_append_requests(
     *,
     write_mode: WriteMode,
     tab_id: str | None = None,
+    insert_index: int | None = None,
+    required_revision_id: str | None = None,
+    ends_in_link: bool = False,
 ) -> dict[str, Any]:
-    """Build a batchUpdate payload appending ``text`` via endOfSegmentLocation."""
+    """Build a batchUpdate payload appending ``text`` (with optional inline ``[label](url)`` links)."""
     if not text:
         raise ValueError("Appended text must not be empty.")
+    plain_text, inline_links = parse_inline_links(text)
+    if not plain_text:
+        raise ValueError("Appended text must not be empty after normalizing control characters.")
+    write_control: dict[str, Any] = {"writeMode": write_mode}
+    if required_revision_id:
+        write_control["requiredRevisionId"] = required_revision_id
+
+    if inline_links or (ends_in_link and insert_index is not None):
+        if insert_index is None:
+            raise ValueError(
+                "insert_index is required when building append requests with inline links."
+            )
+        loc: dict[str, Any] = {"index": insert_index}
+        if tab_id:
+            loc["tabId"] = tab_id
+        requests: list[dict[str, Any]] = [{"insertText": {"location": loc, "text": plain_text}}]
+        requests.extend(
+            _build_inline_link_style_requests(
+                base_index=insert_index,
+                plain_text=plain_text,
+                inline_links=inline_links,
+                tab_id=tab_id,
+                uniform_link_url=None,
+                ends_in_link=ends_in_link,
+                preserve_link=False,
+            )
+        )
+        return {"requests": requests, "writeControl": write_control}
+
     end_loc: dict[str, Any] = {}
     if tab_id:
         end_loc["tabId"] = tab_id
     return {
-        "requests": [{"insertText": {"endOfSegmentLocation": end_loc, "text": text}}],
-        "writeControl": {"writeMode": write_mode},
+        "requests": [{"insertText": {"endOfSegmentLocation": end_loc, "text": plain_text}}],
+        "writeControl": write_control,
     }
 
 
@@ -300,6 +538,92 @@ def build_link_requests(
         ],
         "writeControl": write_control,
     }
+
+
+def build_reject_suggestion_requests(suggestion_id: str) -> dict[str, Any]:
+    """Build a native Google Docs API v1 RejectSuggestionRequest payload."""
+    sid = suggestion_id.strip()
+    if not sid:
+        raise ValueError("suggestion_id must not be empty.")
+    return {"requests": [{"rejectSuggestion": {"suggestionId": sid}}]}
+
+
+def build_delete_suggestion_requests(suggestion_id: str) -> dict[str, Any]:
+    """Build a native Google Docs API v1 DeleteSuggestionRequest payload (author-only)."""
+    sid = suggestion_id.strip()
+    if not sid:
+        raise ValueError("suggestion_id must not be empty.")
+    return {"requests": [{"deleteSuggestion": {"suggestionId": sid}}]}
+
+
+def _cell_plain_text(cell: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for el in cell.get("content", []):
+        if "paragraph" in el:
+            for pe in el["paragraph"].get("elements", []):
+                tr = pe.get("textRun")
+                if tr:
+                    parts.append(str(tr.get("content", "")))
+    return "".join(parts).strip()
+
+
+def build_pageless_and_table_width_requests(
+    raw_doc: dict[str, Any] | None = None,
+    *,
+    tab_id: str | None = None,
+    target_width_pt: float = 880.0,
+    min_col_pt: float = 75.0,
+) -> dict[str, Any]:
+    """Build a batchUpdate payload enabling Pageless mode and proportional wide table columns."""
+    doc_style_req: dict[str, Any] = {
+        "documentStyle": {"documentFormat": {"documentMode": "PAGELESS"}},
+        "fields": "documentFormat",
+    }
+    if tab_id:
+        doc_style_req["tabId"] = tab_id
+    requests: list[dict[str, Any]] = [{"updateDocumentStyle": doc_style_req}]
+
+    if raw_doc is None:
+        return {"requests": requests}
+
+    doc_tab, resolved_tab = select_tab(raw_doc, tab_id=tab_id)
+    if resolved_tab:
+        doc_style_req["tabId"] = resolved_tab
+
+    for el in doc_tab.get("body", {}).get("content", []):
+        if "table" not in el:
+            continue
+        rows = el["table"].get("tableRows", [])
+        if not rows:
+            continue
+        ncols = max((len(r.get("tableCells", [])) for r in rows), default=0)
+        if ncols <= 0:
+            continue
+        col_lens = [10.0] * ncols
+        for row in rows:
+            for ci, cell in enumerate(row.get("tableCells", [])):
+                col_lens[ci] = max(col_lens[ci], float(min(len(_cell_plain_text(cell)), 180)))
+        weights = [max(length, 8.0) ** 0.65 for length in col_lens]
+        total_w = sum(weights)
+        start_loc: dict[str, Any] = {"index": int(el["startIndex"])}
+        if resolved_tab:
+            start_loc["tabId"] = resolved_tab
+        for ci, weight in enumerate(weights):
+            width_pt = max(min_col_pt, round(target_width_pt * weight / total_w, 1))
+            requests.append(
+                {
+                    "updateTableColumnProperties": {
+                        "tableStartLocation": start_loc,
+                        "columnIndices": [ci],
+                        "tableColumnProperties": {
+                            "widthType": "FIXED_WIDTH",
+                            "width": {"magnitude": width_pt, "unit": "PT"},
+                        },
+                        "fields": "width,widthType",
+                    }
+                }
+            )
+    return {"requests": requests}
 
 
 def _supports_safe_dir_fd() -> bool:
@@ -459,6 +783,8 @@ class GoogleDocsClient:
         self.close()
 
     def _headers(self) -> dict[str, str]:
+        if getattr(self._creds, "valid", True) is False:
+            self._creds = load_credentials(self.account)
         return {"Authorization": f"Bearer {self._creds.token}"}
 
     def _request(self, method: str, url: str, *, operation: str, **kwargs: Any) -> dict[str, Any]:
@@ -611,8 +937,9 @@ class GoogleDocsClient:
         *,
         folder_id_or_url: str | None = None,
         markdown: str | None = None,
+        pageless: bool = True,
     ) -> dict[str, Any]:
-        """Create a Google Doc (optionally inside a shared folder and seeded from Markdown)."""
+        """Create a Google Doc (optionally seeded from Markdown and formatted Pageless with wide tables)."""
         metadata: dict[str, Any] = {
             "name": title,
             "mimeType": "application/vnd.google-apps.document",
@@ -653,10 +980,22 @@ class GoogleDocsClient:
             )
 
         doc_id = created["id"]
+        created_url = doc_url(doc_id)
+        if pageless:
+            try:
+                raw_doc = self.get_raw_doc(doc_id, include_comments=False) if markdown else None
+                self.batch_update(doc_id, build_pageless_and_table_width_requests(raw_doc))
+            except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+                raise RuntimeError(
+                    f"Created Google Doc {doc_id} ({created_url}), but failed to apply "
+                    f"Pageless/table formatting (do not retry create blindly or you will create a duplicate): {exc}"
+                ) from exc
+
         return {
             "document_id": doc_id,
             "title": created.get("name", title),
-            "url": doc_url(doc_id),
+            "url": created_url,
+            "pageless": pageless,
         }
 
     def batch_update(self, doc_id_or_url: str, payload: dict[str, Any]) -> WriteResult:
@@ -709,6 +1048,7 @@ class GoogleDocsClient:
         write_mode: WriteMode = "SUGGEST",
         occurrence: int = 1,
         tab_id: str | None = None,
+        preserve_link: bool = True,
     ) -> WriteResult:
         """Replace text either as a native Suggested Edit (default) or direct Edit."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
@@ -726,6 +1066,7 @@ class GoogleDocsClient:
             replace,
             write_mode=write_mode,
             required_revision_id=raw.get("revisionId"),
+            preserve_link=preserve_link,
         )
         return self.batch_update(doc_id, payload)
 
@@ -766,12 +1107,35 @@ class GoogleDocsClient:
         write_mode: WriteMode = "EDIT",
         tab_id: str | None = None,
     ) -> WriteResult:
-        """Append text to the end of a doc/tab via endOfSegmentLocation."""
+        """Append text to the end of a doc/tab (supports inline ``[label](https://...)`` links)."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
-        payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
+        _, inline_links = parse_inline_links(text)
+        trailing_link = body_ends_in_link(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+        if inline_links or trailing_link:
+            insert_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+            payload = build_append_requests(
+                text,
+                write_mode=write_mode,
+                tab_id=resolved_tab,
+                insert_index=insert_idx,
+                required_revision_id=raw.get("revisionId"),
+                ends_in_link=trailing_link,
+            )
+        else:
+            _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
+            payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
         return self.batch_update(doc_id, payload)
+
+    def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:
+        """Reject a pending suggestion via Google Docs API v1 ``rejectSuggestion``."""
+        payload = build_reject_suggestion_requests(suggestion_id)
+        return self.batch_update(doc_id_or_url, payload)
+
+    def delete_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:
+        """Delete the authenticated agent's own pending suggestion via ``deleteSuggestion``."""
+        payload = build_delete_suggestion_requests(suggestion_id)
+        return self.batch_update(doc_id_or_url, payload)
 
     def link_text(
         self,
