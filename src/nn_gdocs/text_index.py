@@ -433,6 +433,7 @@ def _render_paragraph_runs(
         del_ids = tr.get("suggestedDeletionIds") or inherited_deletion_ids or []
         link_url = tr.get("textStyle", {}).get("link", {}).get("url")
         suggested_link_suggested = False
+        suggested_link_obj: dict[str, Any] | None = None
         suggested_link_url: str | None = None
         suggested_link_ids: list[str] = []
         if isinstance(tr.get("suggestedTextStyleChanges"), dict):
@@ -447,8 +448,11 @@ def _render_paragraph_runs(
                 if change.get("textStyleSuggestionState", {}).get("linkSuggested"):
                     if not suggested_link_suggested:
                         suggested_link_suggested = True
-                        s_url = change.get("textStyle", {}).get("link", {}).get("url")
-                        suggested_link_url = str(s_url) if s_url else None
+                        raw_s_link = change.get("textStyle", {}).get("link")
+                        if isinstance(raw_s_link, dict) and raw_s_link:
+                            suggested_link_obj = dict(raw_s_link)
+                            s_url = raw_s_link.get("url")
+                            suggested_link_url = str(s_url) if s_url else None
                     suggested_link_ids.append(str(sid))
         effective_link_url = suggested_link_url if suggested_link_suggested else link_url
         if effective_link_url and txt.strip():
@@ -483,7 +487,9 @@ def _render_paragraph_runs(
             parts.append(f"[+SUGGESTED_INS:{rendered}]{nl}")
         elif suggested_link_suggested and suggested_link_url and body.strip():
             parts.append(f"[+SUGGESTED_LINK:[{body}]({suggested_link_url})]{nl}")
-        elif suggested_link_suggested and not suggested_link_url and body.strip():
+        elif suggested_link_suggested and suggested_link_obj and body.strip():
+            parts.append(f"[+SUGGESTED_LINK:{body}]{nl}")
+        elif suggested_link_suggested and not suggested_link_obj and body.strip():
             parts.append(f"[-SUGGESTED_LINK:{body}]{nl}")
         elif link_url and body.strip():
             parts.append(f"[{body}]({link_url}){nl}")

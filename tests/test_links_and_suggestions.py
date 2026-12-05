@@ -137,11 +137,20 @@ def test_render_document_markdown_clears_suggested_removed_link_on_insertion() -
     assert "[+SUGGESTED_INS:Plain text]" in rendered["text"]
 
 
-def test_parse_inline_links_strips_docs_control_chars_before_offsets() -> None:
-    plain, spans = parse_inline_links("\x0c[Home](https://example.com) now")
+def test_parse_inline_links_strips_docs_control_and_pua_chars_before_offsets() -> None:
+    plain, spans = parse_inline_links("\x0c\ue000[Home](https://example.com) now")
     assert plain == "Home now"
     assert len(spans) == 1
     assert (spans[0].utf16_start, spans[0].utf16_end, spans[0].url) == (0, 4, "https://example.com")
+
+
+def test_build_replace_requests_rejects_replacement_that_normalizes_to_empty() -> None:
+    target = TextRange(start_index=1, end_index=5, tab_id="t.0")
+    with pytest.raises(ValueError, match="normalizing stripped characters"):
+        build_replace_requests(target, "\x0c", write_mode="EDIT")
+    # Explicit empty string still performs deletion cleanly.
+    deleted = build_replace_requests(target, "", write_mode="EDIT")
+    assert [next(iter(r)) for r in deleted["requests"]] == ["deleteContentRange"]
 
 
 def test_replace_preserves_internal_bookmark_link_by_default() -> None:
@@ -239,6 +248,52 @@ def test_render_document_markdown_marks_style_only_suggested_link_removal() -> N
         s["type"] == "style" and s["ids"] == ["suggest.rm1", "suggest.rm2"] and s["url"] is None
         for s in rendered["suggestions"]
     )
+
+
+def test_render_document_markdown_marks_style_only_suggested_internal_link_as_addition() -> None:
+    raw_doc: dict[str, Any] = {
+        "documentId": "doc_1",
+        "title": "Demo",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "startIndex": 1,
+                                "endIndex": 15,
+                                "paragraph": {
+                                    "elements": [
+                                        {
+                                            "startIndex": 1,
+                                            "endIndex": 10,
+                                            "textRun": {
+                                                "content": "Section 2\n",
+                                                "suggestedTextStyleChanges": {
+                                                    "suggest.bm1": {
+                                                        "textStyle": {
+                                                            "link": {"bookmarkId": "kix.bm42"}
+                                                        },
+                                                        "textStyleSuggestionState": {
+                                                            "linkSuggested": True
+                                                        },
+                                                    }
+                                                },
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    rendered = render_document_markdown(raw_doc)
+    assert "[+SUGGESTED_LINK:Section 2]" in rendered["text"]
+    assert "[-SUGGESTED_LINK:" not in rendered["text"]
 
 
 def test_pageless_builder_resolves_tab_title_on_update_document_style() -> None:

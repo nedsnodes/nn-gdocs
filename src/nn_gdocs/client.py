@@ -35,7 +35,7 @@ _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
-_DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f]")
+_DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ue000-\uf8ff\U000f0000-\U0010ffff]")
 _ALLOWLISTED_API_STATUSES: set[str] = {
     "INVALID_ARGUMENT",
     "FAILED_PRECONDITION",
@@ -340,6 +340,11 @@ def build_replace_requests(
     """
     _validate_not_protected_boundary(target, operation="replace")
     plain_replacement, inline_links = parse_inline_links(replacement)
+    if replacement and not plain_replacement:
+        raise ValueError(
+            "Replacement text must not become empty after normalizing stripped characters; "
+            "pass an empty string explicitly to delete."
+        )
     insert_loc: dict[str, Any] = {"index": target.end_index}
     if target.tab_id:
         insert_loc["tabId"] = target.tab_id
