@@ -462,6 +462,132 @@ def build_append_requests(
     }
 
 
+_HEADING_MD_RE = re.compile(r"^(?P<marks>#{1,6})\s+(?P<title>.*\S)\s*$")
+
+
+def build_replace_all_requests(
+    text: str,
+    *,
+    body_end: int,
+    tab_id: str | None = None,
+    required_revision_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a writeMode=EDIT batchUpdate payload that replaces an entire tab body.
+
+    Strips Markdown heading prefixes (``#``..``######`` outside code fences) into
+    native ``HEADING_1``..``HEADING_6`` paragraph styles and converts inline
+    ``[label](https://...)`` spans into clickable hyperlinks. Intended for agent
+    working docs (such as ``NN Agent State``) that are rewritten at checkpoints.
+    """
+    normalized = _normalize_docs_text(text).rstrip("\n")
+    if not normalized.strip():
+        raise ValueError("Replacement text must not be empty.")
+
+    plain_lines: list[str] = []
+    heading_ranges: list[tuple[int, int, str]] = []
+    link_spans: list[InlineLinkSpan] = []
+    fence: str | None = None
+    cursor = 1
+
+    for raw_line in normalized.split("\n"):
+        stripped = raw_line.lstrip()
+        if fence is None and stripped[:3] in ("```", "~~~"):
+            fence = stripped[:3]
+            style = "NORMAL_TEXT"
+            content_line = raw_line
+        elif fence is not None and stripped.startswith(fence):
+            fence = None
+            style = "NORMAL_TEXT"
+            content_line = raw_line
+        elif fence is None:
+            match = _HEADING_MD_RE.match(raw_line)
+            if match:
+                style = f"HEADING_{len(match.group('marks'))}"
+                content_line = match.group("title")
+            else:
+                style = "NORMAL_TEXT"
+                content_line = raw_line
+        else:
+            style = "NORMAL_TEXT"
+            content_line = raw_line
+
+        plain_line, line_links = parse_inline_links(content_line)
+        plain_lines.append(plain_line)
+        line_u16 = utf16_len(plain_line)
+        for span in line_links:
+            link_spans.append(
+                InlineLinkSpan(cursor + span.utf16_start, cursor + span.utf16_end, span.url)
+            )
+        if style != "NORMAL_TEXT":
+            heading_ranges.append((cursor, cursor + line_u16 + 1, style))
+        cursor += line_u16 + 1
+
+    full_plain = "\n".join(plain_lines)
+    if not full_plain.strip():
+        raise ValueError("Replacement text must not be empty after normalizing control characters.")
+    full_u16 = utf16_len(full_plain)
+
+    def _range(start: int, end: int) -> dict[str, Any]:
+        rng: dict[str, Any] = {"startIndex": start, "endIndex": end}
+        if tab_id:
+            rng["tabId"] = tab_id
+        return rng
+
+    requests: list[dict[str, Any]] = []
+    if body_end > 1:
+        requests.append({"deleteContentRange": {"range": _range(1, body_end)}})
+
+    loc: dict[str, Any] = {"index": 1}
+    if tab_id:
+        loc["tabId"] = tab_id
+    requests.append({"insertText": {"location": loc, "text": full_plain}})
+
+    # Reset stale paragraph headings and link styling from the previous body before applying new ones.
+    requests.append(
+        {
+            "updateParagraphStyle": {
+                "range": _range(1, 1 + full_u16 + 1),
+                "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                "fields": "namedStyleType",
+            }
+        }
+    )
+    requests.append(
+        {
+            "updateTextStyle": {
+                "range": _range(1, 1 + full_u16),
+                "textStyle": {},
+                "fields": "link",
+            }
+        }
+    )
+    for h_start, h_end, style in heading_ranges:
+        requests.append(
+            {
+                "updateParagraphStyle": {
+                    "range": _range(h_start, h_end),
+                    "paragraphStyle": {"namedStyleType": style},
+                    "fields": "namedStyleType",
+                }
+            }
+        )
+    for span in link_spans:
+        requests.append(
+            {
+                "updateTextStyle": {
+                    "range": _range(span.utf16_start, span.utf16_end),
+                    "textStyle": {"link": {"url": span.url}},
+                    "fields": "link",
+                }
+            }
+        )
+
+    write_control: dict[str, Any] = {"writeMode": "EDIT"}
+    if required_revision_id:
+        write_control["requiredRevisionId"] = required_revision_id
+    return {"requests": requests, "writeControl": write_control}
+
+
 def build_insert_comment_requests(
     anchor: TextRange,
     content: str,
@@ -1125,6 +1251,37 @@ class GoogleDocsClient:
         else:
             _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
             payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
+        return self.batch_update(doc_id, payload)
+
+    def replace_all(
+        self,
+        doc_id_or_url: str,
+        *,
+        text: str,
+        expected_revision_id: str | None = None,
+        tab_id: str | None = None,
+    ) -> WriteResult:
+        """Replace an entire doc/tab body in one live edit (writeMode=EDIT).
+
+        Intended for agent working docs (such as ``NN Agent State``) that are
+        rewritten at checkpoints—never for ``#live`` or ``#aspirational`` docs.
+        Pass ``expected_revision_id`` to fail cleanly if the doc changed since you read it.
+        """
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        raw = self.get_raw_doc(doc_id, include_comments=False)
+        current_rev = raw.get("revisionId")
+        if expected_revision_id is not None and current_rev != expected_revision_id:
+            raise ValueError(
+                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, "
+                f"current is {current_rev!r}. Re-read the document before overwriting."
+            )
+        end_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+        payload = build_replace_all_requests(
+            text,
+            body_end=end_idx,
+            tab_id=resolved_tab,
+            required_revision_id=current_rev,
+        )
         return self.batch_update(doc_id, payload)
 
     def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:

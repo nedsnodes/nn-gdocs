@@ -276,6 +276,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--tab", help="Optional tab ID or title.")
 
+    # edit-replace-all
+    ra = sub.add_parser(
+        "edit-replace-all",
+        help="Replace an entire working doc/tab body in one live edit (Markdown headings + inline links).",
+    )
+    ra.add_argument("doc", help="Document ID or URL.")
+    ra_src = ra.add_mutually_exclusive_group(required=True)
+    ra_src.add_argument("--text", help="Full replacement text.")
+    ra_src.add_argument("--from-md", type=Path, help="Read replacement Markdown from a local file.")
+    ra.add_argument(
+        "--expected-revision-id",
+        help="Fail cleanly if the document revision changed since this revision ID.",
+    )
+    ra.add_argument("--tab", help="Optional tab ID or title.")
+
     # edit-link
     lk = sub.add_parser("edit-link", help="Turn an existing text span into a clickable hyperlink.")
     lk.add_argument("doc", help="Document ID or URL.")
@@ -393,6 +408,15 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 args.doc,
                 text=args.text,
                 write_mode="SUGGEST" if args.suggest else "EDIT",
+                tab_id=args.tab,
+            )
+            _print_json(res.model_dump())
+        elif args.command == "edit-replace-all":
+            new_text = args.from_md.read_text(encoding="utf-8") if args.from_md else args.text
+            res = client.replace_all(
+                args.doc,
+                text=new_text,
+                expected_revision_id=args.expected_revision_id,
                 tab_id=args.tab,
             )
             _print_json(res.model_dump())
