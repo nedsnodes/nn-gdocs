@@ -137,11 +137,15 @@ def watch(
 ) -> int:
     """Poll ``read_text`` and print each new entry (header plus body lines) to ``out``.
 
-    Returns 0 after the first new entry when ``once`` is set. Returns 1 with an error
-    line on ``out`` if the first read fails, or once ``max_errors`` later reads in a
-    row fail, so a dead watcher never looks like a quiet doc.
+    Holds each newly seen entry until its full text is identical on two consecutive polls
+    so an entry still being written is never emitted half-finished. Separates multiple
+    emitted entries with a blank line. Returns 0 after emitting when ``once`` is set.
+    Returns 1 with an error line on ``out`` if the first read fails, or once
+    ``max_errors`` later reads in a row fail, so a dead watcher never looks like a quiet doc.
     """
     baseline: list[tuple[str, str]] | None = None
+    pending: list[tuple[str, str]] = []
+    emitted_any = False
     failures = 0
     while True:
         try:
@@ -170,10 +174,25 @@ def watch(
             if baseline is None:
                 baseline = current
             else:
-                fresh = new_entries(baseline, current)
-                for _header, line in fresh:
-                    print(line, file=out, flush=True)
-                baseline = current
-                if fresh and once:
+                unemitted = new_entries(baseline, current)
+                prev_pending = Counter(pending)
+                ready: list[tuple[str, str]] = []
+                next_pending: list[tuple[str, str]] = []
+                for entry_pair in unemitted:
+                    if prev_pending[entry_pair] > 0:
+                        prev_pending[entry_pair] -= 1
+                        ready.append(entry_pair)
+                    else:
+                        next_pending.append(entry_pair)
+
+                for _header, entry_text in ready:
+                    if emitted_any:
+                        print(file=out, flush=True)
+                    print(entry_text, file=out, flush=True)
+                    emitted_any = True
+                if ready:
+                    baseline = [*baseline, *ready]
+                pending = next_pending
+                if ready and once:
                     return 0
         sleep(interval)
