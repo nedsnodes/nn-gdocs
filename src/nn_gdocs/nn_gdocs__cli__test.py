@@ -662,3 +662,70 @@ def test_export_pending_suggestions_apply_records_applied_suggestion_ids(monkeyp
     assert payload["markdown"] == "Updated text\n"
     assert payload["applied_suggestion_ids"] == ["suggest.a", "suggest.b"]
     assert seen_modes == ["PREVIEW_SUGGESTIONS_ACCEPTED", "SUGGESTIONS_INLINE"]
+
+
+def test_export_apply_retries_once_on_revision_mismatch_and_fails_on_persistent_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    def _doc(rev: str, text: str, sids: list[str] | None = None) -> dict[str, Any]:
+        run: dict[str, Any] = {"content": text}
+        if sids:
+            run["suggestedInsertionIds"] = sids
+        return {
+            "documentId": "DOC_RACE",
+            "revisionId": rev,
+            "tabs": [
+                {
+                    "tabProperties": {"tabId": "t.0", "title": "Main"},
+                    "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": run}]}}]}},
+                }
+            ],
+        }
+
+    # Case 1: first pair mismatches (rev-1 vs rev-2), retry matches (rev-2 vs rev-2) -> succeeds
+    revs_retry_ok = iter(["rev-1", "rev-2", "rev-2", "rev-2"])
+
+    def handler_retry_ok(req: httpx.Request) -> httpx.Response:
+        rev = next(revs_retry_ok)
+        mode = req.url.params.get("suggestionsViewMode", "")
+        if mode == "SUGGESTIONS_INLINE":
+            return httpx.Response(200, json=_doc(rev, "Fresh\n", ["suggest.r2"]))
+        return httpx.Response(200, json=_doc(rev, "Fresh\n"))
+
+    monkeypatch.setattr(
+        cli,
+        "GoogleDocsClient",
+        lambda account=None: GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(handler_retry_ok))),
+    )
+    rc_ok = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_RACE", "--pending-suggestions", "apply"])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["applied_suggestion_ids"] == ["suggest.r2"]
+
+    # Case 2: persistent revision mismatch across both attempts -> RevisionConflictError (exit 1, conflict)
+    revs_fail = iter(["rev-1", "rev-2", "rev-3", "rev-4"])
+
+    def handler_fail(req: httpx.Request) -> httpx.Response:
+        rev = next(revs_fail)
+        return httpx.Response(200, json=_doc(rev, "Moving\n"))
+
+    monkeypatch.setattr(
+        cli,
+        "GoogleDocsClient",
+        lambda account=None: GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(handler_fail))),
+    )
+    rc_fail = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_RACE", "--pending-suggestions", "apply"])
+    assert rc_fail == 1
+    out_fail = json.loads(capsys.readouterr().out)
+    assert out_fail["output_state"] == "conflict"
+    assert "revision changed" in out_fail["reasons"][0]

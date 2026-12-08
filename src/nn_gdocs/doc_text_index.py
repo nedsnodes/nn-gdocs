@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -677,6 +678,7 @@ _HEADING_PREFIX_MAP = {
     "HEADING_6": "###### ",
 }
 _MD_ESCAPE_RE = re.compile(r"([\\`*_[\]<>~|])")
+_HTML_ENTITY_RE = re.compile(r"&(?=[A-Za-z][A-Za-z0-9]{1,31};|#\d{1,7};|#[xX][0-9A-Fa-f]{1,6};)")
 _LINE_START_PUNCT_RE = re.compile(r"^([ \t]*)([#\-+])(?=\s|#|-|$)")
 _LINE_START_ORDERED_RE = re.compile(r"^([ \t]*)(\d+)([.)])(?=\s|$)")
 _MONOSPACE_FONTS = frozenset(
@@ -725,7 +727,12 @@ def _is_monospace_font(font_family: str | None) -> bool:
 
 
 def _escape_markdown_text(text: str) -> str:
-    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+    escaped = _MD_ESCAPE_RE.sub(r"\\\1", text)
+    return _HTML_ENTITY_RE.sub(r"\\&", escaped)
+
+
+def _is_md_punct(ch: str) -> bool:
+    return bool(ch) and unicodedata.category(ch)[0] in ("P", "S")
 
 
 def _escape_line_start(line: str) -> str:
@@ -747,35 +754,129 @@ def _encode_markdown_url(url: str) -> str:
     return url.replace(" ", "%20").replace("|", "%7C").replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E")
 
 
-def _render_styled_text(
-    text: str,
+def _format_inline_code_run(text: str, *, in_table: bool) -> str:
+    lead_len = len(text) - len(text.lstrip(" \t\n"))
+    trail_len = len(text) - len(text.rstrip(" \t\n"))
+    core = text[lead_len : len(text) - trail_len if trail_len else len(text)]
+    if not core:
+        return text
+    lead = text[:lead_len]
+    trail = text[len(text) - trail_len :] if trail_len else ""
+    return f"{lead}{_format_code_span(core, in_table=in_table)}{trail}"
+
+
+def _wrap_emphasis(
+    inner: str,
     *,
-    is_code: bool,
     is_bold: bool,
     is_italic: bool,
-    line_break: str,
+    use_html: bool,
+) -> str:
+    if use_html:
+        if is_bold and is_italic:
+            return f"<strong><em>{inner}</em></strong>"
+        if is_bold:
+            return f"<strong>{inner}</strong>"
+        return f"<em>{inner}</em>"
+    if is_bold and is_italic:
+        return f"***{inner}***"
+    if is_bold:
+        return f"**{inner}**"
+    return f"*{inner}*"
+
+
+def _split_runs_on_soft_breaks(
+    runs: list[tuple[str, bool, bool, bool]],
+) -> list[list[tuple[str, bool, bool, bool]]]:
+    lines: list[list[tuple[str, bool, bool, bool]]] = [[]]
+    for txt, is_code, is_bold, is_italic in runs:
+        if not txt:
+            continue
+        pieces = txt.split("\x0b")
+        for idx, piece in enumerate(pieces):
+            if idx > 0:
+                lines.append([])
+            if piece:
+                lines[-1].append((piece, is_code, is_bold, is_italic))
+    return lines
+
+
+def _render_styled_line_runs(
+    line_runs: list[tuple[str, bool, bool, bool]],
+    *,
     in_table: bool,
 ) -> str:
-    pieces = text.split("\x0b")
-    rendered_pieces: list[str] = []
-    for piece in pieces:
-        lead_len = len(piece) - len(piece.lstrip(" \t\n"))
-        trail_len = len(piece) - len(piece.rstrip(" \t\n"))
-        core = piece[lead_len : len(piece) - trail_len if trail_len else len(piece)]
-        lead = piece[:lead_len]
-        trail = piece[len(piece) - trail_len :] if trail_len else ""
-        if not core:
-            rendered_pieces.append(piece)
+    # Group consecutive runs by outer emphasis (is_bold, is_italic) so code spans inside
+    # bold/italic stay under a single outer **...** / *...* wrapper (no split ** or ****).
+    emph_groups: list[tuple[bool, bool, list[tuple[str, bool, bool, bool]]]] = []
+    for run in line_runs:
+        _, _, is_bold, is_italic = run
+        if emph_groups and emph_groups[-1][0] == is_bold and emph_groups[-1][1] == is_italic:
+            emph_groups[-1][2].append(run)
+        else:
+            emph_groups.append((is_bold, is_italic, [run]))
+
+    # Pre-split whitespace for emphasized groups so adjacency checks know exact outer chars.
+    prepared: list[tuple[bool, bool, str, list[tuple[str, bool, bool, bool]], str]] = []
+    for is_bold, is_italic, sub_runs in emph_groups:
+        if not is_bold and not is_italic:
+            prepared.append((False, False, "", sub_runs, ""))
+        else:
+            lead, core_runs, trail = _split_runs_whitespace(sub_runs)
+            if not core_runs:
+                prepared.append((False, False, "", [(f"{lead}{trail}", False, False, False)], ""))
+            else:
+                prepared.append((is_bold, is_italic, lead, core_runs, trail))
+
+    out: list[str] = []
+    count = len(prepared)
+    for idx, (is_bold, is_italic, lead, core_runs, trail) in enumerate(prepared):
+        merged_code = _merge_styled_runs(core_runs)
+        inner = "".join(_format_inline_code_run(txt, in_table=in_table) if is_code else _escape_markdown_text(txt) for txt, is_code, _, _ in merged_code)
+        if not is_bold and not is_italic:
+            out.append(inner)
             continue
-        formatted = _format_code_span(core, in_table=in_table) if is_code else _escape_markdown_text(core)
-        if is_bold and is_italic:
-            formatted = f"***{formatted}***"
-        elif is_bold:
-            formatted = f"**{formatted}**"
-        elif is_italic:
-            formatted = f"*{formatted}*"
-        rendered_pieces.append(f"{lead}{formatted}{trail}")
-    return line_break.join(rendered_pieces)
+
+        prev_emph = idx > 0 and (prepared[idx - 1][0] or prepared[idx - 1][1]) and not prepared[idx - 1][4]
+        next_emph = idx + 1 < count and (prepared[idx + 1][0] or prepared[idx + 1][1]) and not prepared[idx + 1][2]
+        prev_char = (
+            lead[-1]
+            if lead
+            else (
+                prepared[idx - 1][4][-1] if idx > 0 and prepared[idx - 1][4] else (prepared[idx - 1][3][-1][0][-1] if idx > 0 and prepared[idx - 1][3] else "")
+            )
+        )
+        next_char = (
+            trail[0]
+            if trail
+            else (
+                prepared[idx + 1][2][0]
+                if idx + 1 < count and prepared[idx + 1][2]
+                else (prepared[idx + 1][3][0][0][0] if idx + 1 < count and prepared[idx + 1][3] else "")
+            )
+        )
+
+        first_raw = core_runs[0][0][0]
+        last_raw = core_runs[-1][0][-1]
+        # CommonMark cannot open/close * emphasis when punctuation inside meets an alphanumeric char outside,
+        # or when two emphasized spans abut directly with zero separating characters.
+        left_blocks = bool(prev_char) and not prev_char.isspace() and not _is_md_punct(prev_char) and _is_md_punct(first_raw)
+        right_blocks = bool(next_char) and not next_char.isspace() and not _is_md_punct(next_char) and _is_md_punct(last_raw)
+        abuts_emph = (not lead and prev_emph) or (not trail and next_emph)
+        wrapped = _wrap_emphasis(inner, is_bold=is_bold, is_italic=is_italic, use_html=left_blocks or right_blocks or abuts_emph)
+        out.append(f"{lead}{wrapped}{trail}")
+    return "".join(out)
+
+
+def _render_styled_runs(
+    runs: list[tuple[str, bool, bool, bool]],
+    *,
+    line_break: str,
+    in_table: bool,
+) -> list[str]:
+    lines = _split_runs_on_soft_breaks(runs)
+    rendered_lines = [_render_styled_line_runs(line_runs, in_table=in_table) for line_runs in lines]
+    return [line_break.join(rendered_lines)]
 
 
 def _merge_styled_runs(runs: list[tuple[str, bool, bool, bool]]) -> list[tuple[str, bool, bool, bool]]:
@@ -907,34 +1008,14 @@ def _render_accepted_paragraph_runs(
     parts: list[str] = []
     for link_url, raw_runs in groups:
         if not link_url:
-            for txt, is_code, is_bold, is_italic in _merge_styled_runs(raw_runs):
-                parts.append(
-                    _render_styled_text(
-                        txt,
-                        is_code=is_code,
-                        is_bold=is_bold,
-                        is_italic=is_italic,
-                        line_break=line_break,
-                        in_table=in_table,
-                    )
-                )
+            parts.extend(_render_styled_runs(raw_runs, line_break=line_break, in_table=in_table))
             continue
 
         lead, core_runs, trail = _split_runs_whitespace(raw_runs)
         if not core_runs:
             parts.append(f"{lead}{trail}".replace("\x0b", line_break))
             continue
-        label_parts = [
-            _render_styled_text(
-                txt,
-                is_code=is_code,
-                is_bold=is_bold,
-                is_italic=is_italic,
-                line_break=line_break,
-                in_table=in_table,
-            )
-            for txt, is_code, is_bold, is_italic in _merge_styled_runs(core_runs)
-        ]
+        label_parts = _render_styled_runs(core_runs, line_break=line_break, in_table=in_table)
         encoded_url = _encode_markdown_url(link_url)
         parts.append(f"{lead.replace(chr(0x0B), line_break)}[{''.join(label_parts)}]({encoded_url}){trail.replace(chr(0x0B), line_break)}")
 
@@ -1018,7 +1099,10 @@ def _render_accepted_blocks(
                 if rendered.strip():
                     if isinstance(bullet, dict):
                         prefix = _list_item_prefix(bullet, lists_map, ordered_counters, level_marker_widths, inline=True)
-                        blocks.append(("inline", f"{prefix}{rendered.strip()}"))
+                        item_body = rendered.strip()
+                        if prefix.endswith("- ") and item_body.startswith("- "):
+                            item_body = item_body[2:]
+                        blocks.append(("inline", f"{prefix}{item_body}"))
                     else:
                         _reset_lists()
                         blocks.append(("inline", rendered.strip()))
@@ -1039,7 +1123,11 @@ def _render_accepted_blocks(
                 if not rendered.strip():
                     continue
                 prefix = _list_item_prefix(bullet, lists_map, ordered_counters, level_marker_widths, inline=False)
-                blocks.append(("list", f"{prefix}{rendered.strip()}"))
+                item_body = rendered.strip()
+                # Avoid double bullets ("- \- ...") when an unordered Docs bullet also starts with literal "- ".
+                if prefix.endswith("- ") and item_body.startswith(r"\- "):
+                    item_body = item_body[3:]
+                blocks.append(("list", f"{prefix}{item_body}"))
                 continue
             _reset_lists()
             if rendered.strip():
@@ -1078,7 +1166,12 @@ def collect_tab_suggestion_ids(
     tab_id: str | None = None,
     tab_id_only: bool = False,
 ) -> list[str]:
-    """Return sorted unique suggestion IDs present in the selected tab of a ``SUGGESTIONS_INLINE`` doc."""
+    """Return sorted unique suggestion IDs present in rendered structures of the selected tab.
+
+    Walks only ``body``, ``lists``, and ``inlineObjects`` (skipping unrendered ``footnotes``,
+    ``headers``, and ``footers``) and accepts list fields (``suggestedInsertionIds``), dict maps
+    (``suggestedTextStyleChanges``), and singular string IDs (``suggestedInsertionId``).
+    """
     doc_tab, _ = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     found: set[str] = set()
 
@@ -1086,7 +1179,9 @@ def collect_tab_suggestion_ids(
         if isinstance(node, dict):
             for key, value in node.items():
                 if key.startswith("suggested"):
-                    if isinstance(value, list):
+                    if isinstance(value, str) and value:
+                        found.add(value)
+                    elif isinstance(value, list):
                         for item in value:
                             if isinstance(item, str) and item:
                                 found.add(item)
@@ -1099,7 +1194,9 @@ def collect_tab_suggestion_ids(
             for item in node:
                 _walk(item)
 
-    _walk(doc_tab)
+    for rendered_key in ("body", "lists", "inlineObjects"):
+        if rendered_key in doc_tab:
+            _walk(doc_tab[rendered_key])
     return sorted(found)
 
 

@@ -1588,6 +1588,35 @@ class GoogleDocsClient:
                 include_comments=False,
                 suggestions_view_mode=view_mode,
             )
+            applied_suggestion_ids: list[str] | None = None
+            if pending_suggestions == "apply":
+                raw_inline = self.get_raw_doc(
+                    doc_id,
+                    include_comments=False,
+                    suggestions_view_mode="SUGGESTIONS_INLINE",
+                )
+                if raw.get("revisionId") != raw_inline.get("revisionId"):
+                    # Retry once on concurrent edit between the applied preview and inline reads.
+                    raw = self.get_raw_doc(
+                        doc_id,
+                        include_comments=False,
+                        suggestions_view_mode=view_mode,
+                    )
+                    raw_inline = self.get_raw_doc(
+                        doc_id,
+                        include_comments=False,
+                        suggestions_view_mode="SUGGESTIONS_INLINE",
+                    )
+                    if raw.get("revisionId") != raw_inline.get("revisionId"):
+                        raise RevisionConflictError(
+                            f"Document revision changed between PREVIEW_SUGGESTIONS_ACCEPTED ({raw.get('revisionId')!r}) "
+                            f"and SUGGESTIONS_INLINE ({raw_inline.get('revisionId')!r}) reads; retry export."
+                        )
+                applied_suggestion_ids = collect_tab_suggestion_ids(
+                    raw_inline,
+                    tab_id=effective_tab,
+                    tab_id_only=tab_id_only,
+                )
             rendered = render_accepted_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
             markdown = rendered.markdown
             export_mode = "docs_suggestions_applied" if pending_suggestions == "apply" else "docs_accepted"
@@ -1595,17 +1624,8 @@ class GoogleDocsClient:
             extra_fields["tab_id"] = rendered.tab_id
             extra_fields["tab_count"] = rendered.tab_count
             extra_fields["dropped_elements"] = rendered.dropped_elements
-            if pending_suggestions == "apply":
-                raw_inline = self.get_raw_doc(
-                    doc_id,
-                    include_comments=False,
-                    suggestions_view_mode="SUGGESTIONS_INLINE",
-                )
-                extra_fields["applied_suggestion_ids"] = collect_tab_suggestion_ids(
-                    raw_inline,
-                    tab_id=effective_tab,
-                    tab_id_only=tab_id_only,
-                )
+            if applied_suggestion_ids is not None:
+                extra_fields["applied_suggestion_ids"] = applied_suggestion_ids
             warnings: list[str] = []
             if rendered.skipped_tabs:
                 extra_fields["skipped_tabs"] = rendered.skipped_tabs

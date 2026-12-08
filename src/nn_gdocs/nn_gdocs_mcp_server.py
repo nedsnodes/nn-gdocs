@@ -8,7 +8,7 @@ so every suggestion, comment, and edit is attributed to that agent's Gmail.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 
@@ -86,7 +86,7 @@ def gdocs_export_md(
     unescape: bool = False,
     tab_id: str | None = None,
     drive_export: bool = False,
-    pending_suggestions: str = "exclude",
+    pending_suggestions: Literal["exclude", "apply"] = "exclude",
 ) -> dict[str, Any]:
     """Export Google Doc content to Markdown.
 
@@ -111,7 +111,7 @@ def gdocs_export_md(
             unescape=unescape,
             tab_id=tab_id,
             drive_export=drive_export,
-            pending_suggestions=pending_suggestions,  # type: ignore[arg-type]
+            pending_suggestions=pending_suggestions,
         )
 
 
