@@ -179,7 +179,12 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 # Resize all tables in the first tab (or --tab TAB) to consistent best-fit widths (skips unchanged widths):
 nn-gdocs -a agy format-tables <DOC_ID> --dry-run
 nn-gdocs -a agy format-tables <DOC_ID> --expected-revision-id <REV_ID>
+
+# Replace body below the first horizontal rule in one live edit (--expected-revision-id is required):
+nn-gdocs -a agy edit-replace-all <DOC_ID> --from-md body.md --expected-revision-id <REV_ID>
 ```
+
+> **`edit-replace-all` concurrency guard:** `--expected-revision-id` (MCP `expected_revision_id`) is required and pinned via Docs API `writeControl.requiredRevisionId` so any edit since your last read is refused cleanly. The extra Drive `revisions.list` sole-editor check is **not** a safety guarantee on its own because Drive merges Google Docs revisions and can miss recent edits by others.
 
 > **Inline link syntax & link preservation:** `suggest-replace`, `edit-replace`, `suggest-insert`, `edit-insert`, and `edit-append` (CLI & MCP) automatically convert inline `[Title](https://...)` Markdown links into native clickable Google Docs hyperlinks (including inside Suggested Edits). Replacing a uniformly linked span preserves its existing hyperlink by default (`preserve_link=True` in MCP); pass `preserve_link=False` or an inline `[Title](url)` when changing the link target.
 

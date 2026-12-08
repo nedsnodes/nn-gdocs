@@ -1358,21 +1358,29 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
 
     client = _make_mock_client(handler)
 
+    # 0. Empty/whitespace expected_revision_id refused before any API call
+    with pytest.raises(ValueError, match="expected_revision_id"):
+        client.replace_all("DOC12345678901234567", text="Wipe attempt", expected_revision_id="   ")
+    assert sent_payloads == []
+
     # 1. Fail closed when another account edited any revision
     rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "Ned Lerner", "emailAddress": "ned@example.com"}})
     with pytest.raises(PermissionError, match="Ned Lerner <ned@example.com>"):
-        client.replace_all("DOC12345678901234567", text="Wipe attempt")
+        client.replace_all("DOC12345678901234567", text="Wipe attempt", expected_revision_id="rev-current")
     assert sent_payloads == []
 
     # 2. Fail closed when lastModifyingUser is missing
     rev_editors[:] = [{"id": "1"}]
     with pytest.raises(PermissionError, match="unknown editor"):
-        client.replace_all("DOC12345678901234567", text="Wipe attempt")
+        client.replace_all("DOC12345678901234567", text="Wipe attempt", expected_revision_id="rev-current")
     assert sent_payloads == []
 
-    # 3. Restore sole-editor history -> revision mismatch still rejected cleanly
+    # 3. Sole-editor revisions.list shows ONLY caller (simulating Drive merged revision),
+    #    yet documents.get revisionId has moved -> refused with RevisionConflictError!
+    from nn_gdocs.nn_gdocs_errors import RevisionConflictError
+
     rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
-    with pytest.raises(ValueError, match="Revision mismatch"):
+    with pytest.raises(RevisionConflictError, match="Revision mismatch"):
         client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
     assert sent_payloads == []
 
@@ -2203,20 +2211,20 @@ def test_direct_edit_insert_append_link_replace_all_stamp_last_edit(
     assert sent[-1]["requests"][1]["insertText"]["text"] == "2026-12-08"
 
     # replace_all WITH HR stamps header atomically
-    res_ra = client.replace_all("DOC12345678901234567", text="## New Body\nUpdated")
+    res_ra = client.replace_all("DOC12345678901234567", text="## New Body\nUpdated", expected_revision_id="rev-10")
     assert res_ra.last_edit is not None and res_ra.last_edit.action == "stamp"
     assert sent[-1]["requests"][-2]["insertText"]["text"] == "2026-12-08"
 
     # replace_all dry_run previews would_stamp with zero writes
     before = len(sent)
-    res_ra_dry = client.replace_all("DOC12345678901234567", text="## New Body\nUpdated", dry_run=True)
+    res_ra_dry = client.replace_all("DOC12345678901234567", text="## New Body\nUpdated", expected_revision_id="rev-10", dry_run=True)
     assert len(sent) == before
     assert res_ra_dry.dry_run is True
     assert res_ra_dry.last_edit is not None and res_ra_dry.last_edit.action == "would_stamp"
 
     # replace_all WITHOUT HR has no header rule -> missing (never stamps over replaced body)
     current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_hr=False)
-    res_ra_no_hr = client.replace_all("DOC12345678901234567", text="Fresh full doc")
+    res_ra_no_hr = client.replace_all("DOC12345678901234567", text="Fresh full doc", expected_revision_id="rev-10")
     assert res_ra_no_hr.last_edit is not None and res_ra_no_hr.last_edit.action == "missing"
     assert not any(r.get("insertText", {}).get("text") == "2026-12-08" for r in sent[-1]["requests"])
 

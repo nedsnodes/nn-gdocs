@@ -483,10 +483,13 @@ def build_parser() -> argparse.ArgumentParser:
     # edit-replace-all
     ra = sub.add_parser(
         "edit-replace-all",
-        help="Replace an entire working doc/tab body in one live edit (Markdown headings + inline links).",
+        help="Replace an entire working doc/tab body in one live edit (requires --expected-revision-id).",
         description=(
             "Replace body below the first horizontal rule in one live edit. "
-            "Exit 0 if replaced, 1 if refused (non-sole editor) or revision/target conflict, 2 on error."
+            "Requires --expected-revision-id from a recent read and pins the batchUpdate with requiredRevisionId. "
+            "Also runs Drive revisions.list as an extra sole-editor check (note: Drive merges Google Docs revisions, "
+            "so that check can miss recent edits by others and is not a safety guarantee on its own). "
+            "Exit 0 if replaced, 1 if refused or revision/target conflict, 2 on error."
         ),
     )
     ra.add_argument("doc", help="Document ID or URL.")
@@ -495,7 +498,8 @@ def build_parser() -> argparse.ArgumentParser:
     ra_src.add_argument("--from-md", type=Path, help="Read replacement Markdown from a local file.")
     ra.add_argument(
         "--expected-revision-id",
-        help="Fail cleanly if the document revision changed since this revision ID.",
+        required=True,
+        help="Required revision ID from a recent read; pinned via writeControl.requiredRevisionId so any concurrent edit fails cleanly.",
     )
     ra.add_argument("--tab", help="Optional tab ID or title.")
     ra.add_argument(

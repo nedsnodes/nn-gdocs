@@ -257,11 +257,11 @@ def gdocs_edit_append(
 def gdocs_replace_all(
     doc_id_or_url: str,
     text: str,
-    expected_revision_id: str | None = None,
+    expected_revision_id: str,
     tab_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Fails closed if any Drive revision was edited by another account."""
+    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Requires `expected_revision_id` from a recent read and pins `batchUpdate` with `requiredRevisionId`; also runs Drive `revisions.list` as an extra sole-editor check (note: Drive merges Google Docs revisions, so `revisions.list` can miss recent edits by others)."""
     with _client() as client:
         return client.replace_all(
             doc_id_or_url,
