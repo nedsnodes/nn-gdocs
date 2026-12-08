@@ -152,8 +152,8 @@ nn-gdocs -a agy list-folder <FOLDER_ID>
 # Read doc (text, clickable links, inline suggestions, comments, suggestion threads):
 nn-gdocs -a agy read <DOC_ID>
 
-# Export a Google Doc straight to Markdown (.md); pass --unescape to strip Google's prose backslash escapes:
-nn-gdocs -a agy export <DOC_ID> --output docs/my-doc.md --unescape
+# Export accepted Google Doc content to Markdown (.md) via Docs API PREVIEW_WITHOUT_SUGGESTIONS (pass --drive-export --unescape for legacy Drive export):
+nn-gdocs -a agy export <DOC_ID> --output docs/my-doc.md
 
 # Propose a native green-bracket Suggested Edit:
 nn-gdocs -a agy suggest-replace <DOC_ID> --find "old phrase" --replace "better phrase"

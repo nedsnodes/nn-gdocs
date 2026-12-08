@@ -84,13 +84,15 @@ def gdocs_export_md(
     output_path: str | None = None,
     overwrite: bool = False,
     unescape: bool = False,
+    tab_id: str | None = None,
+    drive_export: bool = False,
 ) -> dict[str, Any]:
-    """Export a Google Doc directly to Markdown.
+    """Export accepted Google Doc content to Markdown.
 
-    Returns Markdown inline by default. Writing to ``output_path`` over MCP is
-    only permitted when ``NN_GDOCS_EXPORT_DIR`` is configured and the resolved
-    target stays strictly inside that directory. Pass ``unescape=True`` to strip
-    Google Markdown's prose backslash escapes (``\\--``, ``\\~/``, ``\\_``, etc.).
+    By default (``drive_export=False``), exports only accepted text via Docs API
+    ``PREVIEW_WITHOUT_SUGGESTIONS`` (never baking in pending Suggested Edits). Pass
+    ``drive_export=True`` to use Drive's raw Markdown export (with optional ``unescape=True``).
+    Writing to ``output_path`` over MCP requires ``NN_GDOCS_EXPORT_DIR``.
     """
     allowed_dir: str | None = None
     if output_path is not None:
@@ -104,6 +106,8 @@ def gdocs_export_md(
             allowed_dir=allowed_dir,
             overwrite=overwrite,
             unescape=unescape,
+            tab_id=tab_id,
+            drive_export=drive_export,
         )
 
 

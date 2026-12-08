@@ -666,6 +666,192 @@ def find_header_last_edit_range(
     return None
 
 
+_ORDERED_GLYPH_TYPES = frozenset({"DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"})
+_HEADING_PREFIX_MAP = {
+    "TITLE": "# ",
+    "HEADING_1": "# ",
+    "HEADING_2": "## ",
+    "HEADING_3": "### ",
+    "HEADING_4": "#### ",
+    "HEADING_5": "##### ",
+    "HEADING_6": "###### ",
+}
+
+
+def _render_accepted_paragraph_runs(elements: list[dict[str, Any]]) -> str:
+    """Render accepted paragraph runs as plain text + merged inline ``[label](url)`` links.
+
+    Skips any ``suggestedInsertionIds`` runs defensively and merges consecutive runs
+    sharing the exact same link URL so split runs never produce broken adjacent links.
+    """
+    segments: list[tuple[str, str | None]] = []  # (text, link_url)
+    for pe in elements:
+        tr = pe.get("textRun")
+        if not tr:
+            continue
+        if tr.get("suggestedInsertionIds"):
+            continue
+        txt = tr.get("content", "")
+        if not txt:
+            continue
+        url = (tr.get("textStyle") or {}).get("link", {}).get("url")
+        link_url = str(url) if isinstance(url, str) and url else None
+        if segments and segments[-1][1] == link_url:
+            segments[-1] = (segments[-1][0] + txt, link_url)
+        else:
+            segments.append((txt, link_url))
+
+    parts: list[str] = []
+    for txt, link_url in segments:
+        if not link_url:
+            parts.append(txt)
+            continue
+        # Keep leading/trailing whitespace outside the Markdown link brackets.
+        lead_len = len(txt) - len(txt.lstrip(" \t\n"))
+        trail_len = len(txt) - len(txt.rstrip(" \t\n"))
+        core = txt[lead_len : len(txt) - trail_len if trail_len else len(txt)]
+        lead = txt[:lead_len]
+        trail = txt[len(txt) - trail_len :] if trail_len else ""
+        if core:
+            parts.append(f"{lead}[{core}]({link_url}){trail}")
+        else:
+            parts.append(txt)
+    return "".join(parts).rstrip("\n")
+
+
+def _list_item_prefix(bullet: dict[str, Any], lists_map: dict[str, Any], ordered_counters: dict[tuple[str, int], int]) -> str:
+    list_id = str(bullet.get("listId") or "")
+    level = int(bullet.get("nestingLevel") or 0)
+    indent = "  " * max(0, level)
+    is_ordered = False
+    list_def = lists_map.get(list_id)
+    if isinstance(list_def, dict):
+        levels = (list_def.get("listProperties") or {}).get("nestingLevels") or []
+        if 0 <= level < len(levels) and isinstance(levels[level], dict):
+            glyph_type = str(levels[level].get("glyphType") or "")
+            is_ordered = glyph_type in _ORDERED_GLYPH_TYPES
+    if is_ordered:
+        key = (list_id, level)
+        # Reset deeper level counters when returning to an outer level.
+        for k in [k for k in ordered_counters if k[0] == list_id and k[1] > level]:
+            del ordered_counters[k]
+        ordered_counters[key] = ordered_counters.get(key, 0) + 1
+        return f"{indent}{ordered_counters[key]}. "
+    return f"{indent}- "
+
+
+def _render_accepted_blocks(
+    content: list[dict[str, Any]],
+    *,
+    lists_map: dict[str, Any],
+    inline: bool = False,
+) -> list[tuple[str, str]]:
+    """Render accepted structural elements as ``(block_kind, markdown_line)`` tuples."""
+    blocks: list[tuple[str, str]] = []
+    ordered_counters: dict[tuple[str, int], int] = {}
+
+    for structural in content:
+        if "paragraph" in structural:
+            p = structural["paragraph"]
+            if p.get("suggestedInsertionIds"):
+                continue
+            elements = p.get("elements", [])
+            has_hr = any("horizontalRule" in pe for pe in elements)
+            rendered = _render_accepted_paragraph_runs(elements)
+            if inline:
+                if rendered.strip():
+                    blocks.append(("inline", rendered.strip()))
+                continue
+            if has_hr:
+                ordered_counters.clear()
+                blocks.append(("hr", "---"))
+                if rendered.strip():
+                    blocks.append(("para", rendered.strip()))
+                continue
+            style = (p.get("paragraphStyle") or {}).get("namedStyleType", "NORMAL_TEXT")
+            heading_prefix = _HEADING_PREFIX_MAP.get(style, "")
+            if heading_prefix:
+                ordered_counters.clear()
+                if rendered.strip():
+                    blocks.append(("heading", f"{heading_prefix}{rendered.strip()}"))
+                continue
+            bullet = p.get("bullet")
+            if isinstance(bullet, dict):
+                if not rendered.strip():
+                    continue
+                prefix = _list_item_prefix(bullet, lists_map, ordered_counters)
+                blocks.append(("list", f"{prefix}{rendered.strip()}"))
+                continue
+            ordered_counters.clear()
+            if rendered.strip():
+                blocks.append(("para", rendered.strip()))
+        elif "table" in structural:
+            ordered_counters.clear()
+            table = structural["table"]
+            if table.get("suggestedInsertionIds"):
+                continue
+            rows = table.get("tableRows", [])
+            table_lines: list[str] = []
+            for r_idx, row in enumerate(rows):
+                if row.get("suggestedInsertionIds"):
+                    continue
+                cells_txt: list[str] = []
+                for cell in row.get("tableCells", []):
+                    if cell.get("suggestedInsertionIds"):
+                        continue
+                    cell_blocks = _render_accepted_blocks(cell.get("content", []), lists_map=lists_map, inline=True)
+                    cell_val = " ".join(text for _, text in cell_blocks).strip().replace("\n", " ").replace("|", r"\|")
+                    cells_txt.append(cell_val)
+                if inline:
+                    table_lines.append(" | ".join(cells_txt))
+                else:
+                    table_lines.append("| " + " | ".join(cells_txt) + " |")
+                    if r_idx == 0:
+                        table_lines.append("| " + " | ".join("---" for _ in cells_txt) + " |")
+            if table_lines:
+                if inline:
+                    blocks.append(("inline", " ; ".join(table_lines)))
+                else:
+                    blocks.append(("table", "\n".join(table_lines)))
+        elif "tableOfContents" in structural:
+            toc = structural["tableOfContents"]
+            if toc.get("suggestedInsertionIds"):
+                continue
+            blocks.extend(_render_accepted_blocks(toc.get("content", []), lists_map=lists_map, inline=inline))
+    return blocks
+
+
+def render_accepted_markdown(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> str:
+    """Render a Docs API ``PREVIEW_WITHOUT_SUGGESTIONS`` document tab as clean Git Markdown.
+
+    Preserves headings, horizontal rules (``---``), bullet/numbered lists, tables,
+    and inline clickable ``[label](url)`` hyperlinks while excluding all pending
+    suggested insertions and avoiding Drive export artifacts (mashed suggestions,
+    ``- ## Heading`` bullets, and backslash escapes).
+    """
+    doc_tab, _ = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
+    body_content = doc_tab.get("body", {}).get("content", [])
+    lists_map = doc_tab.get("lists") or {}
+    blocks = _render_accepted_blocks(body_content, lists_map=lists_map, inline=False)
+    if not blocks:
+        return ""
+
+    out_lines: list[str] = []
+    prev_kind: str | None = None
+    for kind, text in blocks:
+        # Keep consecutive list items tight; separate all other blocks with a blank line.
+        if prev_kind is not None and not (prev_kind == "list" and kind == "list"):
+            out_lines.append("")
+        out_lines.append(text)
+        prev_kind = kind
+    return "\n".join(out_lines) + "\n"
+
+
 def render_document_markdown(
     doc: dict[str, Any],
     *,

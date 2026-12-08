@@ -302,6 +302,12 @@ def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(mon
     assert out_exp["output_state"] == "not_found"
     assert "wrong -a / --account" in out_exp["reasons"][0]
 
+    rc_exp_drive = cli.run_nn_gdocs_cli(["-a", "agy", "export", "--drive-export", "DOC_MISSING"])
+    assert rc_exp_drive == 1
+    out_exp_drive = json.loads(capsys.readouterr().out)
+    assert out_exp_drive["output_state"] == "not_found"
+    assert "wrong -a / --account" in out_exp_drive["reasons"][0]
+
 
 def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import httpx
@@ -313,7 +319,14 @@ def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path,
     monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
 
     def make_export_client(account: str | None = None) -> GoogleDocsClient:
-        transport = httpx.MockTransport(lambda _req: httpx.Response(200, text="# Title\n"))
+        doc_json = {
+            "documentId": "DOC_1",
+            "title": "Title",
+            "tabs": [
+                {"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Title\n"}}]}}]}}}
+            ],
+        }
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=doc_json))
         return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
 
     monkeypatch.setattr(cli, "GoogleDocsClient", make_export_client)

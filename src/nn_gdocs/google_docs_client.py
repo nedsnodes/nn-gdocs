@@ -26,6 +26,7 @@ from nn_gdocs.doc_text_index import (
     body_ends_in_link,
     find_header_last_edit_range,
     find_text_range,
+    render_accepted_markdown,
     render_document_markdown,
     select_tab,
     utf16_len,
@@ -1532,25 +1533,45 @@ class GoogleDocsClient:
         allowed_dir: str | Path | None = None,
         overwrite: bool = True,
         unescape: bool = False,
+        tab_id: str | None = None,
+        drive_export: bool = False,
     ) -> dict[str, Any]:
-        """Export a native Google Doc directly to Markdown via Drive API v3."""
-        doc_id = extract_doc_id(doc_id_or_url)
+        """Export a Google Doc to Markdown.
+
+        By default (``drive_export=False``), fetches the document through Docs API v1 with
+        ``suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS`` so only accepted text is exported
+        (never baking in pending Suggested Edits or comments). Pass ``drive_export=True`` to
+        use Google Drive API v3's raw ``text/markdown`` export (with optional ``unescape``).
+        """
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         validated_root_and_parts: tuple[Path, tuple[str, ...]] | None = None
         if output_path is not None and allowed_dir is not None:
             validated_root_and_parts = _validate_contained_relative_parts(output_path, allowed_dir)
 
-        markdown = self._request_text(
-            "GET",
-            f"{DRIVE_API}/{doc_id}/export",
-            operation="drive.files.export",
-            params={"mimeType": "text/markdown"},
-        )
-        if unescape:
-            markdown = unescape_google_markdown(markdown)
+        if drive_export:
+            markdown = self._request_text(
+                "GET",
+                f"{DRIVE_API}/{doc_id}/export",
+                operation="drive.files.export",
+                params={"mimeType": "text/markdown"},
+            )
+            if unescape:
+                markdown = unescape_google_markdown(markdown)
+            export_mode = "drive_markdown"
+        else:
+            raw = self.get_raw_doc(
+                doc_id,
+                include_comments=False,
+                suggestions_view_mode="PREVIEW_WITHOUT_SUGGESTIONS",
+            )
+            markdown = render_accepted_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+            export_mode = "docs_accepted"
+
         result: dict[str, Any] = {
             "output_state": "ok",
             "document_id": doc_id,
             "url": doc_url(doc_id),
+            "export_mode": export_mode,
             "bytes": len(markdown.encode()),
         }
         if output_path is not None:
@@ -1635,11 +1656,12 @@ class GoogleDocsClient:
         doc_id_or_url: str,
         *,
         include_comments: bool = True,
+        suggestions_view_mode: str = "SUGGESTIONS_INLINE",
     ) -> dict[str, Any]:
-        """Fetch raw Google Doc JSON including tabs, inline suggestions, and comments."""
+        """Fetch raw Google Doc JSON including tabs, suggestions view mode, and optional comments."""
         doc_id = extract_doc_id(doc_id_or_url)
         params: dict[str, str] = {
-            "suggestionsViewMode": "SUGGESTIONS_INLINE",
+            "suggestionsViewMode": suggestions_view_mode,
             "includeTabsContent": "true",
         }
         if include_comments:

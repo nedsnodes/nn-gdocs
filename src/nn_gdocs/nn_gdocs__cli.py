@@ -371,15 +371,25 @@ def build_parser() -> argparse.ArgumentParser:
     # export
     ex = sub.add_parser(
         "export",
-        help="Export a Google Doc directly to Markdown (.md).",
-        description="Export a Google Doc to Markdown. Exit 0 if exported, 1 if doc not found or target exists without overwrite, 2 on error.",
+        help="Export accepted Google Doc content to Markdown (.md).",
+        description=(
+            "Export accepted Google Doc content to Markdown via Docs API PREVIEW_WITHOUT_SUGGESTIONS "
+            "(omitting pending Suggested Edits and comments by default; pass --drive-export for raw Drive Markdown export). "
+            "Exit 0 if exported, 1 if doc/tab not found or target exists without overwrite, 2 on error."
+        ),
     )
     ex.add_argument("doc", help="Document ID or URL.")
     ex.add_argument("-o", "--output", type=Path, help="Optional destination .md file path.")
+    ex.add_argument("--tab", help="Optional tab ID or title (used in default Docs API export).")
+    ex.add_argument(
+        "--drive-export",
+        action="store_true",
+        help="Use legacy Drive API text/markdown export instead of accepted-only Docs API export (warning: merges pending suggestions inline).",
+    )
     ex.add_argument(
         "--unescape",
         action="store_true",
-        help="Strip Google Markdown export backslash escapes (\\--, \\~/, \\_, \\#, etc.) in prose.",
+        help="With --drive-export, strip Google Markdown export backslash escapes (\\--, \\~/, \\_, \\#, etc.) in prose.",
     )
 
     # create
@@ -629,7 +639,17 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         elif args.command == "read":
             _print_json(_with_output_state(client.read_doc(args.doc, tab_id=args.tab)))
         elif args.command == "export":
-            _print_json(_with_output_state(client.export_markdown(args.doc, output_path=args.output, unescape=args.unescape)))
+            _print_json(
+                _with_output_state(
+                    client.export_markdown(
+                        args.doc,
+                        output_path=args.output,
+                        unescape=args.unescape,
+                        tab_id=args.tab,
+                        drive_export=args.drive_export,
+                    )
+                )
+            )
         elif args.command == "create":
             md = args.from_md.read_text(encoding="utf-8") if args.from_md else None
             _print_json(

@@ -891,3 +891,135 @@ def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
     }
     hr_mid, _ = _hr(27)
     assert find_header_last_edit_range(_doc_from_elements([p_mid, hr_mid])) is None
+
+
+def test_render_accepted_markdown_headings_lists_hr_tables_links_and_no_suggestions() -> None:
+    from nn_gdocs.doc_text_index import render_accepted_markdown
+
+    doc = {
+        "documentId": "DOC_EXP",
+        "title": "Export Test",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "lists": {
+                        "kix.ord": {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}},
+                        "kix.bul": {"listProperties": {"nestingLevels": [{"glyphSymbol": "•"}, {"glyphSymbol": "◦"}]}},
+                    },
+                    "body": {
+                        "content": [
+                            {
+                                "paragraph": {
+                                    "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                                    "elements": [
+                                        {"textRun": {"content": "Owner: "}},
+                                        {"textRun": {"content": "documentation-expert"}},
+                                        {"textRun": {"content": "documentation-manager", "suggestedInsertionIds": ["s.1"]}},
+                                        {"textRun": {"content": " · "}},
+                                        # Split link across two consecutive runs sharing one URL -> merged into one link
+                                        {"textRun": {"content": "NN ", "textStyle": {"link": {"url": "https://example.com/home"}}}},
+                                        {"textRun": {"content": "Home\n", "textStyle": {"link": {"url": "https://example.com/home"}}}},
+                                    ],
+                                }
+                            },
+                            {"paragraph": {"elements": [{"horizontalRule": {}}, {"textRun": {"content": "\n"}}]}},
+                            {
+                                "paragraph": {
+                                    "paragraphStyle": {"namedStyleType": "HEADING_2"},
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "1. Steps\n"}}],
+                                }
+                            },
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.ord", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "First step\n"}}],
+                                }
+                            },
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.ord", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "Second step\n"}}],
+                                }
+                            },
+                            # Empty bullet should be skipped (no stray "-")
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "\n"}}],
+                                }
+                            },
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "Outer bullet\n"}}],
+                                }
+                            },
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 1},
+                                    "elements": [{"textRun": {"content": "Nested bullet\n"}}],
+                                }
+                            },
+                            {
+                                "table": {
+                                    "tableRows": [
+                                        {
+                                            "tableCells": [
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Col A\n"}}]}}]},
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Col B\n"}}]}}]},
+                                            ]
+                                        },
+                                        {
+                                            "tableCells": [
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "a|b\n"}}]}}]},
+                                                {
+                                                    "content": [
+                                                        {
+                                                            "paragraph": {
+                                                                "elements": [
+                                                                    {"textRun": {"content": "See "}},
+                                                                    {"textRun": {"content": "Doc", "textStyle": {"link": {"url": "https://example.com/doc"}}}},
+                                                                    {"textRun": {"content": "\n"}},
+                                                                ]
+                                                            }
+                                                        }
+                                                    ]
+                                                },
+                                            ]
+                                        },
+                                        {
+                                            "suggestedInsertionIds": ["s.row"],
+                                            "tableCells": [
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Unaccepted row\n"}}]}}]},
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Skip me\n"}}]}}]},
+                                            ],
+                                        },
+                                    ]
+                                }
+                            },
+                        ]
+                    },
+                },
+            }
+        ],
+    }
+
+    md = render_accepted_markdown(doc)
+    assert md == (
+        "Owner: documentation-expert · [NN Home](https://example.com/home)\n"
+        "\n"
+        "---\n"
+        "\n"
+        "## 1. Steps\n"
+        "\n"
+        "1. First step\n"
+        "2. Second step\n"
+        "- Outer bullet\n"
+        "  - Nested bullet\n"
+        "\n"
+        "| Col A | Col B |\n"
+        "| --- | --- |\n"
+        "| a\\|b | See [Doc](https://example.com/doc) |\n"
+    )
