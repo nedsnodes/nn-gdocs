@@ -681,3 +681,69 @@ def test_render_document_markdown_preserves_table_links_suggestions_and_threads(
     assert {"text": "DocLink", "url": "https://docs.example/1"} in rendered["links"]
     assert rendered["suggestion_threads"] == [{"suggestionId": "sug.1", "status": "OPEN"}]
     assert rendered["comments"] == [{"id": "c1", "content": "check this"}]
+
+
+def test_render_document_markdown_records_exact_header_before_first_hr() -> None:
+    doc = {
+        "documentId": "doc_hr",
+        "title": "With HR",
+        "revisionId": "rev-1",
+        "body": {
+            "content": [
+                {"paragraph": {"elements": [{"textRun": {"content": "\n"}}]}},
+                {"paragraph": {"elements": [{"textRun": {"content": "Index: Home\n"}}]}},
+                {"paragraph": {"elements": [{"textRun": {"content": "\n"}}]}},
+                {"paragraph": {"elements": [{"textRun": {"content": "Related: Goals\n"}}]}},
+                {"paragraph": {"elements": [{"horizontalRule": {}}, {"textRun": {"content": "\n"}}]}},
+                {"paragraph": {"elements": [{"textRun": {"content": "\n"}}]}},
+                {
+                    "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "HEADING_2"},
+                        "elements": [{"textRun": {"content": "Body\n"}}],
+                    }
+                },
+                {"paragraph": {"elements": [{"textRun": {"content": "Body text.\n"}}]}},
+            ]
+        },
+    }
+    rendered = render_document_markdown(doc)
+    hdr = rendered["header_before_first_hr"]
+    assert rendered["text"].startswith(hdr)
+    assert hdr == "Index: Home\n\nRelated: Goals\n\n"
+    # Stripping the exact header prefix preserves the intentional blank line above "## Body".
+    assert rendered["text"][len(hdr) :] == "\n## Body\nBody text."
+
+
+def test_render_document_markdown_returns_empty_header_when_no_hr_exists() -> None:
+    doc = {
+        "documentId": "doc_no_hr",
+        "title": "No HR",
+        "revisionId": "rev-2",
+        "body": {
+            "content": [
+                {"paragraph": {"elements": [{"textRun": {"content": "Index: Home\n"}}]}},
+                {"paragraph": {"elements": [{"textRun": {"content": "\n"}}]}},
+                {"paragraph": {"elements": [{"textRun": {"content": "Body text.\n"}}]}},
+            ]
+        },
+    }
+    rendered = render_document_markdown(doc)
+    assert rendered["header_before_first_hr"] == ""
+    assert rendered["text"] == "Index: Home\n\nBody text."
+
+
+def test_render_document_markdown_handles_doc_ending_at_hr() -> None:
+    doc = {
+        "documentId": "doc_only_hr",
+        "title": "Only HR",
+        "revisionId": "rev-3",
+        "body": {
+            "content": [
+                {"paragraph": {"elements": [{"textRun": {"content": "Index: Home\n"}}]}},
+                {"paragraph": {"elements": [{"horizontalRule": {}}, {"textRun": {"content": "\n"}}]}},
+            ]
+        },
+    }
+    rendered = render_document_markdown(doc)
+    assert rendered["text"] == "Index: Home"
+    assert rendered["header_before_first_hr"] == "Index: Home"
