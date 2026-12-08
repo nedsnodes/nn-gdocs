@@ -90,12 +90,13 @@ def test_header_quoted_mid_line_is_not_an_entry() -> None:
 def test_dated_entries_allows_optional_time_and_detects_repeated_same_day_headers() -> None:
     no_time_tz = "[2026-12-08 PST — claude] New round."
     no_time_bare = "[2026-12-08 — claude] Bare date."
+    single_digit_hour = "[2026-12-08 6:00 PST — claude] Single-digit hour."
     second_same_day = "[2026-12-08 PST — claude] Follow-up in same day."
-    malformed_time = "[2026-12-08 6:00 PST — claude] malformed single-digit hour"
-    text = f"{BASE}{no_time_tz}\n{no_time_bare}\n{malformed_time}\n"
-    assert first_lines(text, "claude") == [CLAUDE_1, no_time_tz, no_time_bare]
+    text = f"{BASE}{no_time_tz}\n{no_time_bare}\n{single_digit_hour}\n"
+    assert first_lines(text, "claude") == [CLAUDE_1, no_time_tz, no_time_bare, single_digit_hour]
     assert dated_entries(text, "claude")[1][0] == "[2026-12-08 PST — claude]"
     assert dated_entries(text, "claude")[2][0] == "[2026-12-08 — claude]"
+    assert dated_entries(text, "claude")[3][0] == "[2026-12-08 6:00 PST — claude]"
     # Multiset diff catches a second same-day entry with the identical header.
     later = text + second_same_day + "\n"
     code, out = run([text, later], sender="claude", once=True)

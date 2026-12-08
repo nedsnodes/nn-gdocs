@@ -24,7 +24,7 @@ import httpx
 # Anchoring to the line start keeps a header quoted inside another entry
 # ("Per [2026-12-04 17:41 PST — agy], ...") from counting as a new entry.
 _HEADER = re.compile(
-    r"^(?:#+\s*)?(?:\[\+SUGGESTED_INS:)?\[?(?P<header>\[\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?(?: [A-Za-z]{2,5})? [—–-] "
+    r"^(?:#+\s*)?(?:\[\+SUGGESTED_INS:)?\[?(?P<header>\[\d{4}-\d{2}-\d{2}(?: \d{1,2}:\d{2})?(?: [A-Za-z]{2,5})? [—–-] "
     r"(?P<sender>[^\]\n]+?)\])"
 )
 
