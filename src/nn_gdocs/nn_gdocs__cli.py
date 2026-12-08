@@ -21,6 +21,12 @@ from nn_gdocs.agent_oauth_tokens import (
     token_path,
 )
 from nn_gdocs.coordination_doc_entries_watch import watch
+from nn_gdocs.coordination_doc_entry_post import (
+    normalize_entry_body,
+    normalize_recipients,
+    post_entry,
+    validate_sender,
+)
 from nn_gdocs.google_docs_client import GoogleDocsClient
 
 
@@ -151,6 +157,30 @@ def _run_watch(args: argparse.Namespace) -> int:
         return 130
 
 
+def _run_entry_post(args: argparse.Namespace) -> int:
+    """Append a dated addressed coordination entry and print one JSON line."""
+    recipients = normalize_recipients(args.recipients)
+    sender = validate_sender(args.sender) if args.sender is not None else None
+    if args.text is None or args.text == "-":
+        if args.text is None and sys.stdin.isatty():
+            raise ValueError("Entry body is required: pass TEXT or pipe body on stdin.")
+        raw_body = sys.stdin.read()
+    else:
+        raw_body = args.text
+    body = normalize_entry_body(raw_body)
+    with GoogleDocsClient(account=args.account) as client:
+        result = post_entry(
+            client,
+            args.doc,
+            recipients=recipients,
+            body=body,
+            sender=sender,
+            tab_id=args.tab,
+        )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nn-gdocs",
@@ -225,6 +255,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Exit 1 after this many failed reads in a row (default: 5).",
     )
+
+    # entry-post
+    ep = sub.add_parser(
+        "entry-post",
+        help=(
+            "Append a dated addressed entry ([YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]) built from "
+            "the clock and active account; refuses empty bodies or body lines starting with a dated header."
+        ),
+    )
+    ep.add_argument("doc", help="Document ID or URL.")
+    ep.add_argument(
+        "text",
+        nargs="?",
+        default=None,
+        help="Entry body text (omit or pass '-' to read body from stdin; body lines must not start with a dated header).",
+    )
+    ep.add_argument(
+        "--to",
+        dest="recipients",
+        action="append",
+        required=True,
+        help="Lowercase recipient handle(s), comma-separated or repeated (e.g. --to agy or --to agy,codex).",
+    )
+    ep.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Optional lowercase sender handle override for named agents sharing one Docs account (defaults to the signed-in account).",
+    )
+    ep.add_argument("--tab", help="Optional tab ID or title.")
 
     # export
     ex = sub.add_parser("export", help="Export a Google Doc directly to Markdown (.md).")
@@ -414,6 +474,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "watch":
         return _run_watch(args)
+    if args.command == "entry-post":
+        return _run_entry_post(args)
 
     with GoogleDocsClient(account=args.account) as client:
         if args.command == "list-folder":

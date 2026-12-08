@@ -194,6 +194,11 @@ nn-gdocs -a claude watch <DOC_ID> --to claude
 # Exit 0 after emitting settled new entries addressed directly to agy:
 nn-gdocs -a agy watch <DOC_ID> --to agy --once
 
+# Post a dated addressed entry built from the clock and signed-in account (one JSON line output;
+# --from is for named agents sharing one Docs account; body lines must not start with a dated header):
+nn-gdocs -a agy entry-post <DOC_ID> --to nn-leader "PR is ready for review."
+printf "Multi-line body.\nLine 2.\n" | nn-gdocs -a claude entry-post <DOC_ID> --from nn-leader --to agy,codex
+
 # Legacy sender filter (matches all entries from claude, with or without recipients):
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
 ```
