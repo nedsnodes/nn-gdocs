@@ -12,6 +12,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from nn_gdocs.doc_read_trim import trim_doc_read
 from nn_gdocs.google_docs_client import GoogleDocsClient
 
 mcp = MCPServer("nn-gdocs")
@@ -33,20 +34,47 @@ def gdocs_whoami() -> dict[str, Any]:
 
 
 @mcp.tool()
-def gdocs_list_folder(folder_id_or_url: str | None = None) -> list[dict[str, Any]]:
-    """List Google Docs and files in the shared folder (defaults to NN_GDOCS_DEFAULT_FOLDER)."""
+def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool = False) -> list[dict[str, Any]]:
+    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as id, name, modifiedTime; include_links adds mimeType and webViewLink."""
     folder = _folder(folder_id_or_url)
     if not folder:
         raise ValueError("Provide folder_id_or_url or set NN_GDOCS_DEFAULT_FOLDER.")
     with _client() as client:
-        return client.list_folder(folder)
+        files = client.list_folder(folder)
+    if include_links:
+        return files
+    return [{key: f[key] for key in ("id", "name", "modifiedTime") if key in f} for f in files]
 
 
 @mcp.tool()
-def gdocs_read(doc_id_or_url: str, tab_id: str | None = None) -> dict[str, Any]:
-    """Read a Google Doc including text, clickable links, inline suggestions, comments, and threads."""
+def gdocs_read(
+    doc_id_or_url: str,
+    tab_id: str | None = None,
+    include_comments: bool = False,
+    include_suggestions: bool = False,
+    include_links: bool = False,
+    section: str | None = None,
+    outline_only: bool = False,
+    tail_chars: int | None = None,
+) -> dict[str, Any]:
+    """Read a Google Doc's text (pending suggestions shown inline) plus counts of open comments and suggestion threads.
+
+    When a count is nonzero and you will act on the doc, read again with include_comments or
+    include_suggestions (open threads only). include_links lists link targets. Narrow the text
+    with section (a heading's words), outline_only (headings only) or tail_chars (the end); outline_only
+    with include_comments fetches the threads without re-reading the text.
+    """
     with _client() as client:
-        return client.read_doc(doc_id_or_url, tab_id=tab_id)
+        result = client.read_doc(doc_id_or_url, tab_id=tab_id)
+    return trim_doc_read(
+        result,
+        include_comments=include_comments,
+        include_suggestions=include_suggestions,
+        include_links=include_links,
+        section=section,
+        outline_only=outline_only,
+        tail_chars=tail_chars,
+    )
 
 
 @mcp.tool()
