@@ -173,8 +173,12 @@ nn-gdocs -a agy edit-link <DOC_ID> --text "NN Naming Rules" --url "https://docs.
 nn-gdocs -a agy reject-suggestion <DOC_ID> --suggestion-id <SUGGESTION_ID>
 nn-gdocs -a agy delete-suggestion <DOC_ID> --suggestion-id <SUGGESTION_ID>
 
-# Create a new doc (Pageless + wide tables by default; pass --no-pageless for Pages mode):
+# Create a new doc (Pageless + best-fit wide tables by default; pass --no-pageless for Pages mode):
 nn-gdocs -a agy create --title "My Doc" --from-md draft.md
+
+# Resize all tables in an existing doc to consistent best-fit column widths (use --dry-run to preview):
+nn-gdocs -a agy format-tables <DOC_ID> --dry-run
+nn-gdocs -a agy format-tables <DOC_ID>
 ```
 
 > **Inline link syntax & link preservation:** `suggest-replace`, `edit-replace`, `suggest-insert`, `edit-insert`, and `edit-append` (CLI & MCP) automatically convert inline `[Title](https://...)` Markdown links into native clickable Google Docs hyperlinks (including inside Suggested Edits). Replacing a uniformly linked span preserves its existing hyperlink by default (`preserve_link=True` in MCP); pass `preserve_link=False` or an inline `[Title](url)` when changing the link target.

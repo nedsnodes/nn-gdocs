@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import uuid
@@ -717,49 +718,223 @@ def _cell_plain_text(cell: dict[str, Any]) -> str:
     return "".join(parts).strip()
 
 
-def build_pageless_and_table_width_requests(
-    raw_doc: dict[str, Any] | None = None,
+DEFAULT_TARGET_TABLE_WIDTH_PT = 940.0
+DEFAULT_MIN_COL_PT = 75.0
+DEFAULT_MAX_LABEL_COL_PT = 230.0
+_CHAR_WIDTH_PT = 6.2
+_HEADER_CHAR_WIDTH_PT = 6.5
+_CELL_PADDING_PT = 22.0
+_LABEL_P90_MAX_CHARS = 38
+
+
+def _percentile(values: list[int], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = max(1, math.ceil(pct * len(ordered)))
+    return float(ordered[min(rank - 1, len(ordered) - 1)])
+
+
+def _validate_positive_pt(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number of points, got {value!r}.")
+
+
+def _compute_group_column_widths(
+    group_rows: list[list[list[str]]],
+    ncols: int,
+    *,
+    target_width_pt: float,
+    min_col_pt: float,
+    max_label_col_pt: float,
+) -> list[float]:
+    """Compute best-fit column widths (PT) shared by one schema group of tables.
+
+    Short/label columns (90th-percentile cell length <= 38 chars and 1-line fit <=
+    ``max_label_col_pt``) get a tight 1-line fit; long/prose columns share all remaining
+    width up to ``target_width_pt`` proportionally to their 90th-percentile length.
+    """
+    header_lens = [0] * ncols
+    body_lens: list[list[int]] = [[] for _ in range(ncols)]
+    for rows in group_rows:
+        if not rows:
+            continue
+        for ci, cell in enumerate(rows[0][:ncols]):
+            header_lens[ci] = max(header_lens[ci], len(cell))
+        data_rows = rows[1:] if len(rows) > 1 else rows
+        for row in data_rows:
+            for ci, cell in enumerate(row[:ncols]):
+                if cell:
+                    body_lens[ci].append(len(cell))
+
+    p90_lens = [_percentile(lens, 0.90) for lens in body_lens]
+    label_cols: list[int] = []
+    prose_cols: list[int] = []
+    tight_pts = [min_col_pt] * ncols
+
+    for ci in range(ncols):
+        if header_lens[ci] == 0 and not body_lens[ci]:
+            tight_pts[ci] = min_col_pt
+            label_cols.append(ci)
+            continue
+        est_pt = max(header_lens[ci] * _HEADER_CHAR_WIDTH_PT, p90_lens[ci] * _CHAR_WIDTH_PT) + _CELL_PADDING_PT
+        if p90_lens[ci] <= _LABEL_P90_MAX_CHARS:
+            tight_pts[ci] = max(min_col_pt, min(est_pt, max_label_col_pt))
+            label_cols.append(ci)
+        else:
+            tight_pts[ci] = max(min_col_pt, est_pt)
+            prose_cols.append(ci)
+
+    widths = [min_col_pt] * ncols
+    if label_cols and prose_cols:
+        label_sum = sum(tight_pts[ci] for ci in label_cols)
+        prose_floor = min_col_pt * len(prose_cols)
+        max_label_budget = max(min_col_pt * len(label_cols), target_width_pt - prose_floor)
+        if label_sum <= max_label_budget:
+            for ci in label_cols:
+                widths[ci] = tight_pts[ci]
+        else:
+            # Scale label columns down proportionally above their min_col_pt floor.
+            excess_avail = max(0.0, max_label_budget - min_col_pt * len(label_cols))
+            excess_want = sum(max(0.0, tight_pts[ci] - min_col_pt) for ci in label_cols)
+            for ci in label_cols:
+                want = max(0.0, tight_pts[ci] - min_col_pt)
+                widths[ci] = min_col_pt + (excess_avail * want / excess_want if excess_want > 0 else 0.0)
+        remaining = max(prose_floor, target_width_pt - sum(widths[ci] for ci in label_cols))
+        weights = [max(p90_lens[ci], 20.0) ** 0.85 for ci in prose_cols]
+        total_w = sum(weights)
+        for ci, weight in zip(prose_cols, weights, strict=True):
+            widths[ci] = max(min_col_pt, remaining * weight / total_w)
+    elif prose_cols:
+        weights = [max(p90_lens[ci], 20.0) ** 0.85 for ci in prose_cols]
+        total_w = sum(weights)
+        for ci, weight in zip(prose_cols, weights, strict=True):
+            widths[ci] = max(min_col_pt, target_width_pt * weight / total_w)
+    else:
+        # All columns are short/label columns: keep tight fit (only shrink if sum exceeds target).
+        label_sum = sum(tight_pts)
+        if label_sum <= target_width_pt:
+            widths = list(tight_pts)
+        else:
+            excess_avail = max(0.0, target_width_pt - min_col_pt * ncols)
+            excess_want = sum(max(0.0, w - min_col_pt) for w in tight_pts)
+            for ci in range(ncols):
+                want = max(0.0, tight_pts[ci] - min_col_pt)
+                widths[ci] = min_col_pt + (excess_avail * want / excess_want if excess_want > 0 else 0.0)
+
+    return [round(w, 1) for w in widths]
+
+
+def plan_table_column_widths(
+    raw_doc: dict[str, Any],
     *,
     tab_id: str | None = None,
-    target_width_pt: float = 880.0,
-    min_col_pt: float = 75.0,
+    tab_id_only: bool = False,
+    target_width_pt: float = DEFAULT_TARGET_TABLE_WIDTH_PT,
+    min_col_pt: float = DEFAULT_MIN_COL_PT,
+    max_label_col_pt: float = DEFAULT_MAX_LABEL_COL_PT,
 ) -> dict[str, Any]:
-    """Build a batchUpdate payload enabling Pageless mode and proportional wide table columns."""
-    doc_style_req: dict[str, Any] = {
-        "documentStyle": {"documentFormat": {"documentMode": "PAGELESS"}},
-        "fields": "documentFormat",
-    }
-    if tab_id:
-        doc_style_req["tabId"] = tab_id
-    requests: list[dict[str, Any]] = [{"updateDocumentStyle": doc_style_req}]
+    """Plan consistent best-fit column widths for every top-level table in a tab.
 
-    if raw_doc is None:
-        return {"requests": requests}
+    Tables sharing the same column count and normalized header row receive identical
+    widths computed across all rows in the group. Empty columns and jagged rows are
+    reported in ``warnings`` and never deleted.
+    """
+    _validate_positive_pt("target_width_pt", target_width_pt)
+    _validate_positive_pt("min_col_pt", min_col_pt)
+    _validate_positive_pt("max_label_col_pt", max_label_col_pt)
 
-    doc_tab, resolved_tab = select_tab(raw_doc, tab_id=tab_id)
-    if resolved_tab:
-        doc_style_req["tabId"] = resolved_tab
+    doc_tab, resolved_tab = select_tab(raw_doc, tab_id=tab_id, id_only=tab_id_only)
+    warnings: list[str] = []
+    parsed_tables: list[dict[str, Any]] = []
+    groups: dict[tuple[int, tuple[str, ...]], list[list[list[str]]]] = {}
 
+    table_index = 0
     for el in doc_tab.get("body", {}).get("content", []):
         if "table" not in el:
             continue
-        rows = el["table"].get("tableRows", [])
+        table = el["table"]
+        rows = table.get("tableRows", [])
         if not rows:
             continue
-        ncols = max((len(r.get("tableCells", [])) for r in rows), default=0)
+        rows_texts = [[_cell_plain_text(cell) for cell in r.get("tableCells", [])] for r in rows]
+        ncols = max((len(r) for r in rows_texts), default=0)
         if ncols <= 0:
             continue
-        col_lens = [10.0] * ncols
-        for row in rows:
-            for ci, cell in enumerate(row.get("tableCells", [])):
-                col_lens[ci] = max(col_lens[ci], float(min(len(_cell_plain_text(cell)), 180)))
-        weights = [max(length, 8.0) ** 0.65 for length in col_lens]
-        total_w = sum(weights)
-        start_loc: dict[str, Any] = {"index": int(el["startIndex"])}
+        table_index += 1
+
+        # Detect jagged rows (do not delete anything; warn clearly).
+        for ri, row_cells in enumerate(rows_texts):
+            if len(row_cells) != ncols:
+                warnings.append(
+                    f"Table {table_index} row {ri + 1} has {len(row_cells)} cell(s), expected {ncols} (jagged row)."
+                )
+
+        # Detect completely empty columns (warn, never delete).
+        for ci in range(ncols):
+            if all(ci >= len(r) or not r[ci] for r in rows_texts):
+                warnings.append(
+                    f"Table {table_index} column {ci + 1} is completely empty (not deleted; review or remove manually)."
+                )
+
+        header_row = rows_texts[0]
+        header_norm = tuple(" ".join(cell.lower().split()) for cell in header_row)
+        group_key: tuple[int, tuple[str, ...]] | None = (
+            (ncols, header_norm) if len(header_row) == ncols and any(header_norm) else None
+        )
+        if group_key is not None:
+            groups.setdefault(group_key, []).append(rows_texts)
+
+        prev_cols = table.get("tableStyle", {}).get("tableColumnProperties", [])[:ncols]
+        prev_widths = [
+            float(cp["width"]["magnitude"])
+            if isinstance(cp, dict) and isinstance(cp.get("width"), dict) and "magnitude" in cp["width"]
+            else None
+            for cp in prev_cols
+        ]
+        parsed_tables.append(
+            {
+                "table_index": table_index,
+                "start_index": int(el["startIndex"]),
+                "header": header_row,
+                "rows": len(rows_texts),
+                "ncols": ncols,
+                "rows_texts": rows_texts,
+                "group_key": group_key,
+                "previous_widths_pt": prev_widths,
+            }
+        )
+
+    group_widths: dict[tuple[int, tuple[str, ...]], list[float]] = {
+        key: _compute_group_column_widths(
+            group_rows,
+            key[0],
+            target_width_pt=target_width_pt,
+            min_col_pt=min_col_pt,
+            max_label_col_pt=max_label_col_pt,
+        )
+        for key, group_rows in groups.items()
+    }
+
+    requests: list[dict[str, Any]] = []
+    table_summaries: list[dict[str, Any]] = []
+    for item in parsed_tables:
+        gkey = item["group_key"]
+        widths_pt = (
+            group_widths[gkey]
+            if gkey is not None
+            else _compute_group_column_widths(
+                [item["rows_texts"]],
+                item["ncols"],
+                target_width_pt=target_width_pt,
+                min_col_pt=min_col_pt,
+                max_label_col_pt=max_label_col_pt,
+            )
+        )
+        start_loc: dict[str, Any] = {"index": item["start_index"]}
         if resolved_tab:
             start_loc["tabId"] = resolved_tab
-        for ci, weight in enumerate(weights):
-            width_pt = max(min_col_pt, round(target_width_pt * weight / total_w, 1))
+        for ci, width_pt in enumerate(widths_pt):
             requests.append(
                 {
                     "updateTableColumnProperties": {
@@ -773,6 +948,58 @@ def build_pageless_and_table_width_requests(
                     }
                 }
             )
+        table_summaries.append(
+            {
+                "table_index": item["table_index"],
+                "start_index": item["start_index"],
+                "header": item["header"],
+                "rows": item["rows"],
+                "ncols": item["ncols"],
+                "previous_widths_pt": item["previous_widths_pt"],
+                "widths_pt": widths_pt,
+            }
+        )
+
+    return {
+        "tab_id": resolved_tab,
+        "tables": table_summaries,
+        "warnings": warnings,
+        "requests": requests,
+    }
+
+
+def build_pageless_and_table_width_requests(
+    raw_doc: dict[str, Any] | None = None,
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+    target_width_pt: float = DEFAULT_TARGET_TABLE_WIDTH_PT,
+    min_col_pt: float = DEFAULT_MIN_COL_PT,
+    max_label_col_pt: float = DEFAULT_MAX_LABEL_COL_PT,
+) -> dict[str, Any]:
+    """Build a batchUpdate payload enabling Pageless mode and best-fit wide table columns."""
+    doc_style_req: dict[str, Any] = {
+        "documentStyle": {"documentFormat": {"documentMode": "PAGELESS"}},
+        "fields": "documentFormat",
+    }
+    if tab_id:
+        doc_style_req["tabId"] = tab_id
+    requests: list[dict[str, Any]] = [{"updateDocumentStyle": doc_style_req}]
+
+    if raw_doc is None:
+        return {"requests": requests}
+
+    plan = plan_table_column_widths(
+        raw_doc,
+        tab_id=tab_id,
+        tab_id_only=tab_id_only,
+        target_width_pt=target_width_pt,
+        min_col_pt=min_col_pt,
+        max_label_col_pt=max_label_col_pt,
+    )
+    if plan["tab_id"]:
+        doc_style_req["tabId"] = plan["tab_id"]
+    requests.extend(plan["requests"])
     return {"requests": requests}
 
 
@@ -1610,3 +1837,61 @@ class GoogleDocsClient:
             assignee_email=assignee,
         )
         return self.batch_update(doc_id_or_url, payload)
+
+    def format_tables(
+        self,
+        doc_id_or_url: str,
+        *,
+        tab_id: str | None = None,
+        target_width_pt: float = DEFAULT_TARGET_TABLE_WIDTH_PT,
+        min_col_pt: float = DEFAULT_MIN_COL_PT,
+        max_label_col_pt: float = DEFAULT_MAX_LABEL_COL_PT,
+        pageless: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Resize all top-level tables in a doc/tab to consistent content-fit widths.
+
+        Tables sharing the same header row get identical widths; label columns fit tightly
+        while prose columns share the remaining width up to ``target_width_pt``. Empty
+        columns and jagged rows produce warnings and are never deleted.
+        """
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        raw = self.get_raw_doc(doc_id, include_comments=False)
+        plan = plan_table_column_widths(
+            raw,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            target_width_pt=target_width_pt,
+            min_col_pt=min_col_pt,
+            max_label_col_pt=max_label_col_pt,
+        )
+        requests: list[dict[str, Any]] = []
+        if pageless:
+            doc_style_req: dict[str, Any] = {
+                "documentStyle": {"documentFormat": {"documentMode": "PAGELESS"}},
+                "fields": "documentFormat",
+            }
+            if plan["tab_id"]:
+                doc_style_req["tabId"] = plan["tab_id"]
+            requests.append({"updateDocumentStyle": doc_style_req})
+        requests.extend(plan["requests"])
+
+        revision_id = raw.get("revisionId")
+        if not dry_run and requests:
+            payload: dict[str, Any] = {"requests": requests}
+            if revision_id:
+                payload["writeControl"] = {"requiredRevisionId": revision_id}
+            res = self.batch_update(doc_id, payload)
+            revision_id = res.revision_id or revision_id
+
+        return {
+            "document_id": doc_id,
+            "url": doc_url(doc_id),
+            "tab_id": plan["tab_id"],
+            "pageless": pageless,
+            "dry_run": dry_run,
+            "tables_formatted": len(plan["tables"]),
+            "tables": plan["tables"],
+            "warnings": plan["warnings"],
+            "revision_id": revision_id,
+        }

@@ -28,6 +28,7 @@ from nn_gdocs.google_docs_client import (
     extract_doc_id,
     extract_folder_id,
     parse_inline_links,
+    plan_table_column_widths,
     unescape_google_markdown,
 )
 
@@ -1395,3 +1396,208 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
         "tabId": "t.0",
     }
     assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}
+
+
+def _make_table_element(start_index: int, rows: list[list[str]]) -> dict[str, Any]:
+    return {
+        "startIndex": start_index,
+        "table": {
+            "tableRows": [
+                {
+                    "tableCells": [
+                        {"content": [{"paragraph": {"elements": [{"textRun": {"content": text + "\n"}}]}}]}
+                        for text in row
+                    ]
+                }
+                for row in rows
+            ],
+            "tableStyle": {
+                "tableColumnProperties": [
+                    {"widthType": "FIXED_WIDTH", "width": {"magnitude": 200.0, "unit": "PT"}}
+                    for _ in range(max(len(r) for r in rows))
+                ]
+            },
+        },
+    }
+
+
+def test_plan_table_column_widths_unifies_same_header_tables_and_warns_without_deleting() -> None:
+    t1 = _make_table_element(
+        10,
+        [
+            ["Document", "Summary"],
+            ["NN Goals", "One-page agent summary of the project goals and operating principles."],
+            ["NN Glossary", "Canonical terms used across design documents and code reviews."],
+        ],
+    )
+    t2 = _make_table_element(
+        200,
+        [
+            ["Document", "Summary"],
+            [
+                "NN Python Tooling & Pre-Tool Hooks",
+                "Workflow commands, pyproject settings, ruff rules, and CI checks enforced across all PRs.",
+            ],
+            [
+                "NN Machine Setup (Mac & ned-box)",
+                "Dual-machine topology, canonical worktree paths, virtual environments, and bootstrap order.",
+            ],
+        ],
+    )
+    t3_short = _make_table_element(
+        500,
+        [
+            ["Key", "Value"],
+            ["mode", "pageless"],
+            ["owner", "tools-manager"],
+        ],
+    )
+    t4_warn = _make_table_element(
+        700,
+        [
+            ["Item", "Notes", ""],
+            ["Alpha", "Longer note text here that wraps nicely across the prose column.", ""],
+            ["Beta", "Jagged row missing col 3"],
+        ],
+    )
+    raw_doc = {
+        "documentId": "DOC_TBL_1",
+        "revisionId": "rev-1",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {"body": {"content": [t1, t2, t3_short, t4_warn]}},
+            }
+        ],
+    }
+
+    plan = plan_table_column_widths(raw_doc)
+    tables = plan["tables"]
+    assert len(tables) == 4
+    # T1 and T2 share ['Document', 'Summary'] -> identical widths across sections!
+    assert tables[0]["widths_pt"] == tables[1]["widths_pt"]
+    doc_w, sum_w = tables[0]["widths_pt"]
+    assert 190.0 <= doc_w <= 230.0  # tight fit for ~32-34 char doc names
+    assert sum_w >= 700.0  # wide prose summary column taking remaining budget
+    assert round(doc_w + sum_w, 1) == 940.0
+
+    # T3 (['Key', 'Value']) stays tight and independent, not stretched to 940 PT.
+    assert sum(tables[2]["widths_pt"]) < 300.0
+
+    # T4 triggers empty-column and jagged-row warnings and NEVER emits deleteTableColumn.
+    assert any("Table 4 column 3 is completely empty" in w for w in plan["warnings"])
+    assert any("Table 4 row 3 has 2 cell(s), expected 3" in w for w in plan["warnings"])
+    assert all("deleteTableColumn" not in req for req in plan["requests"])
+
+    # Invalid widths raise ValueError.
+    with pytest.raises(ValueError, match="target_width_pt"):
+        plan_table_column_widths(raw_doc, target_width_pt=0)
+    with pytest.raises(ValueError, match="min_col_pt"):
+        plan_table_column_widths(raw_doc, min_col_pt=float("nan"))
+
+
+def test_format_tables_dry_run_live_apply_cli_and_mcp(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent_payloads: list[dict[str, Any]] = []
+    raw_doc = {
+        "documentId": "DOC_FMT_1",
+        "revisionId": "rev-5",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            _make_table_element(
+                                10,
+                                [
+                                    ["Document", "Summary"],
+                                    [
+                                        "NN Named Agents Lifecycle",
+                                        "Operational lifecycle of long-lived named agents from creation to retirement.",
+                                    ],
+                                ],
+                            )
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=raw_doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            body = json.loads(request.content.decode("utf-8"))
+            sent_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={"writeControl": {"requiredRevisionId": "rev-6"}, "replies": [{}]},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # Dry run makes zero batchUpdate calls.
+    dry = client.format_tables("DOC_FMT_1", dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["tables_formatted"] == 1
+    assert sent_payloads == []
+
+    # Live apply sends updateDocumentStyle (PAGELESS) + updateTableColumnProperties with revision guard.
+    applied = client.format_tables("DOC_FMT_1")
+    assert applied["dry_run"] is False
+    assert applied["revision_id"] == "rev-6"
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["writeControl"] == {"requiredRevisionId": "rev-5"}
+    reqs = sent_payloads[0]["requests"]
+    assert reqs[0]["updateDocumentStyle"]["documentStyle"]["documentFormat"]["documentMode"] == "PAGELESS"
+    assert [r["updateTableColumnProperties"]["columnIndices"] for r in reqs[1:]] == [[0], [1]]
+
+    # CLI and MCP wire through cleanly.
+    from nn_gdocs import nn_gdocs__cli as cli
+
+    class _FakeFormatClient:
+        def __init__(self, account: str | None = None) -> None:
+            self.account = account
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def format_tables(
+            self,
+            doc: str,
+            *,
+            tab_id: str | None = None,
+            target_width_pt: float = 940.0,
+            min_col_pt: float = 75.0,
+            max_label_col_pt: float = 230.0,
+            pageless: bool = True,
+            dry_run: bool = False,
+        ) -> dict[str, Any]:
+            return {
+                "doc": doc,
+                "target_width_pt": target_width_pt,
+                "pageless": pageless,
+                "dry_run": dry_run,
+            }
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", _FakeFormatClient)
+    monkeypatch.setattr(mcp_server, "_client", lambda: _FakeFormatClient())
+
+    assert (
+        cli.run_nn_gdocs_cli(
+            ["format-tables", "DOC_FMT_1", "--target-width", "960", "--no-pageless", "--dry-run"]
+        )
+        == 0
+    )
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out == {"doc": "DOC_FMT_1", "target_width_pt": 960.0, "pageless": False, "dry_run": True}
+
+    mcp_out = mcp_server.gdocs_format_tables("DOC_FMT_1", target_width_pt=900.0, dry_run=True)
+    assert mcp_out == {"doc": "DOC_FMT_1", "target_width_pt": 900.0, "pageless": True, "dry_run": True}

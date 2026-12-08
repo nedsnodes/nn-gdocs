@@ -343,6 +343,30 @@ def gdocs_delete_suggestion(
         ).model_dump()
 
 
+@mcp.tool()
+def gdocs_format_tables(
+    doc_id_or_url: str,
+    tab_id: str | None = None,
+    target_width_pt: float = 940.0,
+    pageless: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Resize all tables in a doc/tab to consistent content-fit column widths (and Pageless mode).
+
+    Tables with the same header row share identical widths; label columns fit tightly and prose
+    columns take the remaining width. Empty columns and jagged rows are reported as warnings and
+    never deleted.
+    """
+    with _client() as client:
+        return client.format_tables(
+            doc_id_or_url,
+            tab_id=tab_id,
+            target_width_pt=target_width_pt,
+            pageless=pageless,
+            dry_run=dry_run,
+        )
+
+
 def run_nn_gdocs_mcp_server() -> None:
     mcp.run(transport="stdio")
 
