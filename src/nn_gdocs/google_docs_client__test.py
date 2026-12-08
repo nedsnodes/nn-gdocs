@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import pytest
@@ -505,7 +505,7 @@ def test_unescape_google_markdown_strips_prose_escapes_and_preserves_code_and_ta
         def __init__(self, account: str | None = None) -> None:
             self.account = account
 
-        def __enter__(self) -> _FakeExportClient:
+        def __enter__(self) -> Self:
             return self
 
         def __exit__(self, *_exc: object) -> None:
