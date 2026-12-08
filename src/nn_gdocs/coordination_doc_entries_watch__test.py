@@ -62,9 +62,7 @@ def run(reads: list[str | Exception], **kwargs: object) -> tuple[int | None, str
     return code, out.getvalue()
 
 
-def entry_texts(
-    text: str, sender: str | None = None, recipient: str | None = None
-) -> list[str]:
+def entry_texts(text: str, sender: str | None = None, recipient: str | None = None) -> list[str]:
     return [entry for _header, entry in dated_entries(text, sender, recipient)]
 
 
@@ -82,11 +80,7 @@ def test_dated_entries_finds_headers_and_filters_by_sender() -> None:
 
 
 def test_header_quoted_mid_line_is_not_an_entry() -> None:
-    text = (
-        BASE
-        + "Per [2026-12-04 22:30 PST — agy], fixed.\n"
-        + "Per [2026-12-08 PST — agy], also quoted.\n"
-    )
+    text = BASE + "Per [2026-12-04 22:30 PST — agy], fixed.\n" + "Per [2026-12-08 PST — agy], also quoted.\n"
     assert entry_texts(text, "agy") == [f"{AGY_1}\nbody line"]
 
 
@@ -136,9 +130,7 @@ def test_new_entries_ignores_edits_and_deletions_of_old_entries() -> None:
     edited = dated_entries(BASE.replace("Sharp catches.", "Sharp catches, all fixed."))
     assert new_entries(old, edited) == []
     assert new_entries(old, dated_entries(f"{CLAUDE_1}\n{AGY_2}\n")) == dated_entries(AGY_2)
-    assert new_entries(dated_entries(AGY_1), dated_entries(f"{AGY_1}\n{AGY_1}\n")) == dated_entries(
-        AGY_1
-    )
+    assert new_entries(dated_entries(AGY_1), dated_entries(f"{AGY_1}\n{AGY_1}\n")) == dated_entries(AGY_1)
 
 
 def test_editing_an_old_first_line_does_not_end_a_once_watch() -> None:
@@ -205,9 +197,7 @@ def test_multi_line_errors_print_as_one_line() -> None:
         (["--max-errors", "0"], "--max-errors must be"),
     ],
 )
-def test_cli_watch_rejects_bad_interval_and_max_errors(
-    flags: list[str], message: str, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_watch_rejects_bad_interval_and_max_errors(flags: list[str], message: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.run_nn_gdocs_cli(["watch", "DOC", *flags]) == 2
     captured = capsys.readouterr()
     assert captured.err.startswith("nn-gdocs: ")
@@ -255,10 +245,7 @@ def test_addressed_headers_unicode_and_ascii_arrows_and_multiple_recipients() ->
     no_arrow = "[2026-12-08 09:41 PST — claude] Legacy unaddressed entry."
     quoted_mid_line = "Per [2026-12-08 09:42 PST — claude → agy], already handled."
 
-    text = (
-        f"{BASE}\n{to_agy}\n{to_both_unicode}\n{to_both_ascii}\n"
-        f"{to_codex_only}\n{no_arrow}\n{quoted_mid_line}\n"
-    )
+    text = f"{BASE}\n{to_agy}\n{to_both_unicode}\n{to_both_ascii}\n{to_codex_only}\n{no_arrow}\n{quoted_mid_line}\n"
 
     # --to agy matches entries addressed to agy (single or multi-recipient, → or ->),
     # ignores unaddressed entries, entries for other recipients, and mid-line quoted headers.
@@ -297,16 +284,8 @@ def test_recipient_and_sender_matching_are_case_insensitive_and_skip_self_sent()
 
 
 def test_watch_emits_full_multiline_body_starting_on_next_line_and_stops_at_next_header() -> None:
-    bare_header_entry = (
-        "[2026-12-08 10:40 PST — claude → nn-leader]\n"
-        "Closing note from the outgoing claude session.\n"
-        "\n"
-        "Second paragraph of closing note."
-    )
-    unrelated_below = (
-        "[2026-12-08 10:41 PST — codex → agy]\n"
-        "Unrelated message that must not bleed into nn-leader's entry."
-    )
+    bare_header_entry = "[2026-12-08 10:40 PST — claude → nn-leader]\nClosing note from the outgoing claude session.\n\nSecond paragraph of closing note."
+    unrelated_below = "[2026-12-08 10:41 PST — codex → agy]\nUnrelated message that must not bleed into nn-leader's entry."
     later = f"{BASE}\n{bare_header_entry}\n\n{unrelated_below}\n"
 
     code, out = run([BASE, later, later], recipient="nn-leader", once=True)
@@ -379,9 +358,7 @@ def test_watch_deletion_during_pending_entry_preserves_pending_and_reposted_entr
         ),
     ],
 )
-def test_watch_tombstones_prevent_spurious_rewake_when_seen_entry_returns_unchanged(
-    glitched_poll: str, label: str
-) -> None:
+def test_watch_tombstones_prevent_spurious_rewake_when_seen_entry_returns_unchanged(glitched_poll: str, label: str) -> None:
     seen = "[2026-12-08 11:20 PST — nn-leader → agy] Old entry."
     normal = f"{BASE}\n{seen}\n"
     # Poll 0: normal; Poll 1: glitched/suggested so `seen` disappears; Polls 2-3: `seen` returns unchanged.
@@ -391,10 +368,7 @@ def test_watch_tombstones_prevent_spurious_rewake_when_seen_entry_returns_unchan
 
 
 def test_watch_multi_recipient_header_with_body_on_next_line_wakes_each_recipient() -> None:
-    entry = (
-        "[2026-12-08 10:45 PST — claude → agy, nn-leader]\n"
-        "Body starts on the line after a multi-recipient header."
-    )
+    entry = "[2026-12-08 10:45 PST — claude → agy, nn-leader]\nBody starts on the line after a multi-recipient header."
     later = f"{BASE}\n{entry}\n"
     for target in ("agy", "nn-leader"):
         code, out = run([BASE, later, later], recipient=target, once=True)
@@ -415,9 +389,7 @@ def test_watch_with_recipient_wakes_only_on_directly_addressed_entries() -> None
     assert out.splitlines() == [for_agy_and_codex]
 
 
-def test_cli_watch_to_flag_filters_by_recipient_and_rejects_empty(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_watch_to_flag_filters_by_recipient_and_rejects_empty(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.run_nn_gdocs_cli(["watch", "DOC", "--to", "   "]) == 2
     captured = capsys.readouterr()
     assert "--to must not be empty" in captured.err

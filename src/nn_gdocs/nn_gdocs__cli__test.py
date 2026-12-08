@@ -160,9 +160,7 @@ def test_every_non_streaming_subcommand_outputs_json_object_with_output_state_ok
         assert stub.append_calls == []
 
 
-def test_list_folder_cli_and_mcp_return_dict_with_output_state_and_files(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_list_folder_cli_and_mcp_return_dict_with_output_state_and_files(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     stub = _StubClient(account="agy")
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
     monkeypatch.setattr(mcp_server, "_client", lambda: stub)
@@ -237,9 +235,7 @@ def test_help_prints_stdout_exit_0_and_usage_error_prints_empty_stdout_exit_2(
     assert "usage:" in usage_out.err
 
 
-def test_auth_status_config_error_exits_2_with_error_state(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_auth_status_config_error_exits_2_with_error_state(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def broken_cfg() -> Path:
         raise OSError("unreadable config dir")
 
@@ -270,9 +266,7 @@ def test_inner_modules_refuse_direct_execution_with_exit_2(module: str) -> None:
     assert done.stderr.startswith("nn-gdocs: Run the CLI instead:")
 
 
-def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import httpx
 
     class _DummyCreds:
@@ -282,9 +276,7 @@ def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(
     monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
 
     def make_404_client(account: str | None = None) -> GoogleDocsClient:
-        transport = httpx.MockTransport(
-            lambda _req: httpx.Response(404, json={"error": {"status": "NOT_FOUND", "message": "not found"}})
-        )
+        transport = httpx.MockTransport(lambda _req: httpx.Response(404, json={"error": {"status": "NOT_FOUND", "message": "not found"}}))
         return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
 
     # 1. Direct client checks on both _request (read_doc) and _request_text (export_markdown).
@@ -311,9 +303,7 @@ def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(
     assert "wrong -a / --account" in out_exp["reasons"][0]
 
 
-def test_export_parent_path_is_existing_file_exits_2_not_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import httpx
 
     class _DummyCreds:
@@ -335,9 +325,7 @@ def test_export_parent_path_is_existing_file_exits_2_not_refused(
     assert payload["output_state"] == "error"
 
 
-def test_cli_direct_edit_dry_run_flags_and_last_edit_output(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from nn_gdocs.google_docs_client import LastEditStamp
 
     recorded: list[tuple[str, dict[str, Any]]] = []

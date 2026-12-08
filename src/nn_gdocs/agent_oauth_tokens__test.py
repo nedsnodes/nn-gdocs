@@ -38,11 +38,7 @@ def _write_token_file(
 
 
 def _valid_token_payload(*, expired: bool = False, refresh_token: str | None = "FIXTURE_REFRESH_SECRET") -> dict:
-    expiry = (
-        dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
-        if expired
-        else dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
-    )
+    expiry = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1) if expired else dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
     data = {
         "token": "FIXTURE_ACCESS_SECRET",
         "client_id": "fixture-client-id",
@@ -68,9 +64,7 @@ def _collect_keys(obj: object) -> set[str]:
     return keys
 
 
-def test_load_credentials_refresh_errors_and_atomic_tightening(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_load_credentials_refresh_errors_and_atomic_tightening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
 
@@ -123,9 +117,7 @@ def test_load_credentials_refresh_errors_and_atomic_tightening(
         auth.load_credentials("agy", force_refresh=True)
 
 
-def test_load_credentials_missing_refresh_and_malformed_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_load_credentials_missing_refresh_and_malformed_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
 
@@ -218,9 +210,7 @@ def test_load_credentials_missing_refresh_and_malformed_json(
         auth.load_credentials("binary_bad")
 
 
-def test_login_rejects_partial_oauth_scope_grant_without_overwriting_existing_token(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_login_rejects_partial_oauth_scope_grant_without_overwriting_existing_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
     cfg.mkdir(parents=True, exist_ok=True)
@@ -249,9 +239,7 @@ def test_login_rejects_partial_oauth_scope_grant_without_overwriting_existing_to
     assert existing.read_bytes() == original_bytes
 
 
-def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
     _write_token_file(cfg, "agy", _valid_token_payload(expired=False))
@@ -273,9 +261,7 @@ def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
         orig_init(
             self,
             account=account,
-            http_client=httpx.Client(
-                transport=httpx.MockTransport(lambda _r: httpx.Response(401, text=secret_body))
-            ),
+            http_client=httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(401, text=secret_body))),
             force_refresh=force_refresh,
         )
 
@@ -298,9 +284,7 @@ def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
     assert empty_flag["accounts"][0]["status"] == "error"
 
 
-def test_atomic_write_preserves_existing_file_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_atomic_write_preserves_existing_file_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
     existing = _write_token_file(cfg, "agy", {"keep": "original"})
@@ -341,9 +325,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     monkeypatch.setattr(auth.Credentials, "refresh", ok_refresh)
 
     def make_transport(email: str) -> httpx.MockTransport:
-        return httpx.MockTransport(
-            lambda _r: httpx.Response(200, json={"email": email, "name": "Agent"})
-        )
+        return httpx.MockTransport(lambda _r: httpx.Response(200, json={"email": email, "name": "Agent"}))
 
     orig_init = client_mod.GoogleDocsClient.__init__
 
@@ -395,9 +377,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     assert not (_collect_keys(mixed) & _FORBIDDEN_SECRET_KEYS)
 
 
-def test_cli_prints_clean_stderr_no_traceback_on_auth_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_prints_clean_stderr_no_traceback_on_auth_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
     rc = cli.run_nn_gdocs_cli(["-a", "missing", "auth", "whoami"])

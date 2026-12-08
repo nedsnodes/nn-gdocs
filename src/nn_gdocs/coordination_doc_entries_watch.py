@@ -101,9 +101,7 @@ def dated_entries(
     return entries
 
 
-def new_entries(
-    previous: list[tuple[str, str]], current: list[tuple[str, str]]
-) -> list[tuple[str, str]]:
+def new_entries(previous: list[tuple[str, str]], current: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Return the entries in ``current`` whose header ``previous`` did not have.
 
     Entries are identified by their dated header only, compared as a multiset, so
@@ -172,8 +170,7 @@ def watch(
             failures += 1
             if failures >= max_errors:
                 print(
-                    f"nn-gdocs watch: ERROR: {failures} reads in a row failed; "
-                    f"stopping. Last error: {_one_line(exc)}",
+                    f"nn-gdocs watch: ERROR: {failures} reads in a row failed; stopping. Last error: {_one_line(exc)}",
                     file=out,
                     flush=True,
                 )

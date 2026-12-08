@@ -71,16 +71,8 @@ def client_secret_path() -> Path:
 
 def _validate_account_name(account: str) -> str:
     cleaned = account.strip()
-    if (
-        not cleaned
-        or cleaned in (".", "..")
-        or not _SAFE_ACCOUNT_RE.match(cleaned)
-        or ".." in cleaned
-    ):
-        raise ValueError(
-            f"Invalid account name {account!r}; start with a lowercase letter or digit and use "
-            "lowercase letters, digits, '.', '_', '-', or '@'."
-        )
+    if not cleaned or cleaned in (".", "..") or not _SAFE_ACCOUNT_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid account name {account!r}; start with a lowercase letter or digit and use lowercase letters, digits, '.', '_', '-', or '@'.")
     return cleaned
 
 
@@ -96,10 +88,7 @@ def resolve_account(account: str | None = None) -> str:
         return _validate_account_name(account)
     chosen = os.environ.get("NN_GDOCS_ACCOUNT")
     if not chosen:
-        raise RuntimeError(
-            "No agent account specified. Pass --account <name> or set NN_GDOCS_ACCOUNT "
-            "(e.g. agy, claude, codex)."
-        )
+        raise RuntimeError("No agent account specified. Pass --account <name> or set NN_GDOCS_ACCOUNT (e.g. agy, claude, codex).")
     return _validate_account_name(chosen)
 
 
@@ -183,8 +172,7 @@ def _validate_token_fields(raw: dict[str, object], acct: str, path: Path) -> Non
         val = raw.get(field)
         if val is not None and not isinstance(val, str):
             raise RuntimeError(
-                f"Token file for account {acct!r} at {path} has invalid type for field {field!r}. "
-                f"Re-authenticate with: nn-gdocs auth login {acct}"
+                f"Token file for account {acct!r} at {path} has invalid type for field {field!r}. Re-authenticate with: nn-gdocs auth login {acct}"
             )
 
 
@@ -193,10 +181,7 @@ def login(account: str, *, open_browser: bool = True) -> Path:
     safe = _validate_account_name(account)
     secret = client_secret_path()
     if not secret.exists():
-        raise FileNotFoundError(
-            f"OAuth client file not found at {secret}. "
-            "Download your Desktop App OAuth JSON from Google Cloud Console and save it there."
-        )
+        raise FileNotFoundError(f"OAuth client file not found at {secret}. Download your Desktop App OAuth JSON from Google Cloud Console and save it there.")
     # Google routinely appends "openid" to userinfo.email grants; relax oauthlib's strict check.
     os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
     flow = InstalledAppFlow.from_client_secrets_file(str(secret), scopes=list(SCOPES))
@@ -210,10 +195,7 @@ def login(account: str, *, open_browser: bool = True) -> Path:
     except (OAuth2Error, RefreshError) as exc:
         reason = _sanitized_oauth_reason(exc)
         reason_clause = f" ({reason})" if reason else ""
-        raise RuntimeError(
-            f"OAuth login for account {safe!r} did not complete{reason_clause}. "
-            f"Retry with: nn-gdocs auth login {safe}"
-        ) from exc
+        raise RuntimeError(f"OAuth login for account {safe!r} did not complete{reason_clause}. Retry with: nn-gdocs auth login {safe}") from exc
 
     if not creds.valid or not creds.refresh_token:
         raise RuntimeError(
@@ -248,25 +230,16 @@ def load_credentials(
     acct = resolve_account(account)
     path = token_path(acct)
     if not path.exists():
-        raise FileNotFoundError(
-            f"No token found for account {acct!r} at {path}. "
-            f"Run: nn-gdocs auth login {acct}"
-        )
+        raise FileNotFoundError(f"No token found for account {acct!r} at {path}. Run: nn-gdocs auth login {acct}")
 
     with _account_lock(acct):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise RuntimeError(
-                f"Token file for account {acct!r} at {path} contains malformed JSON. "
-                f"Re-authenticate with: nn-gdocs auth login {acct}"
-            ) from exc
+            raise RuntimeError(f"Token file for account {acct!r} at {path} contains malformed JSON. Re-authenticate with: nn-gdocs auth login {acct}") from exc
 
         if not isinstance(raw, dict):
-            raise TypeError(
-                f"Token file for account {acct!r} at {path} must be a JSON object. "
-                f"Re-authenticate with: nn-gdocs auth login {acct}"
-            )
+            raise TypeError(f"Token file for account {acct!r} at {path} must be a JSON object. Re-authenticate with: nn-gdocs auth login {acct}")
         _validate_token_fields(raw, acct, path)
 
         try:
@@ -279,8 +252,7 @@ def load_credentials(
 
         if force_refresh and not creds.refresh_token:
             raise RuntimeError(
-                f"Token for account {acct!r} at {path} has no refresh_token and cannot be refreshed. "
-                f"Re-authenticate with: nn-gdocs auth login {acct}"
+                f"Token for account {acct!r} at {path} has no refresh_token and cannot be refreshed. Re-authenticate with: nn-gdocs auth login {acct}"
             )
 
         refreshed = False
@@ -289,10 +261,7 @@ def load_credentials(
                 creds.refresh(Request())
             except RefreshError as exc:
                 if getattr(exc, "retryable", False):
-                    raise RuntimeError(
-                        f"Transient error while refreshing OAuth token for account {acct!r} at {path}. "
-                        "Retry the command in a moment."
-                    ) from exc
+                    raise RuntimeError(f"Transient error while refreshing OAuth token for account {acct!r} at {path}. Retry the command in a moment.") from exc
                 reason = _sanitized_oauth_reason(exc)
                 reason_clause = f" ({reason})" if reason else ""
                 raise RuntimeError(
@@ -303,8 +272,7 @@ def load_credentials(
                 ) from exc
             except TransportError as exc:
                 raise RuntimeError(
-                    f"Network error while refreshing OAuth token for account {acct!r} at {path}. "
-                    "Check internet connectivity and retry."
+                    f"Network error while refreshing OAuth token for account {acct!r} at {path}. Check internet connectivity and retry."
                 ) from exc
             refreshed = True
 
