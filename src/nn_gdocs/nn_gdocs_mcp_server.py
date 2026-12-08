@@ -82,12 +82,14 @@ def gdocs_export_md(
     doc_id_or_url: str,
     output_path: str | None = None,
     overwrite: bool = False,
+    unescape: bool = False,
 ) -> dict[str, Any]:
     """Export a Google Doc directly to Markdown.
 
     Returns Markdown inline by default. Writing to ``output_path`` over MCP is
     only permitted when ``NN_GDOCS_EXPORT_DIR`` is configured and the resolved
-    target stays strictly inside that directory.
+    target stays strictly inside that directory. Pass ``unescape=True`` to strip
+    Google Markdown's prose backslash escapes (``\\--``, ``\\~/``, ``\\_``, etc.).
     """
     allowed_dir: str | None = None
     if output_path is not None:
@@ -103,6 +105,7 @@ def gdocs_export_md(
             output_path=output_path,
             allowed_dir=allowed_dir,
             overwrite=overwrite,
+            unescape=unescape,
         )
 
 

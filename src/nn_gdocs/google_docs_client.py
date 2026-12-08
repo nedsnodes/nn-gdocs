@@ -788,6 +788,51 @@ def _supports_safe_dir_fd() -> bool:
     )
 
 
+_GOOGLE_MD_ESCAPE_RE = re.compile(r"\\([\\#\-.\[\]_~*+!|`{}()<>])")
+_GOOGLE_MD_ESCAPE_TABLE_RE = re.compile(r"\\([\\#\-.\[\]_~*+!`{}()<>])")
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`+[^`]*`+)")
+
+
+def unescape_google_markdown(markdown: str) -> str:
+    """Strip Google Docs' over-aggressive CommonMark backslash escapes from exported Markdown.
+
+    Google Drive's ``text/markdown`` export escapes shell flags, paths, tags, and IDs
+    (``\\--to``, ``\\~/``, ``\\#placeholder``, ``pull\\_request\\_merge``, ``60\\.``, ``\\[...\\]``).
+    Unescapes those punctuation escapes in prose while leaving fenced code blocks
+    (`` ``` `` / ``~~~``), inline backtick spans, non-punctuation escapes like ``\\n``,
+    and escaped table pipes (``\\|`` on Markdown table rows) intact.
+    """
+    out_lines: list[str] = []
+    fence: str | None = None
+    for raw_line in markdown.splitlines(keepends=True):
+        stripped = raw_line.lstrip()
+        if fence is None and stripped[:3] in ("```", "~~~"):
+            fence = stripped[:3]
+            out_lines.append(raw_line)
+            continue
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            out_lines.append(raw_line)
+            continue
+
+        line_stripped = raw_line.strip()
+        is_table_row = (
+            len(line_stripped) >= 3
+            and line_stripped.startswith("|")
+            and line_stripped.endswith("|")
+            and line_stripped.count("|") >= 2
+        )
+        pattern = _GOOGLE_MD_ESCAPE_TABLE_RE if is_table_row else _GOOGLE_MD_ESCAPE_RE
+
+        parts = _INLINE_CODE_SPLIT_RE.split(raw_line)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = pattern.sub(r"\1", parts[idx])
+        out_lines.append("".join(parts))
+
+    return "".join(out_lines)
+
+
 def _validate_contained_relative_parts(output_path: str | Path, allowed_dir: str | Path) -> tuple[Path, tuple[str, ...]]:
     if not _supports_safe_dir_fd():
         raise RuntimeError(
@@ -970,6 +1015,7 @@ class GoogleDocsClient:
         output_path: str | Path | None = None,
         allowed_dir: str | Path | None = None,
         overwrite: bool = True,
+        unescape: bool = False,
     ) -> dict[str, Any]:
         """Export a native Google Doc directly to Markdown via Drive API v3."""
         doc_id = extract_doc_id(doc_id_or_url)
@@ -983,6 +1029,8 @@ class GoogleDocsClient:
             operation="drive.files.export",
             params={"mimeType": "text/markdown"},
         )
+        if unescape:
+            markdown = unescape_google_markdown(markdown)
         result: dict[str, Any] = {
             "document_id": doc_id,
             "url": doc_url(doc_id),

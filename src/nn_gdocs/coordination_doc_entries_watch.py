@@ -3,9 +3,9 @@
 Agents coordinate on a shared Google Doc by appending entries whose first line starts
 with a dated header such as ``[2026-12-04 21:10 PST — claude]`` or an addressed header
 such as ``[2026-12-08 09:37 PST — claude → agy]`` or ``[... — claude → agy, codex]``
-(with ``→`` or ``->``). ``watch`` polls the doc and prints the first line of each entry
-that appears after the watch started, so an agent's harness can wake the agent only when
-there is something to read.
+(with ``→`` or ``->``). ``watch`` polls the doc and prints each new entry (its header
+line and every following line up to the next dated header) that appears after the watch
+started, so an agent's harness can wake the agent with the complete message.
 """
 
 from __future__ import annotations
@@ -57,32 +57,46 @@ def dated_entries(
     sender: str | None = None,
     recipient: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Return ``(header, first_line)`` for every dated entry in ``text``, in document order.
+    """Return ``(header, entry_text)`` for every dated entry in ``text``, in document order.
+
+    Each entry runs from its dated header line through all following lines up to (but not
+    including) the next dated header line, with trailing blank lines trimmed. Entries are
+    segmented across all headers before filtering so an unrelated entry below never bleeds
+    into a matched entry's body.
 
     - When ``sender`` is given, keep only entries whose header names that sender
-      (whether or not the header also lists recipients after ``→`` / ``->``).
+      (matched case-insensitively, whether or not the header also lists recipients after
+      ``→`` / ``->``).
     - When ``recipient`` is given, keep only entries whose header addresses that
       recipient after ``→`` / ``->`` (matched case-insensitively), and skip entries
       whose sender is the recipient itself so an agent never wakes on its own message.
       Headers without an arrow have no recipients and are excluded when ``recipient``
       is set.
     """
-    target_recipient = recipient.strip().lower() if recipient is not None else None
-    entries: list[tuple[str, str]] = []
+    blocks: list[tuple[str, str, tuple[str, ...], list[str]]] = []
     for line in text.splitlines():
         stripped = line.strip()
         match = _HEADER.match(stripped)
-        if match is None:
-            continue
-        entry_sender, entry_recipients = _parse_participants(match.group("participants"))
-        if sender is not None and entry_sender != sender:
+        if match is not None:
+            entry_sender, entry_recipients = _parse_participants(match.group("participants"))
+            blocks.append((match.group("header"), entry_sender, entry_recipients, [stripped]))
+        elif blocks:
+            blocks[-1][3].append(line.rstrip())
+
+    target_sender = sender.strip().lower() if sender is not None else None
+    target_recipient = recipient.strip().lower() if recipient is not None else None
+    entries: list[tuple[str, str]] = []
+    for header, entry_sender, entry_recipients, block_lines in blocks:
+        if target_sender is not None and entry_sender.lower() != target_sender:
             continue
         if target_recipient is not None:
             if entry_sender.lower() == target_recipient:
                 continue
             if target_recipient not in {r.lower() for r in entry_recipients}:
                 continue
-        entries.append((match.group("header"), stripped))
+        while len(block_lines) > 1 and not block_lines[-1].strip():
+            block_lines.pop()
+        entries.append((header, "\n".join(block_lines)))
     return entries
 
 
@@ -121,7 +135,7 @@ def watch(
     out: TextIO,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Poll ``read_text`` and print the first line of each new entry to ``out``.
+    """Poll ``read_text`` and print each new entry (header plus body lines) to ``out``.
 
     Returns 0 after the first new entry when ``once`` is set. Returns 1 with an error
     line on ``out`` if the first read fails, or once ``max_errors`` later reads in a
