@@ -1701,7 +1701,7 @@ class GoogleDocsClient:
             "name": info.get("name"),
         }
 
-    def drive_user_identity(self) -> dict[str, Any]:
+    def get_drive_user_identity(self) -> dict[str, Any]:
         """Return the authenticated Drive user's displayName, emailAddress, and permissionId."""
         data = self._request(
             "GET",
@@ -1760,9 +1760,9 @@ class GoogleDocsClient:
                 "pageSize": page_size,
                 "fields": (
                     "nextPageToken,comments(id,createdTime,modifiedTime,resolved,deleted,"
-                    "quotedFileContent/value,author(displayName,emailAddress,me),"
+                    "quotedFileContent/value,author(displayName,emailAddress,permissionId,me),"
                     "content,replies(id,createdTime,modifiedTime,deleted,action,"
-                    "author(displayName,emailAddress,me),content))"
+                    "author(displayName,emailAddress,permissionId,me),content))"
                 ),
             }
             if start_modified_time:
@@ -1781,21 +1781,27 @@ class GoogleDocsClient:
                 break
         return comments
 
-    def probe_doc_changes(
+    def doc_probe(
         self,
         doc_id_or_url: str,
         *,
         since_modified_time: str | None = None,
+        include_comments: bool = False,
     ) -> dict[str, Any]:
-        """Single-shot lightweight probe combining Drive version metadata and recent comments."""
+        """Single-shot lightweight probe returning Drive version metadata and optional recent comments.
+
+        Comments are fetched only when ``since_modified_time`` is provided or ``include_comments=True``,
+        so default metadata probes stay tiny and never dump every comment into agent context.
+        """
         meta = self.probe_file_version(doc_id_or_url)
-        comments = self.list_comments_since(doc_id_or_url, start_modified_time=since_modified_time)
-        return {
+        result: dict[str, Any] = {
             "output_state": "ok",
             **meta,
             "url": doc_url(str(meta["document_id"])),
-            "comments": comments,
         }
+        if since_modified_time is not None or include_comments:
+            result["comments"] = self.list_comments_since(doc_id_or_url, start_modified_time=since_modified_time)
+        return result
 
     def list_folder(self, folder_id_or_url: str, *, page_size: int = 100) -> list[dict[str, Any]]:
         """List all non-trashed files inside a shared Google Drive folder (paginated)."""

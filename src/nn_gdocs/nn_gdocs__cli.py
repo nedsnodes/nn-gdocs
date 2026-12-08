@@ -28,7 +28,13 @@ from nn_gdocs.coordination_doc_entry_post import (
     validate_sender,
 )
 from nn_gdocs.google_docs_client import GoogleDocsClient, extract_doc_and_tab
-from nn_gdocs.human_edits_watch import resolve_ignored_accounts, watch_human_edits
+from nn_gdocs.human_edits_watch import (
+    build_state_snapshot,
+    default_state_file_path,
+    parse_doc_snapshot,
+    resolve_ignored_accounts,
+    watch_human_edits,
+)
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
@@ -197,8 +203,8 @@ def _run_watch(args: argparse.Namespace) -> int:
         return 130
 
 
-def _run_watch_human_edits(args: argparse.Namespace) -> int:
-    """Run ``watch-human-edits`` with fresh clients per probe/read so OAuth tokens auto-refresh."""
+def _run_human_edits_watch(args: argparse.Namespace) -> int:
+    """Run ``human-edits-watch`` with fresh clients per probe/read so OAuth tokens auto-refresh."""
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise ValueError("--interval must be a finite number of seconds > 0.")
     if not math.isfinite(args.quiet_seconds) or args.quiet_seconds < 0:
@@ -209,20 +215,12 @@ def _run_watch_human_edits(args: argparse.Namespace) -> int:
         raise ValueError("--max-errors must be 1 or more.")
     if args.tab is not None and not args.tab.strip():
         raise ValueError("--tab must not be empty.")
+    if args.no_state_file and args.state_file is not None:
+        raise ValueError("Cannot pass both --state-file and --no-state-file.")
 
     doc_id, url_tab = extract_doc_and_tab(args.doc)
     effective_tab = args.tab.strip() if args.tab is not None else url_tab
     tab_id_only = args.tab is None and url_tab is not None
-
-    def _resolve_identity(acct: str) -> dict[str, Any]:
-        with GoogleDocsClient(account=acct) as c:
-            return c.drive_user_identity()
-
-    ignored = resolve_ignored_accounts(
-        args.ignore_accounts,
-        config_path=args.ignore_accounts_file,
-        resolve_identity=_resolve_identity,
-    )
 
     def _probe_version() -> dict[str, Any]:
         with GoogleDocsClient(account=args.account) as c:
@@ -235,6 +233,32 @@ def _run_watch_human_edits(args: argparse.Namespace) -> int:
     def _read_raw_doc() -> dict[str, Any]:
         with GoogleDocsClient(account=args.account) as c:
             return c.get_raw_doc(doc_id, include_comments=True, suggestions_view_mode="SUGGESTIONS_INLINE")
+
+    if args.print_state:
+        meta = _probe_version()
+        comments = _list_comments(None)
+        raw_doc = _read_raw_doc()
+        snap = parse_doc_snapshot(raw_doc, comments=comments, tab_id=effective_tab, tab_id_only=tab_id_only)
+        _print_json(build_state_snapshot(meta=meta, snapshot=snap, comments=comments), compact=True)
+        return 0
+
+    def _resolve_identity(acct: str) -> dict[str, Any]:
+        with GoogleDocsClient(account=acct) as c:
+            return c.get_drive_user_identity()
+
+    ignored = resolve_ignored_accounts(
+        args.ignore_accounts,
+        config_path=args.ignore_accounts_file,
+        resolve_identity=_resolve_identity,
+    )
+
+    effective_state_file: Path | None
+    if args.no_state_file:
+        effective_state_file = None
+    elif args.state_file is not None:
+        effective_state_file = args.state_file
+    else:
+        effective_state_file = default_state_file_path(doc_id)
 
     try:
         return watch_human_edits(
@@ -250,7 +274,9 @@ def _run_watch_human_edits(args: argparse.Namespace) -> int:
             include_unsettled=args.include_unsettled,
             tab_id=effective_tab,
             tab_id_only=tab_id_only,
+            state_file=effective_state_file,
             out=sys.stdout,
+            err=sys.stderr,
         )
     except KeyboardInterrupt:
         return 130
@@ -388,15 +414,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit 1 after this many failed reads in a row (default: 5).",
     )
 
-    # watch-human-edits
+    # human-edits-watch
     wh = sub.add_parser(
-        "watch-human-edits",
+        "human-edits-watch",
         help="Monitor a Google Doc for human answers, comments, replies, suggestions, and prose edits (one JSON line per event).",
         description=(
             "Poll lightweight Drive version metadata + comments delta without spending model tokens, "
             "print nothing when quiet, and emit one JSON line per settled human event "
             "(kind: answer, comment, reply, suggestion, or text). "
-            "Exit 0 after emitting with --once, 1 after read failure(s), 2 on invalid arguments, 130 on Ctrl-C."
+            "Exit 0 after emitting with --once or --print-state, 1 after read failure(s), 2 on invalid arguments, 130 on Ctrl-C."
         ),
     )
     wh.add_argument("doc", help="Document ID or URL.")
@@ -405,9 +431,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--ignore-accounts",
         action="append",
         help=(
-            "Comma-separated or repeated agent accounts to ignore (local nn-gdocs account names, "
-            "emails, display names, or users/<id>). Defaults to ~/.config/nedsnodes/watch-human-edits.json "
-            "if present, else all locally configured nn-gdocs accounts."
+            "Comma-separated or repeated agent accounts to ignore (configured local nn-gdocs account names, "
+            "emails, users/<id>, or name:<display name>). Unknown bare account names are refused. "
+            "Defaults to ~/.config/nedsnodes/human-edits-watch.json if present, else all locally configured nn-gdocs accounts."
         ),
     )
     wh.add_argument(
@@ -415,12 +441,25 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional JSON config file listing ignore_accounts / ignore_emails / ignore_display_names.",
     )
+    wh.add_argument(
+        "--state-file",
+        type=Path,
+        help=(
+            "JSON state file persisting emitted answers and tracked comments across --once, --max-errors, "
+            "and restarts (default: ~/.local/state/nn-gdocs/human-edits-watch/<doc_id>.json)."
+        ),
+    )
+    wh.add_argument(
+        "--no-state-file",
+        action="store_true",
+        help="Disable state-file persistence (start fresh from the live doc on every launch).",
+    )
     wh.add_argument("--interval", type=float, default=10.0, help="Seconds between lightweight probes (default: 10).")
     wh.add_argument(
         "--quiet-seconds",
         type=float,
         default=60.0,
-        help="Seconds of quiet after a human version bump before reading SUGGESTIONS_INLINE and diffing (default: 60).",
+        help="Seconds of quiet after a human edit before flushing non-answer prose/suggestions or unsettled answers (default: 60).",
     )
     wh.add_argument(
         "--settle-seconds",
@@ -435,6 +474,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit 1 with a JSON error line after this many consecutive probe/read failures (default: 10).",
     )
     wh.add_argument("--once", action="store_true", help="Exit 0 after the first poll tick that emits event(s).")
+    wh.add_argument(
+        "--print-state",
+        action="store_true",
+        help="Print one compact JSON line with current parsed answers and hashes, then exit 0 immediately.",
+    )
     wh.add_argument(
         "--include-unsettled",
         action="store_true",
@@ -753,8 +797,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "watch":
         return _run_watch(args)
-    if args.command == "watch-human-edits":
-        return _run_watch_human_edits(args)
+    if args.command == "human-edits-watch":
+        return _run_human_edits_watch(args)
     if args.command == "entry-post":
         return _run_entry_post(args)
 
@@ -895,7 +939,7 @@ def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     # Let argparse SystemExit (--help -> 0, usage errors -> 2 with empty stdout) pass through.
     args = parser.parse_args(argv)
-    compact = args.command == "entry-post"
+    compact = args.command in {"entry-post", "human-edits-watch"}
     try:
         return _dispatch(args, parser)
     except (TargetNotFoundError, ApiNotFoundError) as exc:

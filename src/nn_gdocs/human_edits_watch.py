@@ -4,23 +4,26 @@ Uses lightweight Drive API metadata probes (``files.get(fields="version,...")`` 
 ``comments.list?startModifiedTime=...``) so long-running watchers under harnesses like
 Claude Code's ``Monitor`` spend zero model tokens and print nothing when quiet.
 
-Only after a non-agent account modifies the doc and the doc is quiet for
-``quiet_seconds`` does it read ``SUGGESTIONS_INLINE``, hash text, suggestions, and
-comments separately, and diff against the previous snapshot. Comments and replies emit
-immediately (settled at once); ``Answer:`` edits follow Ned's settled rule: an answer
-settles only once a later ``Answer:`` line below it is typed/edited by the human, or the
-doc has been quiet for ``settle_seconds``.
+On every Drive version change the watcher reads ``SUGGESTIONS_INLINE`` so each
+``Answer:`` line gets its own change timestamp and concurrent human+agent edits are
+never silently swallowed. Comments and replies emit immediately (settled at once);
+``Answer:`` edits follow Ned's settled rule: an answer settles once a later
+``Answer:`` line below it changes strictly after this answer stopped changing, or the
+doc has been quiet for ``settle_seconds``. Non-answer prose and suggestions flush after
+``quiet_seconds`` of quiet.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -30,13 +33,14 @@ import httpx
 from nn_gdocs.agent_oauth_tokens import list_accounts
 from nn_gdocs.doc_text_index import render_document_markdown, select_tab
 
-DEFAULT_IGNORE_CONFIG_PATH = Path.home() / ".config" / "nedsnodes" / "watch-human-edits.json"
+DEFAULT_IGNORE_CONFIG_PATH = Path.home() / ".config" / "nedsnodes" / "human-edits-watch.json"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "nn-gdocs" / "human-edits-watch"
 
 READ_ERRORS = (RuntimeError, OSError, ValueError, TypeError, httpx.HTTPError)
 
 _ITEM_TITLE_PREFIX_RE = re.compile(r"^(?:Task|Question|Suggestion)\s*:", re.IGNORECASE)
 _ALL_YES_PREFIX_RE = re.compile(r"^(?:All yes\s*:|To accept every recommendation below)", re.IGNORECASE)
-_ANSWER_LINE_RE = re.compile(r"^Answer\s*:(.*)$", re.IGNORECASE)
+_ANSWER_LINE_RE = re.compile(r"^Answer\s*:(.*)$", re.IGNORECASE | re.DOTALL)
 _HEADING_STYLES = frozenset({"TITLE", "HEADING_1", "HEADING_2", "HEADING_3", "HEADING_4", "HEADING_5", "HEADING_6"})
 
 
@@ -79,6 +83,7 @@ class AnswerEntry:
     index: int
     item_title: str | None
     text: str
+    body_sha: str = ""
 
 
 @dataclass
@@ -127,6 +132,12 @@ class _TrackedComment:
     replies: dict[str, tuple[str, str | None]] = field(default_factory=dict)  # reply_id -> (content, action)
 
 
+def default_state_file_path(doc_id: str) -> Path:
+    """Return the default state-file path for a Google Doc ID."""
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", doc_id)
+    return DEFAULT_STATE_DIR / f"{safe_id}.json"
+
+
 def resolve_ignored_accounts(
     raw_specs: list[str] | None = None,
     *,
@@ -138,8 +149,10 @@ def resolve_ignored_accounts(
     """Resolve ``--ignore-accounts`` specs + optional config into normalized ``IgnoredAccounts``.
 
     Accepts local ``nn-gdocs`` account names (e.g. ``agy``, ``claude``, ``codex``), email
-    addresses, ``users/<id>`` IDs, or display names. When neither ``raw_specs`` nor a
-    config file provides entries, defaults to all locally configured ``nn-gdocs`` accounts.
+    addresses, ``users/<id>`` IDs, or explicit ``name:<Display Name>`` specs. Unknown bare
+    account names raise ``ValueError`` so typos are never silently treated as display names.
+    When neither ``raw_specs`` nor a config file provides entries, defaults to all locally
+    configured ``nn-gdocs`` accounts.
     """
     emails: set[str] = set()
     display_names: set[str] = set()
@@ -188,20 +201,29 @@ def resolve_ignored_accounts(
             emails.add(low)
         elif low.startswith("users/"):
             user_ids.add(low)
-        elif tok in known_accounts and resolve_identity is not None:
-            ident = resolve_identity(tok)
-            if isinstance(ident, dict):
-                em = ident.get("email") or ident.get("emailAddress")
-                if isinstance(em, str) and em.strip():
-                    emails.add(em.strip().lower())
-                dn = ident.get("display_name") or ident.get("displayName")
-                if isinstance(dn, str) and dn.strip():
-                    display_names.add(dn.strip().lower())
-                pid = ident.get("permission_id") or ident.get("permissionId")
-                if isinstance(pid, str) and pid.strip():
-                    permission_ids.add(pid.strip().lower())
+        elif low.startswith("name:"):
+            dn_val = tok[5:].strip().lower()
+            if not dn_val:
+                raise ValueError("Empty display name in --ignore-accounts 'name:' entry.")
+            display_names.add(dn_val)
+        elif tok in known_accounts:
+            if resolve_identity is not None:
+                ident = resolve_identity(tok)
+                if isinstance(ident, dict):
+                    em = ident.get("email") or ident.get("emailAddress")
+                    if isinstance(em, str) and em.strip():
+                        emails.add(em.strip().lower())
+                    dn = ident.get("display_name") or ident.get("displayName")
+                    if isinstance(dn, str) and dn.strip():
+                        display_names.add(dn.strip().lower())
+                    pid = ident.get("permission_id") or ident.get("permissionId")
+                    if isinstance(pid, str) and pid.strip():
+                        permission_ids.add(pid.strip().lower())
         else:
-            display_names.add(low)
+            known_list = ", ".join(sorted(known_accounts)) or "(none)"
+            raise ValueError(
+                f"Unknown --ignore-accounts entry {tok!r}: not a configured local account ({known_list}), email, users/<id>, or name:<display name>."
+            )
 
     return IgnoredAccounts(
         emails=frozenset(emails),
@@ -235,6 +257,15 @@ def _author_label(author: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _version_delta(prev_version: str | None, curr_version: str | None) -> int | None:
+    if prev_version is None or curr_version is None:
+        return None
+    try:
+        return int(curr_version) - int(prev_version)
+    except ValueError:
+        return None
+
+
 def _paragraph_accepted_text_and_bold(paragraph: dict[str, Any]) -> tuple[str, bool, bool]:
     """Return ``(accepted_text, is_all_bold, has_hr)`` for a Docs API paragraph."""
     elements = paragraph.get("elements") or []
@@ -253,6 +284,8 @@ def _paragraph_accepted_text_and_bold(paragraph: dict[str, Any]) -> tuple[str, b
         txt = tr.get("content", "")
         if not txt:
             continue
+        # Convert Google Docs Shift+Enter vertical tabs to newlines inside the same paragraph.
+        txt = txt.replace("\u000b", "\n")
         parts.append(txt)
         if txt.strip():
             has_non_ws = True
@@ -292,7 +325,13 @@ def parse_doc_snapshot(
     tab_id: str | None = None,
     tab_id_only: bool = False,
 ) -> DocSnapshot:
-    """Build a structured ``DocSnapshot`` with separate text, suggestions, and comments hashes."""
+    """Build a structured ``DocSnapshot`` with separate text, suggestions, and comments hashes.
+
+    An ``Answer:`` entry is strictly the accepted text on its ``Answer:`` paragraph (including
+    any Shift+Enter soft line breaks inside that same paragraph). Separate paragraphs below an
+    ``Answer:`` line are never joined to the answer, so agent notes or footers added after an
+    item can never contaminate a human answer.
+    """
     doc_tab, _ = select_tab(raw_doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
 
@@ -303,14 +342,15 @@ def parse_doc_snapshot(
 
     current_item_title: str | None = None
     current_item_lines: list[str] = []
+    current_item_body_lines: list[str] = []
     title_counts: dict[str, int] = {}
-    in_answer_idx: int | None = None
 
     def _flush_item() -> None:
-        nonlocal current_item_lines
+        nonlocal current_item_lines, current_item_body_lines
         if current_item_title is not None and current_item_lines:
             item_blocks.append((current_item_title, "\n".join(current_item_lines)))
         current_item_lines = []
+        current_item_body_lines = []
 
     for el in body_content:
         if "paragraph" in el:
@@ -324,7 +364,6 @@ def parse_doc_snapshot(
             if has_hr or style in _HEADING_STYLES:
                 _flush_item()
                 current_item_title = None
-                in_answer_idx = None
                 if stripped:
                     non_answer_lines.append(stripped)
                 continue
@@ -336,7 +375,7 @@ def parse_doc_snapshot(
                 _flush_item()
                 current_item_title = stripped
                 current_item_lines = [stripped]
-                in_answer_idx = None
+                current_item_body_lines = []
                 non_answer_lines.append(stripped)
                 continue
 
@@ -344,7 +383,7 @@ def parse_doc_snapshot(
                 _flush_item()
                 current_item_title = "All yes"
                 current_item_lines = [stripped]
-                in_answer_idx = None
+                current_item_body_lines = [stripped]
                 non_answer_lines.append(stripped)
                 continue
 
@@ -355,17 +394,8 @@ def parse_doc_snapshot(
                 occ = title_counts.get(base_title, 0) + 1
                 title_counts[base_title] = occ
                 key = base_title if occ == 1 else f"{base_title}#{occ}"
-                answers.append(AnswerEntry(key=key, index=len(answers), item_title=current_item_title, text=ans_text))
-                in_answer_idx = len(answers) - 1
-                if current_item_title is not None:
-                    current_item_lines.append(stripped)
-                continue
-
-            if in_answer_idx is not None:
-                # Continuation line typed right below an Answer: line before the next item/heading.
-                prev = answers[in_answer_idx]
-                joined = f"{prev.text}\n{stripped}" if prev.text else stripped
-                answers[in_answer_idx] = AnswerEntry(key=prev.key, index=prev.index, item_title=prev.item_title, text=joined)
+                body_sha = _sha256_canonical(current_item_body_lines) if current_item_body_lines else ""
+                answers.append(AnswerEntry(key=key, index=len(answers), item_title=current_item_title, text=ans_text, body_sha=body_sha))
                 if current_item_title is not None:
                     current_item_lines.append(stripped)
                 continue
@@ -373,8 +403,8 @@ def parse_doc_snapshot(
             non_answer_lines.append(stripped)
             if current_item_title is not None:
                 current_item_lines.append(stripped)
+                current_item_body_lines.append(stripped)
         elif "table" in el:
-            in_answer_idx = None
             for row in el["table"].get("tableRows", []):
                 cells: list[str] = []
                 for cell in row.get("tableCells", []):
@@ -391,6 +421,7 @@ def parse_doc_snapshot(
                     non_answer_lines.append(row_str)
                     if current_item_title is not None:
                         current_item_lines.append(row_str)
+                        current_item_body_lines.append(row_str)
 
     _flush_item()
 
@@ -444,6 +475,74 @@ def parse_doc_snapshot(
     )
 
 
+def build_state_snapshot(
+    *,
+    meta: dict[str, Any],
+    snapshot: DocSnapshot,
+    comments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return a compact JSON-serializable state summary for ``--print-state``."""
+    return {
+        "kind": "state",
+        "output_state": "ok",
+        "document_id": str(meta.get("document_id") or snapshot.document_id),
+        "version": meta.get("version"),
+        "modified_time": meta.get("modified_time"),
+        "last_modifying_user": meta.get("last_modifying_user"),
+        "text_sha": snapshot.text_sha,
+        "suggestions_sha": snapshot.suggestions_sha,
+        "comments_sha": snapshot.comments_sha,
+        "answers": [
+            {
+                "index": a.index,
+                "key": a.key,
+                "item_title": a.item_title,
+                "text": a.text,
+            }
+            for a in snapshot.answers
+        ],
+        "suggestions_count": len(snapshot.suggestions_by_id),
+        "comments_count": len([c for c in comments if isinstance(c, dict) and not c.get("deleted")]),
+        "timestamp_utc": _utc_now_iso(),
+    }
+
+
+def _reconcile_title_renames(
+    prev_body_shas: dict[str, str],
+    curr_answers: list[AnswerEntry],
+    emitted_answers: dict[str, str],
+    pending_answers: dict[str, PendingAnswer],
+    recent_human_answer_activity: dict[str, float],
+) -> None:
+    """Transfer answer state when an item's title changes while its body stays identical."""
+    curr_keys = {a.key for a in curr_answers}
+    gone_keys = [k for k in prev_body_shas if k not in curr_keys and prev_body_shas[k]]
+    new_entries = [a for a in curr_answers if a.key not in prev_body_shas and a.body_sha]
+    if not gone_keys or not new_entries:
+        return
+
+    gone_sha_counts = Counter(prev_body_shas[k] for k in gone_keys)
+    new_sha_counts = Counter(a.body_sha for a in new_entries)
+    gone_by_sha = {prev_body_shas[k]: k for k in gone_keys if gone_sha_counts[prev_body_shas[k]] == 1}
+
+    for entry in new_entries:
+        if new_sha_counts[entry.body_sha] != 1:
+            continue
+        old_key = gone_by_sha.get(entry.body_sha)
+        if old_key is None or old_key == entry.key:
+            continue
+        if old_key in emitted_answers and entry.key not in emitted_answers:
+            emitted_answers[entry.key] = emitted_answers.pop(old_key)
+        if old_key in pending_answers and entry.key not in pending_answers:
+            p = pending_answers.pop(old_key)
+            p.key = entry.key
+            p.item_title = entry.item_title
+            p.index = entry.index
+            pending_answers[entry.key] = p
+        if old_key in recent_human_answer_activity and entry.key not in recent_human_answer_activity:
+            recent_human_answer_activity[entry.key] = recent_human_answer_activity.pop(old_key)
+
+
 def _match_comment_quote(snapshot: DocSnapshot, quote: str) -> tuple[str | None, bool]:
     """Return ``(item_title, orphaned)`` for a comment's quoted anchor text."""
     q = quote.strip()
@@ -458,16 +557,42 @@ def _match_comment_quote(snapshot: DocSnapshot, quote: str) -> tuple[str | None,
 
 
 def _diff_non_answer_lines(prev_lines: list[str], curr_lines: list[str]) -> list[str]:
-    prev_set = set(prev_lines)
-    curr_set = set(curr_lines)
+    prev_counts = Counter(prev_lines)
+    curr_counts = Counter(curr_lines)
     changed: list[str] = []
+    seen_added: Counter[str] = Counter()
     for ln in curr_lines:
-        if ln not in prev_set:
+        extra = curr_counts[ln] - prev_counts[ln]
+        if extra > 0 and seen_added[ln] < extra:
             changed.append(f"+ {ln}")
+            seen_added[ln] += 1
+    seen_removed: Counter[str] = Counter()
     for ln in prev_lines:
-        if ln not in curr_set:
+        missing = prev_counts[ln] - curr_counts[ln]
+        if missing > 0 and seen_removed[ln] < missing:
             changed.append(f"- {ln}")
+            seen_removed[ln] += 1
     return changed[:20]
+
+
+def _apply_agent_line_delta(base_lines: list[str], prev_lines: list[str], curr_lines: list[str]) -> list[str]:
+    """Apply an agent's line additions/removals onto ``base_lines`` without disturbing pending human lines."""
+    prev_counts = Counter(prev_lines)
+    curr_counts = Counter(curr_lines)
+    to_remove = prev_counts - curr_counts
+    to_add = curr_counts - prev_counts
+
+    updated: list[str] = []
+    for ln in base_lines:
+        if to_remove[ln] > 0:
+            to_remove[ln] -= 1
+            continue
+        updated.append(ln)
+    for ln in curr_lines:
+        if to_add[ln] > 0:
+            updated.append(ln)
+            to_add[ln] -= 1
+    return updated
 
 
 def _seed_tracked_comments(comments: list[dict[str, Any]]) -> tuple[dict[str, _TrackedComment], str | None]:
@@ -505,6 +630,55 @@ def _seed_tracked_comments(comments: list[dict[str, Any]]) -> tuple[dict[str, _T
     return tracked, max_mod
 
 
+def _load_watch_state(state_file: Path, doc_id: str) -> dict[str, Any] | None:
+    if not state_file.exists():
+        return None
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("document_id") != doc_id:
+        return None
+    return raw
+
+
+def _save_watch_state(
+    state_file: Path | None,
+    *,
+    doc_id: str,
+    emitted_answers: dict[str, str],
+    answer_body_shas: dict[str, str],
+    tracked_comments: dict[str, _TrackedComment],
+    comment_watermark: str,
+    emitted_baseline: DocSnapshot,
+) -> None:
+    if state_file is None:
+        return
+    payload = {
+        "version": 1,
+        "document_id": doc_id,
+        "emitted_answers": dict(emitted_answers),
+        "answer_body_shas": dict(answer_body_shas),
+        "comment_watermark": comment_watermark,
+        "tracked_comments": {
+            cid: {
+                "content": tc.content,
+                "resolved": tc.resolved,
+                "quote": tc.quote,
+                "modified_time": tc.modified_time,
+                "replies": {rid: [r_content, r_action] for rid, (r_content, r_action) in tc.replies.items()},
+            }
+            for cid, tc in tracked_comments.items()
+        },
+        "non_answer_lines": list(emitted_baseline.non_answer_lines),
+        "suggestions_by_id": {sid: {"deleted_text": s.deleted_text, "inserted_text": s.inserted_text} for sid, s in emitted_baseline.suggestions_by_id.items()},
+    }
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_file.with_suffix(state_file.suffix + f".tmp.{os.getpid()}")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_path, state_file)
+
+
 def watch_human_edits(
     *,
     probe_version: Callable[[], dict[str, Any]],
@@ -519,15 +693,18 @@ def watch_human_edits(
     include_unsettled: bool = False,
     tab_id: str | None = None,
     tab_id_only: bool = False,
+    state_file: Path | None = None,
     out: TextIO = sys.stdout,
+    err: TextIO = sys.stderr,
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.monotonic,
 ) -> int:
     """Poll a Google Doc for human edits, answers, suggestions, and comments.
 
-    Emits one JSON line per event to ``out`` and prints nothing when quiet.
+    Emits one JSON line per event to ``out`` and prints nothing to ``out`` when quiet.
+    Logs transient and fatal error summaries (prefixed with ``nn-gdocs: ``) to ``err``.
     Returns ``0`` when ``once=True`` after emitting events, or ``1`` with one JSON error
-    line on stdout when the first read fails or ``max_errors`` consecutive probes fail.
+    line on stdout when the first read fails or ``max_errors`` consecutive ticks fail.
     """
     if interval <= 0:
         raise ValueError("interval must be > 0.")
@@ -541,89 +718,139 @@ def watch_human_edits(
     def _emit(event: dict[str, Any]) -> None:
         print(json.dumps(event, ensure_ascii=False), file=out, flush=True)
 
+    def _log_err(msg: str) -> None:
+        print(f"nn-gdocs: {_one_line(msg)}", file=err, flush=True)
+
     # 1. Baseline read (fail immediately on startup error so a bad doc/account never looks quiet).
     try:
         init_meta = probe_version()
         init_comments = list_comments(None)
         init_raw = read_raw_doc()
-        baseline = parse_doc_snapshot(init_raw, comments=init_comments, tab_id=tab_id, tab_id_only=tab_id_only)
+        init_snapshot = parse_doc_snapshot(init_raw, comments=init_comments, tab_id=tab_id, tab_id_only=tab_id_only)
     except READ_ERRORS as exc:
-        _emit({"kind": "error", "output_state": "error", "reasons": [f"first read failed: {_one_line(exc)}"]})
+        msg = f"first read failed: {_one_line(exc)}"
+        _log_err(f"human-edits-watch {msg}")
+        _emit({"kind": "error", "output_state": "error", "reasons": [msg]})
         return 1
 
-    doc_id = str(init_meta.get("document_id") or baseline.document_id)
+    doc_id = str(init_meta.get("document_id") or init_snapshot.document_id)
     last_version = init_meta.get("version")
-    tracked_comments, max_comment_mod = _seed_tracked_comments(init_comments)
-    comment_watermark = max_comment_mod or _utc_now_iso()
     all_known_comments: dict[str, dict[str, Any]] = {str(c["id"]): c for c in init_comments if isinstance(c, dict) and c.get("id") and not c.get("deleted")}
 
-    emitted_answers: dict[str, str] = {a.key: a.text for a in baseline.answers if a.text}
+    last_read = init_snapshot
+    emitted_baseline = init_snapshot
+    answer_body_shas: dict[str, str] = {a.key: a.body_sha for a in init_snapshot.answers}
     pending_answers: dict[str, PendingAnswer] = {}
     recent_human_answer_activity: dict[str, float] = {}
-
-    human_dirty = False
+    prose_dirty = False
     last_human_change_at: float | None = None
     last_human_author: str | None = None
-    consecutive_errors = 0
+    emitted_on_startup = False
 
-    while True:
-        sleep(interval)
-        tick_now = now()
-        emitted_this_tick = False
+    def _process_comments(delta_comments: list[dict[str, Any]], snapshot_for_anchor: DocSnapshot) -> bool:
+        nonlocal comment_watermark
+        emitted_any = False
+        if not delta_comments:
+            return False
+        for cm in delta_comments:
+            if not isinstance(cm, dict) or cm.get("deleted"):
+                continue
+            cid = str(cm.get("id") or "")
+            if not cid:
+                continue
+            all_known_comments[cid] = cm
+        comments_sha = compute_comments_sha(list(all_known_comments.values()))
 
-        try:
-            meta = probe_version()
-            delta_comments = list_comments(comment_watermark)
-        except READ_ERRORS as exc:
-            consecutive_errors += 1
-            if consecutive_errors >= max_errors:
-                _emit(
-                    {
-                        "kind": "error",
-                        "output_state": "error",
-                        "reasons": [f"{consecutive_errors} polls in a row failed; stopping. Last error: {_one_line(exc)}"],
-                    }
+        for cm in delta_comments:
+            if not isinstance(cm, dict) or cm.get("deleted"):
+                continue
+            cid = str(cm.get("id") or "")
+            if not cid:
+                continue
+            mod = str(cm.get("modifiedTime") or "")
+            if mod and mod > comment_watermark:
+                comment_watermark = mod
+            quote = str((cm.get("quotedFileContent") or {}).get("value") or "")
+            content = str(cm.get("content") or "")
+            resolved = bool(cm.get("resolved"))
+            author = cm.get("author") if isinstance(cm.get("author"), dict) else {}
+            item_title, orphaned = _match_comment_quote(snapshot_for_anchor, quote)
+
+            prev_cm = tracked_comments.get(cid)
+            if prev_cm is None:
+                replies_map: dict[str, tuple[str, str | None]] = {}
+                if not ignored_accounts.matches(author):
+                    _emit(
+                        {
+                            "kind": "comment",
+                            "document_id": doc_id,
+                            "settled": True,
+                            "comment_id": cid,
+                            "author": _author_label(author),
+                            "quote": quote,
+                            "text": content,
+                            "resolved": resolved,
+                            "item_title": item_title,
+                            "orphaned": orphaned,
+                            "comments_sha": comments_sha,
+                            "modified_time": mod,
+                            "timestamp_utc": _utc_now_iso(),
+                        }
+                    )
+                    emitted_any = True
+                for rp in cm.get("replies") or []:
+                    if not isinstance(rp, dict) or rp.get("deleted"):
+                        continue
+                    rid = str(rp.get("id") or "")
+                    if not rid:
+                        continue
+                    rmod = str(rp.get("modifiedTime") or "")
+                    if rmod and rmod > comment_watermark:
+                        comment_watermark = rmod
+                    r_content = str(rp.get("content") or "")
+                    r_action = rp.get("action")
+                    r_author = rp.get("author") if isinstance(rp.get("author"), dict) else {}
+                    replies_map[rid] = (r_content, r_action)
+                    if not ignored_accounts.matches(r_author):
+                        _emit(
+                            {
+                                "kind": "reply",
+                                "document_id": doc_id,
+                                "settled": True,
+                                "comment_id": cid,
+                                "reply_id": rid,
+                                "author": _author_label(r_author),
+                                "quote": quote,
+                                "text": r_content,
+                                "action": r_action,
+                                "item_title": item_title,
+                                "orphaned": orphaned,
+                                "comments_sha": comments_sha,
+                                "modified_time": rmod or mod,
+                                "timestamp_utc": _utc_now_iso(),
+                            }
+                        )
+                        emitted_any = True
+                tracked_comments[cid] = _TrackedComment(
+                    comment_id=cid,
+                    content=content,
+                    resolved=resolved,
+                    quote=quote,
+                    modified_time=mod,
+                    replies=replies_map,
                 )
-                return 1
-            continue
-
-        consecutive_errors = 0
-
-        # 2. Comments and replies settle immediately when submitted by a non-agent account.
-        if delta_comments:
-            for cm in delta_comments:
-                if not isinstance(cm, dict) or cm.get("deleted"):
-                    continue
-                cid = str(cm.get("id") or "")
-                if not cid:
-                    continue
-                all_known_comments[cid] = cm
-            comments_sha = compute_comments_sha(list(all_known_comments.values()))
-
-            for cm in delta_comments:
-                if not isinstance(cm, dict) or cm.get("deleted"):
-                    continue
-                cid = str(cm.get("id") or "")
-                if not cid:
-                    continue
-                mod = str(cm.get("modifiedTime") or "")
-                if mod and mod > comment_watermark:
-                    comment_watermark = mod
-                quote = str((cm.get("quotedFileContent") or {}).get("value") or "")
-                content = str(cm.get("content") or "")
-                resolved = bool(cm.get("resolved"))
-                author = cm.get("author") if isinstance(cm.get("author"), dict) else {}
-                item_title, orphaned = _match_comment_quote(baseline, quote)
-
-                prev_cm = tracked_comments.get(cid)
-                if prev_cm is None:
-                    replies_map: dict[str, tuple[str, str | None]] = {}
-                    if not ignored_accounts.matches(author):
+            else:
+                if (content != prev_cm.content or resolved != prev_cm.resolved) and not ignored_accounts.matches(author):
+                    new_replies_exist = any(
+                        isinstance(rp, dict) and not rp.get("deleted") and str(rp.get("id") or "") not in prev_cm.replies for rp in (cm.get("replies") or [])
+                    )
+                    if content != prev_cm.content or not new_replies_exist:
                         _emit(
                             {
                                 "kind": "comment",
                                 "document_id": doc_id,
                                 "settled": True,
+                                "updated": True,
                                 "comment_id": cid,
                                 "author": _author_label(author),
                                 "quote": quote,
@@ -636,26 +863,34 @@ def watch_human_edits(
                                 "timestamp_utc": _utc_now_iso(),
                             }
                         )
-                        emitted_this_tick = True
-                    for rp in cm.get("replies") or []:
-                        if not isinstance(rp, dict) or rp.get("deleted"):
-                            continue
-                        rid = str(rp.get("id") or "")
-                        if not rid:
-                            continue
-                        rmod = str(rp.get("modifiedTime") or "")
-                        if rmod and rmod > comment_watermark:
-                            comment_watermark = rmod
-                        r_content = str(rp.get("content") or "")
-                        r_action = rp.get("action")
-                        r_author = rp.get("author") if isinstance(rp.get("author"), dict) else {}
-                        replies_map[rid] = (r_content, r_action)
+                        emitted_any = True
+                prev_cm.content = content
+                prev_cm.resolved = resolved
+                prev_cm.quote = quote
+                prev_cm.modified_time = mod
+
+                for rp in cm.get("replies") or []:
+                    if not isinstance(rp, dict) or rp.get("deleted"):
+                        continue
+                    rid = str(rp.get("id") or "")
+                    if not rid:
+                        continue
+                    rmod = str(rp.get("modifiedTime") or "")
+                    if rmod and rmod > comment_watermark:
+                        comment_watermark = rmod
+                    r_content = str(rp.get("content") or "")
+                    r_action = rp.get("action")
+                    r_author = rp.get("author") if isinstance(rp.get("author"), dict) else {}
+                    prev_rp = prev_cm.replies.get(rid)
+                    if prev_rp != (r_content, r_action):
+                        prev_cm.replies[rid] = (r_content, r_action)
                         if not ignored_accounts.matches(r_author):
                             _emit(
                                 {
                                     "kind": "reply",
                                     "document_id": doc_id,
                                     "settled": True,
+                                    "updated": prev_rp is not None,
                                     "comment_id": cid,
                                     "reply_id": rid,
                                     "author": _author_label(r_author),
@@ -669,127 +904,160 @@ def watch_human_edits(
                                     "timestamp_utc": _utc_now_iso(),
                                 }
                             )
-                            emitted_this_tick = True
-                    tracked_comments[cid] = _TrackedComment(
-                        comment_id=cid,
-                        content=content,
-                        resolved=resolved,
-                        quote=quote,
-                        modified_time=mod,
-                        replies=replies_map,
-                    )
+                            emitted_any = True
+        return emitted_any
+
+    saved = _load_watch_state(state_file, doc_id) if state_file is not None else None
+    if saved is not None:
+        startup_now = now()
+        emitted_answers = {str(k): str(v) for k, v in (saved.get("emitted_answers") or {}).items()}
+        saved_body_shas = {str(k): str(v) for k, v in (saved.get("answer_body_shas") or {}).items()}
+        _reconcile_title_renames(saved_body_shas, init_snapshot.answers, emitted_answers, pending_answers, recent_human_answer_activity)
+
+        tracked_comments = {}
+        for cid, raw_tc in (saved.get("tracked_comments") or {}).items():
+            if not isinstance(raw_tc, dict):
+                continue
+            replies_raw = raw_tc.get("replies") or {}
+            replies_map = {str(rid): (str(val[0]), val[1]) for rid, val in replies_raw.items() if isinstance(val, list) and len(val) >= 2}
+            tracked_comments[str(cid)] = _TrackedComment(
+                comment_id=str(cid),
+                content=str(raw_tc.get("content") or ""),
+                resolved=bool(raw_tc.get("resolved")),
+                quote=str(raw_tc.get("quote") or ""),
+                modified_time=str(raw_tc.get("modified_time") or ""),
+                replies=replies_map,
+            )
+        comment_watermark = str(saved.get("comment_watermark") or _utc_now_iso())
+
+        # Restore persisted prose/suggestions baseline so changes made while down are detected.
+        saved_lines = saved.get("non_answer_lines")
+        saved_sugs = saved.get("suggestions_by_id")
+        if isinstance(saved_lines, list) and isinstance(saved_sugs, dict):
+            restored_sugs = {
+                str(sid): SuggestionSnapshot(
+                    suggestion_id=str(sid),
+                    deleted_text=str(v.get("deleted_text") or ""),
+                    inserted_text=str(v.get("inserted_text") or ""),
+                    author={},
+                )
+                for sid, v in saved_sugs.items()
+                if isinstance(v, dict)
+            }
+            emitted_baseline = replace(
+                init_snapshot,
+                non_answer_lines=[str(x) for x in saved_lines],
+                non_answer_text_sha=_sha256_canonical([str(x) for x in saved_lines]),
+                suggestions_by_id=restored_sugs,
+                suggestions_sha=_sha256_canonical(
+                    [{"id": sid, "deleted": s.deleted_text, "inserted": s.inserted_text} for sid, s in sorted(restored_sugs.items())]
+                ),
+            )
+            if init_snapshot.non_answer_text_sha != emitted_baseline.non_answer_text_sha or init_snapshot.suggestions_sha != emitted_baseline.suggestions_sha:
+                if not ignored_accounts.matches(init_meta.get("last_modifying_user")):
+                    prose_dirty = True
+                    last_human_change_at = startup_now
+                    last_human_author = _author_label(init_meta.get("last_modifying_user"))
                 else:
-                    # Existing comment: check for head edit/resolve and new/edited replies.
-                    if (content != prev_cm.content or resolved != prev_cm.resolved) and not ignored_accounts.matches(author):
-                        # Only emit head-comment update when no new reply explains a resolve action,
-                        # or when content itself changed.
-                        new_replies_exist = any(
-                            isinstance(rp, dict) and not rp.get("deleted") and str(rp.get("id") or "") not in prev_cm.replies
-                            for rp in (cm.get("replies") or [])
-                        )
-                        if content != prev_cm.content or not new_replies_exist:
-                            _emit(
-                                {
-                                    "kind": "comment",
-                                    "document_id": doc_id,
-                                    "settled": True,
-                                    "updated": True,
-                                    "comment_id": cid,
-                                    "author": _author_label(author),
-                                    "quote": quote,
-                                    "text": content,
-                                    "resolved": resolved,
-                                    "item_title": item_title,
-                                    "orphaned": orphaned,
-                                    "comments_sha": comments_sha,
-                                    "modified_time": mod,
-                                    "timestamp_utc": _utc_now_iso(),
-                                }
-                            )
-                            emitted_this_tick = True
-                    prev_cm.content = content
-                    prev_cm.resolved = resolved
-                    prev_cm.quote = quote
-                    prev_cm.modified_time = mod
+                    emitted_baseline = init_snapshot
 
-                    for rp in cm.get("replies") or []:
-                        if not isinstance(rp, dict) or rp.get("deleted"):
-                            continue
-                        rid = str(rp.get("id") or "")
-                        if not rid:
-                            continue
-                        rmod = str(rp.get("modifiedTime") or "")
-                        if rmod and rmod > comment_watermark:
-                            comment_watermark = rmod
-                        r_content = str(rp.get("content") or "")
-                        r_action = rp.get("action")
-                        r_author = rp.get("author") if isinstance(rp.get("author"), dict) else {}
-                        prev_rp = prev_cm.replies.get(rid)
-                        if prev_rp != (r_content, r_action):
-                            prev_cm.replies[rid] = (r_content, r_action)
-                            if not ignored_accounts.matches(r_author):
-                                _emit(
-                                    {
-                                        "kind": "reply",
-                                        "document_id": doc_id,
-                                        "settled": True,
-                                        "updated": prev_rp is not None,
-                                        "comment_id": cid,
-                                        "reply_id": rid,
-                                        "author": _author_label(r_author),
-                                        "quote": quote,
-                                        "text": r_content,
-                                        "action": r_action,
-                                        "item_title": item_title,
-                                        "orphaned": orphaned,
-                                        "comments_sha": comments_sha,
-                                        "modified_time": rmod or mod,
-                                        "timestamp_utc": _utc_now_iso(),
-                                    }
-                                )
-                                emitted_this_tick = True
+        # Reconcile answers present in the live doc against persisted emitted_answers so
+        # answers typed before a restart / --once exit are never silently swallowed.
+        live_keys = {a.key for a in init_snapshot.answers}
+        for stale_key in [k for k in emitted_answers if k not in live_keys]:
+            emitted_answers.pop(stale_key, None)
+        for ans in init_snapshot.answers:
+            if not ans.text:
+                emitted_answers.pop(ans.key, None)
+                continue
+            prev_emitted = emitted_answers.get(ans.key, "")
+            if ans.text != prev_emitted:
+                pending_answers[ans.key] = PendingAnswer(
+                    key=ans.key,
+                    item_title=ans.item_title,
+                    index=ans.index,
+                    text=ans.text,
+                    started_at=startup_now,
+                    last_changed_at=startup_now,
+                    updated=bool(prev_emitted),
+                    previous_answer=prev_emitted or None,
+                )
+                last_human_change_at = startup_now
 
-        # 3. Check Drive file version bump.
+        emitted_on_startup = _process_comments(init_comments, init_snapshot)
+    else:
+        tracked_comments, max_comment_mod = _seed_tracked_comments(init_comments)
+        comment_watermark = max_comment_mod or _utc_now_iso()
+        emitted_answers = {a.key: a.text for a in init_snapshot.answers if a.text}
+
+    _save_watch_state(
+        state_file,
+        doc_id=doc_id,
+        emitted_answers=emitted_answers,
+        answer_body_shas=answer_body_shas,
+        tracked_comments=tracked_comments,
+        comment_watermark=comment_watermark,
+        emitted_baseline=emitted_baseline,
+    )
+    if emitted_on_startup and once:
+        return 0
+
+    consecutive_errors = 0
+
+    def _handle_tick_error(exc: Exception, phase: str) -> int | None:
+        nonlocal consecutive_errors
+        consecutive_errors += 1
+        err_text = _one_line(exc)
+        if consecutive_errors >= max_errors:
+            msg = f"{consecutive_errors} ticks in a row failed ({phase}); stopping. Last error: {err_text}"
+            _log_err(f"human-edits-watch {msg}")
+            _emit({"kind": "error", "output_state": "error", "reasons": [msg]})
+            return 1
+        _log_err(f"human-edits-watch transient error ({consecutive_errors}/{max_errors}, {phase}): {err_text}")
+        return None
+
+    while True:
+        sleep(interval)
+        tick_now = now()
+        emitted_this_tick = False
+        state_changed = False
+
+        try:
+            meta = probe_version()
+            delta_comments = list_comments(comment_watermark)
+        except READ_ERRORS as exc:
+            rc = _handle_tick_error(exc, "probe")
+            if rc is not None:
+                return rc
+            continue
+
+        # 2. Comments and replies settle immediately when submitted by a non-agent account.
+        if delta_comments:
+            if _process_comments(delta_comments, last_read):
+                emitted_this_tick = True
+            state_changed = True
+
+        # 3. Check Drive file version bump. Read on every version change so every Answer:
+        # gets its own change timestamp and no concurrent human+agent edit can be lost.
         curr_version = meta.get("version")
         modifier = meta.get("last_modifying_user") if isinstance(meta.get("last_modifying_user"), dict) else {}
         if curr_version is not None and curr_version != last_version:
-            last_version = curr_version
-            if ignored_accounts.matches(modifier):
-                # Agent edit: if no human edit is in flight, silently advance baseline so
-                # agent additions/deletions never trigger a false diff on the next human edit.
-                if not human_dirty:
-                    try:
-                        agent_raw = read_raw_doc()
-                        baseline = parse_doc_snapshot(
-                            agent_raw,
-                            comments=list(all_known_comments.values()),
-                            tab_id=tab_id,
-                            tab_id_only=tab_id_only,
-                        )
-                        # Sync existing non-empty answers added/removed by the agent without
-                        # discarding any human pending answers still waiting to settle.
-                        active_keys = {a.key for a in baseline.answers}
-                        for dead_key in [k for k in pending_answers if k not in active_keys]:
-                            del pending_answers[dead_key]
-                        for a in baseline.answers:
-                            if a.key in pending_answers:
-                                pending_answers[a.key].index = a.index
-                            elif a.text:
-                                emitted_answers[a.key] = a.text
-                            else:
-                                emitted_answers.pop(a.key, None)
-                    except READ_ERRORS:
-                        # Transient failure refreshing after agent edit; next poll or human edit recovers.
-                        pass
-            else:
-                human_dirty = True
-                last_human_change_at = tick_now
-                last_human_author = _author_label(modifier)
-
-        # 4. After quiet_seconds since the last human edit, fetch SUGGESTIONS_INLINE & diff.
-        if human_dirty and last_human_change_at is not None and (tick_now - last_human_change_at) >= quiet_seconds:
+            delta = _version_delta(last_version, curr_version)
+            candidate_clean_agent = ignored_accounts.matches(modifier) and delta == 1
             try:
                 raw_doc = read_raw_doc()
+                is_clean_agent = False
+                if candidate_clean_agent:
+                    after_meta = probe_version()
+                    after_version = after_meta.get("version")
+                    after_modifier = after_meta.get("last_modifying_user") if isinstance(after_meta.get("last_modifying_user"), dict) else {}
+                    if after_version == curr_version and ignored_accounts.matches(after_modifier):
+                        is_clean_agent = True
+                    else:
+                        if after_version is not None:
+                            curr_version = after_version
+                        if after_modifier:
+                            modifier = after_modifier
                 current = parse_doc_snapshot(
                     raw_doc,
                     comments=list(all_known_comments.values()),
@@ -797,28 +1065,72 @@ def watch_human_edits(
                     tab_id_only=tab_id_only,
                 )
             except READ_ERRORS as exc:
-                consecutive_errors += 1
-                if consecutive_errors >= max_errors:
-                    _emit(
-                        {
-                            "kind": "error",
-                            "output_state": "error",
-                            "reasons": [f"{consecutive_errors} reads in a row failed; stopping. Last error: {_one_line(exc)}"],
-                        }
-                    )
-                    return 1
+                # Do NOT advance last_version on failure; next tick retries cleanly.
+                rc = _handle_tick_error(exc, "read")
+                if rc is not None:
+                    return rc
                 continue
 
-            consecutive_errors = 0
+            _reconcile_title_renames(answer_body_shas, current.answers, emitted_answers, pending_answers, recent_human_answer_activity)
+            prev_read_answers = {a.key: a.text for a in last_read.answers}
 
-            # 4a. Diff Answer lines -> queue into pending_answers (subject to Ned's settled rule).
-            current_keys = {a.key for a in current.answers}
-            for gone_key in [k for k in pending_answers if k not in current_keys]:
-                del pending_answers[gone_key]
+            if is_clean_agent:
+                # Confirmed single agent edit (version delta == 1, post-read version unchanged,
+                # modifier is an ignored agent). Absorb agent changes without losing pending
+                # human answers or attributing agent prose to the human.
+                if not prose_dirty:
+                    emitted_baseline = current
+                else:
+                    adjusted_lines = _apply_agent_line_delta(emitted_baseline.non_answer_lines, last_read.non_answer_lines, current.non_answer_lines)
+                    adjusted_sugs = dict(emitted_baseline.suggestions_by_id)
+                    for sid, sug in current.suggestions_by_id.items():
+                        if ignored_accounts.matches(sug.author):
+                            adjusted_sugs[sid] = sug
+                    emitted_baseline = replace(
+                        emitted_baseline,
+                        non_answer_lines=adjusted_lines,
+                        non_answer_text_sha=_sha256_canonical(adjusted_lines),
+                        suggestions_by_id=adjusted_sugs,
+                        suggestions_sha=_sha256_canonical(
+                            [{"id": sid, "deleted": s.deleted_text, "inserted": s.inserted_text} for sid, s in sorted(adjusted_sugs.items())]
+                        ),
+                    )
+                active_keys = {a.key for a in current.answers}
+                for dead_key in [k for k in pending_answers if k not in active_keys]:
+                    del pending_answers[dead_key]
+                for dead_key in [k for k in emitted_answers if k not in active_keys]:
+                    del emitted_answers[dead_key]
+                for ans in current.answers:
+                    if ans.key in pending_answers:
+                        pending_answers[ans.key].index = ans.index
+                        pending_answers[ans.key].item_title = ans.item_title
+                    elif ans.text != prev_read_answers.get(ans.key, ""):
+                        if ans.text:
+                            emitted_answers[ans.key] = ans.text
+                        else:
+                            emitted_answers.pop(ans.key, None)
+            else:
+                # Human edit, or multi-edit / concurrent window where a human may have edited.
+                last_human_change_at = tick_now
+                if not ignored_accounts.matches(modifier):
+                    last_human_author = _author_label(modifier)
 
-            for ans in current.answers:
-                prev_emitted = emitted_answers.get(ans.key, "")
-                if ans.text and ans.text != prev_emitted:
+                current_keys = {a.key for a in current.answers}
+                for gone_key in [k for k in pending_answers if k not in current_keys]:
+                    del pending_answers[gone_key]
+                for gone_key in [k for k in emitted_answers if k not in current_keys]:
+                    del emitted_answers[gone_key]
+
+                for ans in current.answers:
+                    if not ans.text:
+                        # Retracted/cleared answer: forget prior emission so retyping re-emits.
+                        pending_answers.pop(ans.key, None)
+                        emitted_answers.pop(ans.key, None)
+                        continue
+                    prev_emitted = emitted_answers.get(ans.key, "")
+                    if ans.text == prev_emitted:
+                        pending_answers.pop(ans.key, None)
+                        continue
                     existing = pending_answers.get(ans.key)
                     if existing is None:
                         pending_answers[ans.key] = PendingAnswer(
@@ -826,8 +1138,8 @@ def watch_human_edits(
                             item_title=ans.item_title,
                             index=ans.index,
                             text=ans.text,
-                            started_at=last_human_change_at,
-                            last_changed_at=last_human_change_at,
+                            started_at=tick_now,
+                            last_changed_at=tick_now,
                             updated=bool(prev_emitted),
                             previous_answer=prev_emitted or None,
                         )
@@ -836,14 +1148,24 @@ def watch_human_edits(
                         existing.item_title = ans.item_title
                         if existing.text != ans.text:
                             existing.text = ans.text
-                            existing.last_changed_at = last_human_change_at
-                else:
-                    pending_answers.pop(ans.key, None)
+                            existing.last_changed_at = tick_now
 
-            # 4b. Diff Suggestions -> emit non-agent suggestions.
-            if current.suggestions_sha != baseline.suggestions_sha:
-                for sid, sug in current.suggestions_by_id.items():
-                    prev_sug = baseline.suggestions_by_id.get(sid)
+                if current.non_answer_text_sha != emitted_baseline.non_answer_text_sha or current.suggestions_sha != emitted_baseline.suggestions_sha:
+                    prose_dirty = True
+
+            last_read = current
+            answer_body_shas = {a.key: a.body_sha for a in current.answers}
+            last_version = curr_version
+            state_changed = True
+
+        # Reset error counter ONLY after the entire tick's I/O succeeded.
+        consecutive_errors = 0
+
+        # 4. After quiet_seconds since the last human edit, flush non-answer prose & suggestions.
+        if prose_dirty and last_human_change_at is not None and (tick_now - last_human_change_at) >= quiet_seconds:
+            if last_read.suggestions_sha != emitted_baseline.suggestions_sha:
+                for sid, sug in last_read.suggestions_by_id.items():
+                    prev_sug = emitted_baseline.suggestions_by_id.get(sid)
                     if prev_sug == sug:
                         continue
                     if ignored_accounts.matches(sug.author):
@@ -858,15 +1180,14 @@ def watch_human_edits(
                             "author": _author_label(sug.author) or last_human_author,
                             "deleted_text": sug.deleted_text,
                             "inserted_text": sug.inserted_text,
-                            "suggestions_sha": current.suggestions_sha,
+                            "suggestions_sha": last_read.suggestions_sha,
                             "timestamp_utc": _utc_now_iso(),
                         }
                     )
                     emitted_this_tick = True
 
-            # 4c. Diff Non-Answer Prose -> emit kind="text" only when prose outside Answer lines changed.
-            if current.non_answer_text_sha != baseline.non_answer_text_sha:
-                changed_lines = _diff_non_answer_lines(baseline.non_answer_lines, current.non_answer_lines)
+            if last_read.non_answer_text_sha != emitted_baseline.non_answer_text_sha:
+                changed_lines = _diff_non_answer_lines(emitted_baseline.non_answer_lines, last_read.non_answer_lines)
                 if changed_lines:
                     _emit(
                         {
@@ -874,37 +1195,39 @@ def watch_human_edits(
                             "document_id": doc_id,
                             "settled": True,
                             "author": last_human_author,
-                            "text_sha": current.text_sha,
+                            "text_sha": last_read.text_sha,
                             "changed_lines": changed_lines,
                             "timestamp_utc": _utc_now_iso(),
                         }
                     )
                     emitted_this_tick = True
 
-            baseline = current
-            human_dirty = False
+            emitted_baseline = last_read
+            prose_dirty = False
+            state_changed = True
 
         # 5. Evaluate Ned's settled rule on all pending answers.
         if pending_answers:
-            doc_quiet_for_settle = (not human_dirty) and (last_human_change_at is not None) and ((tick_now - last_human_change_at) >= settle_seconds)
+            doc_quiet_for_settle = (last_human_change_at is not None) and ((tick_now - last_human_change_at) >= settle_seconds)
             ordered_pending = sorted(pending_answers.values(), key=lambda p: p.index)
-            current_index_by_key = {a.key: a.index for a in baseline.answers}
+            current_index_by_key = {a.key: a.index for a in last_read.answers}
             to_settle: list[tuple[PendingAnswer, str]] = []
             for p in ordered_pending:
-                has_later_pending = any(other.index > p.index and other.last_changed_at >= p.started_at for other in ordered_pending)
-                has_later_recent = any(current_index_by_key.get(k, -1) > p.index and ts >= p.started_at for k, ts in recent_human_answer_activity.items())
+                # Settle via later_answer ONLY if a later answer changed strictly AFTER p stopped changing.
+                has_later_pending = any(other.index > p.index and other.last_changed_at > p.last_changed_at for other in ordered_pending)
+                has_later_recent = any(current_index_by_key.get(k, -1) > p.index and ts > p.last_changed_at for k, ts in recent_human_answer_activity.items())
                 if has_later_pending or has_later_recent:
                     to_settle.append((p, "later_answer"))
                 elif doc_quiet_for_settle:
                     to_settle.append((p, "quiet_timeout"))
-                elif include_unsettled and p.text != p.last_unsettled_emitted_text:
+                elif include_unsettled and (tick_now - p.last_changed_at) >= quiet_seconds and p.text != p.last_unsettled_emitted_text:
                     ev: dict[str, Any] = {
                         "kind": "answer",
                         "document_id": doc_id,
                         "item_title": p.item_title,
                         "answer": p.text,
                         "settled": False,
-                        "text_sha": baseline.text_sha,
+                        "text_sha": last_read.text_sha,
                         "timestamp_utc": _utc_now_iso(),
                     }
                     if p.updated:
@@ -922,7 +1245,7 @@ def watch_human_edits(
                     "answer": p.text,
                     "settled": True,
                     "settle_reason": reason,
-                    "text_sha": baseline.text_sha,
+                    "text_sha": last_read.text_sha,
                     "timestamp_utc": _utc_now_iso(),
                 }
                 if p.updated:
@@ -933,11 +1256,23 @@ def watch_human_edits(
                 recent_human_answer_activity[p.key] = p.last_changed_at
                 pending_answers.pop(p.key, None)
                 emitted_this_tick = True
+                state_changed = True
+
+        if state_changed:
+            _save_watch_state(
+                state_file,
+                doc_id=doc_id,
+                emitted_answers=emitted_answers,
+                answer_body_shas=answer_body_shas,
+                tracked_comments=tracked_comments,
+                comment_watermark=comment_watermark,
+                emitted_baseline=emitted_baseline,
+            )
 
         if emitted_this_tick and once:
             return 0
 
 
 if __name__ == "__main__":
-    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs watch-human-edits --help\n")
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs human-edits-watch --help\n")
     sys.exit(2)

@@ -121,6 +121,8 @@ approval_mode = "approve"
 approval_mode = "approve"
 [mcp_servers.nn-gdocs.tools.gdocs_read]
 approval_mode = "approve"
+[mcp_servers.nn-gdocs.tools.gdocs_doc_probe]
+approval_mode = "approve"
 [mcp_servers.nn-gdocs.tools.gdocs_export_md]
 approval_mode = "approve"
 [mcp_servers.nn-gdocs.tools.gdocs_comment]
@@ -137,7 +139,7 @@ approval_mode = "approve"
 
 ### MCP reads are trimmed to save agent context
 
-Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` where each item in `files` holds `id`, `name`, and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
+Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_doc_probe` runs a lightweight Drive metadata probe (`version`, `modified_time`, `last_modifying_user`), fetching comments only when `since_modified_time` or `include_comments=true` is passed. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` where each item in `files` holds `id`, `name`, and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
 
 ## 4. CLI Quick Reference
 
@@ -210,8 +212,11 @@ printf "Multi-line body.\nLine 2.\n" | nn-gdocs -a claude entry-post <DOC_ID> --
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
 
 # Real-time human-edit monitor (one JSON line per settled answer, comment, reply, suggestion, or text edit;
-# silent when quiet; ignores configured local agent accounts by default):
-nn-gdocs -a claude watch-human-edits <DOC_ID> --ignore-accounts agy,claude,codex --interval 10 --quiet-seconds 60 --settle-seconds 180
+# silent when quiet; ignores configured local agent accounts by default; persists emitted state across restarts):
+nn-gdocs -a claude human-edits-watch <DOC_ID> --ignore-accounts agy,claude,codex --interval 10 --quiet-seconds 60 --settle-seconds 180
+
+# Print current parsed answers and hashes as one JSON line and exit immediately:
+nn-gdocs -a claude human-edits-watch <DOC_ID> --print-state
 ```
 
 Each read uses a fresh client, so the one-hour OAuth access token refreshes during long watches. If the first read fails (wrong doc ID, account or login), `watch` prints an error line and exits 1 at once; after that, it exits 1 with an error line once `--max-errors` reads in a row fail (default 5), so a dead watcher never looks like a quiet doc. Error lines go to stdout so watch-line harnesses see them.

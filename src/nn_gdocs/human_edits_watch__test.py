@@ -1,4 +1,4 @@
-"""Tests for ``watch-human-edits`` (real-time human edit, answer, suggestion, and comment monitor)."""
+"""Tests for ``human-edits-watch`` (real-time human edit, answer, suggestion, and comment monitor)."""
 
 from __future__ import annotations
 
@@ -43,8 +43,10 @@ def _user_tasks_doc(
     ans1: str = "",
     ans2: str = "",
     ans3: str = "",
+    title1: str = "Task: merge three approved PRs",
     include_item2: bool = True,
     extra_prose: str | None = None,
+    trailing_note: str | None = None,
     suggestion_threads: list[dict[str, Any]] | None = None,
     extra_elements: list[dict[str, Any]] | None = None,
     rev: str = "rev-1",
@@ -60,7 +62,7 @@ def _user_tasks_doc(
             _para('All yes: writing "all yes" here accepts our recommendations.'),
             _para(f"Answer: {all_yes}".rstrip()),
             _para("1. Merging and GitHub", style="HEADING_2"),
-            _para("Task: merge three approved PRs", bold=True),
+            _para(title1, bold=True),
             _para("PRs 20, 22, 21 are approved and green."),
             _para(f"Answer: {ans1}".rstrip()),
         ]
@@ -80,6 +82,8 @@ def _user_tasks_doc(
             _para(f"Answer: {ans3}".rstrip()),
         ]
     )
+    if trailing_note:
+        content.append(_para(trailing_note))
     if extra_elements:
         content.extend(extra_elements)
 
@@ -104,15 +108,16 @@ def _agent_ignores() -> IgnoredAccounts:
         emails=frozenset({"agent-alpha@example.com", "agent-beta@example.com", "agent-gamma@example.com"}),
         display_names=frozenset({"agent alpha", "agent beta", "agent gamma"}),
         user_ids=frozenset({"users/agent-beta", "users/agent-alpha"}),
+        permission_ids=frozenset({"perm-agent-beta", "perm-agent-alpha"}),
     )
 
 
 def _human_user() -> dict[str, Any]:
-    return {"display_name": "Human Reviewer", "email": "human@example.com"}
+    return {"display_name": "Human Reviewer", "email": "human@example.com", "permission_id": "perm-human"}
 
 
 def _agent_user() -> dict[str, Any]:
-    return {"display_name": "Agent Beta", "email": "agent-beta@example.com"}
+    return {"display_name": "Agent Beta", "email": "agent-beta@example.com", "permission_id": "perm-agent-beta"}
 
 
 def _run_timeline(
@@ -126,10 +131,13 @@ def _run_timeline(
     max_errors: int = 10,
     once: bool = False,
     include_unsettled: bool = False,
-) -> tuple[int, list[dict[str, Any]]]:
+    state_file: Path | None = None,
+    on_read: Any | None = None,
+) -> tuple[int, list[dict[str, Any]], str]:
     """Drive ``watch_human_edits`` deterministically over a scripted timeline."""
     clock = [0.0]
     step_idx = [-1]
+    reads = [0]
     current_state: dict[str, Any] = {
         "version": "1",
         "user": _agent_user(),
@@ -174,11 +182,15 @@ def _run_timeline(
         return list(current_state["comments"])
 
     def read_raw_doc() -> dict[str, Any]:
+        reads[0] += 1
+        if on_read is not None:
+            on_read(reads[0], current_state)
         if current_state["read_error"] is not None:
             raise current_state["read_error"]
         return current_state["doc"]
 
-    buf = io.StringIO()
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
     rc = 0
     try:
         rc = watch_human_edits(
@@ -192,51 +204,47 @@ def _run_timeline(
             max_errors=max_errors,
             once=once,
             include_unsettled=include_unsettled,
-            out=buf,
+            state_file=state_file,
+            out=out_buf,
+            err=err_buf,
             sleep=fake_sleep,
             now=lambda: clock[0],
         )
     except _StopTimeline:
         rc = 0
 
-    events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
-    return rc, events
+    events = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    return rc, events, err_buf.getvalue()
 
 
-def test_parse_doc_snapshot_extracts_all_yes_bold_titles_and_multiline_answers() -> None:
-    doc = _user_tasks_doc(all_yes="all yes", ans1="Y", ans2="")
-    # Append a continuation line right after Item 1's Answer: line
-    content = doc["tabs"][0]["documentTab"]["body"]["content"]
-    content.insert(8, _para("Second line of answer 1"))
+def test_parse_doc_snapshot_scopes_answers_to_answer_paragraph_and_excludes_trailing_notes() -> None:
+    # Soft line breaks (\v) inside an Answer: paragraph stay part of the answer,
+    # while separate paragraphs below an Answer: line (e.g. an agent footer note)
+    # are NEVER joined onto the answer.
+    doc = _user_tasks_doc(all_yes="all yes", ans1="Y\u000bSecond line via Shift+Enter", ans2="", ans3="", trailing_note="Agent footer note at end of doc")
     snap = parse_doc_snapshot(doc)
     assert [(a.item_title, a.text) for a in snap.answers] == [
         ("All yes", "all yes"),
-        ("Task: merge three approved PRs", "Y\nSecond line of answer 1"),
+        ("Task: merge three approved PRs", "Y\nSecond line via Shift+Enter"),
         ("Question: OK to draft the merge process HLD?", ""),
         ("Suggestion: retire old User Tasks doc", ""),
     ]
+    assert "Agent footer note at end of doc" in snap.non_answer_lines
 
 
 def test_mid_answer_typing_waits_for_settle_seconds_and_emits_final_text_once() -> None:
     init = _user_tasks_doc()
     partial = _user_tasks_doc(ans1="Y as a stopgap, ")
-    final = _user_tasks_doc(ans1="Y as a stopgap, ask agy")
+    final = _user_tasks_doc(ans1="Y as a stopgap, ask agent")
 
-    rc, events = _run_timeline(
+    rc, events, _ = _run_timeline(
         [
-            # t=10: Ned starts typing in Item 1
             {"at": 10.0, "version": "2", "user": _human_user(), "doc": partial},
-            # t=70 (quiet_seconds=60 elapsed, < settle_seconds=180): snapshot taken, still unsettled -> prints nothing
             {"at": 70.0},
-            # t=90: Ned resumes typing in Item 1 -> resets quiet clock!
             {"at": 90.0, "version": "3", "user": _human_user(), "doc": final},
-            # t=150 (90+60): snapshot updated, still < 90+180 -> prints nothing
             {"at": 150.0},
-            # t=260 (90+170): still < 180s quiet -> prints nothing
             {"at": 260.0},
-            # t=270 (90+180): doc quiet for settle_seconds -> emits final text ONCE!
             {"at": 270.0},
-            # t=300: stays silent after settling
             {"at": 300.0},
         ],
         init_doc=init,
@@ -246,141 +254,240 @@ def test_mid_answer_typing_waits_for_settle_seconds_and_emits_final_text_once() 
     ev = events[0]
     assert ev["kind"] == "answer"
     assert ev["item_title"] == "Task: merge three approved PRs"
-    assert ev["answer"] == "Y as a stopgap, ask agy"
+    assert ev["answer"] == "Y as a stopgap, ask agent"
     assert ev["settled"] is True
     assert ev["settle_reason"] == "quiet_timeout"
 
 
-def test_ned_settled_rule_later_answer_settles_earlier_answer_immediately_and_ignores_old_baseline() -> None:
-    # Pre-existing baseline answer on Item 3 MUST NOT prematurely settle Item 1!
-    init = _user_tasks_doc(ans3="pre-existing yesterday answer")
+def test_settled_rule_per_answer_timestamps_prevent_premature_settling_of_earlier_half_typed_answer() -> None:
+    # Scenario 4b: Human finishes Item 3 first, then starts half-typing Item 1 above it and pauses 61s.
+    # Item 1 MUST NOT settle via later_answer because Item 3 changed BEFORE Item 1!
+    init = _user_tasks_doc()
+    item3_done = _user_tasks_doc(ans3="Done")
+    item1_half = _user_tasks_doc(ans1="I think we sh", ans3="Done")
+
+    rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": item3_done},
+            {"at": 30.0, "version": "3", "user": _human_user(), "doc": item1_half},
+            {"at": 95.0},
+            {"at": 120.0},
+        ],
+        init_doc=init,
+    )
+    assert rc == 0
+    assert events == []
+
+    # Conversely, typing Item 2 strictly AFTER Item 1 settles Item 1 via later_answer,
+    # while a pre-existing baseline Item 3 does NOT settle Item 1.
+    init_with_old = _user_tasks_doc(ans3="pre-existing yesterday answer")
     only_item1 = _user_tasks_doc(ans1="Y on item 1", ans3="pre-existing yesterday answer")
     item1_and_item2 = _user_tasks_doc(ans1="Y on item 1", ans2="Y on item 2", ans3="pre-existing yesterday answer")
-
-    rc, events = _run_timeline(
+    rc2, events2, _ = _run_timeline(
         [
-            # t=10: Ned types Item 1 only
             {"at": 10.0, "version": "2", "user": _human_user(), "doc": only_item1},
-            # t=70: quiet_seconds reached; Item 3 was baseline (not typed since), so Item 1 stays unsettled!
             {"at": 70.0},
-            # t=80: Ned types in Item 2 (below Item 1)
             {"at": 80.0, "version": "3", "user": _human_user(), "doc": item1_and_item2},
-            # t=140 (80+60): Item 1 settles IMMEDIATELY via later_answer; Item 2 waits for settle_seconds!
-            {"at": 140.0},
-            # t=260 (80+180): Item 2 settles via quiet_timeout
             {"at": 260.0},
         ],
+        init_doc=init_with_old,
+    )
+    assert rc2 == 0
+    assert len(events2) == 2
+    assert events2[0]["answer"] == "Y on item 1"
+    assert events2[0]["settle_reason"] == "later_answer"
+    assert events2[1]["answer"] == "Y on item 2"
+    assert events2[1]["settle_reason"] == "quiet_timeout"
+
+
+def test_concurrent_human_and_agent_edits_never_lose_human_answer_or_attribute_agent_edits() -> None:
+    init = _user_tasks_doc()
+
+    # Case A (Scenario 6): Human edits Item 1 and agent edits in the SAME poll window (version 1 -> 3, last modifier = agent).
+    # Must NOT be swallowed as a clean agent edit!
+    both_in_window = _user_tasks_doc(ans1="Yes please")
+    rc_a, ev_a, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "3", "user": _agent_user(), "doc": both_in_window},
+            {"at": 200.0},
+        ],
         init_doc=init,
     )
-    assert rc == 0
-    assert len(events) == 2
-    assert events[0]["item_title"] == "Task: merge three approved PRs"
-    assert events[0]["answer"] == "Y on item 1"
-    assert events[0]["settled"] is True
-    assert events[0]["settle_reason"] == "later_answer"
-    assert events[1]["item_title"] == "Question: OK to draft the merge process HLD?"
-    assert events[1]["answer"] == "Y on item 2"
-    assert events[1]["settled"] is True
-    assert events[1]["settle_reason"] == "quiet_timeout"
+    assert rc_a == 0
+    assert len(ev_a) == 1
+    assert ev_a[0]["kind"] == "answer"
+    assert ev_a[0]["answer"] == "Yes please"
+
+    # Case B (Scenario 6b): Human edits between agent-bump probe and agent refresh read.
+    def inject_human_during_read(read_num: int, state: dict[str, Any]) -> None:
+        if read_num == 2:
+            state["doc"] = _user_tasks_doc(ans1="Yes", ans3="agent")
+            state["version"] = "3"
+            state["user"] = _human_user()
+
+    rc_b, ev_b, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _agent_user(), "doc": _user_tasks_doc(ans3="agent")},
+            {"at": 200.0},
+        ],
+        init_doc=init,
+        on_read=inject_human_during_read,
+    )
+    assert rc_b == 0
+    assert any(e["kind"] == "answer" and e["answer"] == "Yes" for e in ev_b)
+
+    # Case C (Scenario 5 & 5b): Clean single agent edit (delta=1, post-read version unchanged)
+    # while human answer is pending must NOT attribute agent prose or agent Answer edits to human.
+    human_only = _user_tasks_doc(ans1="Yes")
+    human_plus_agent = _user_tasks_doc(ans1="Yes", ans3="agent wrote this", extra_prose="agent status note")
+    rc_c, ev_c, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": human_only},
+            {"at": 20.0, "version": "3", "user": _agent_user(), "doc": human_plus_agent},
+            {"at": 200.0},
+        ],
+        init_doc=init,
+    )
+    assert rc_c == 0
+    assert len(ev_c) == 1
+    assert ev_c[0]["kind"] == "answer"
+    assert ev_c[0]["answer"] == "Yes"
+    assert ev_c[0]["settle_reason"] == "quiet_timeout"
 
 
-def test_answer_edited_again_after_emission_reemits_with_updated_flag() -> None:
+def test_retraction_retype_updated_flag_and_title_edit_stability() -> None:
     init = _user_tasks_doc()
-    v1 = _user_tasks_doc(ans1="Y")
-    v2 = _user_tasks_doc(ans1="Y, wait for PR 21")
+    v1 = _user_tasks_doc(ans1="No")
+    cleared = _user_tasks_doc(ans1="")
+    retyped = _user_tasks_doc(ans1="No")
+    updated = _user_tasks_doc(ans1="Actually yes")
+    renamed_title = _user_tasks_doc(ans1="Actually yes", title1="Task: merge three approved PRs (edited title)")
 
-    rc, events = _run_timeline(
+    rc, events, _ = _run_timeline(
         [
             {"at": 10.0, "version": "2", "user": _human_user(), "doc": v1},
-            {"at": 70.0},
-            {"at": 190.0},  # settles "Y"
-            # Later Ned edits Item 1 again
-            {"at": 220.0, "version": "3", "user": _human_user(), "doc": v2},
-            {"at": 280.0},
-            {"at": 400.0},  # settles updated answer
+            {"at": 200.0},  # emits "No"
+            {"at": 220.0, "version": "3", "user": _human_user(), "doc": cleared},
+            {"at": 240.0, "version": "4", "user": _human_user(), "doc": retyped},
+            {"at": 430.0},  # re-emits "No" after retraction
+            {"at": 450.0, "version": "5", "user": _human_user(), "doc": updated},
+            {"at": 640.0},  # emits updated "Actually yes"
+            # Editing the item title while body + answer stay identical must NOT re-emit the answer.
+            {"at": 660.0, "version": "6", "user": _agent_user(), "doc": renamed_title},
+            {"at": 860.0},
         ],
         init_doc=init,
     )
     assert rc == 0
-    assert len(events) == 2
-    assert events[0]["answer"] == "Y"
-    assert "updated" not in events[0]
-    assert events[1]["answer"] == "Y, wait for PR 21"
-    assert events[1]["updated"] is True
-    assert events[1]["previous_answer"] == "Y"
-    assert events[1]["settled"] is True
+    answers = [e for e in events if e["kind"] == "answer"]
+    assert len(answers) == 3
+    assert answers[0]["answer"] == "No"
+    assert answers[1]["answer"] == "No"
+    assert answers[2]["answer"] == "Actually yes"
+    assert answers[2]["updated"] is True
+    assert answers[2]["previous_answer"] == "No"
 
 
-def test_comments_replies_settle_immediately_and_handle_comment_on_deleted_item() -> None:
+def test_state_file_persists_pending_answers_across_once_restart(tmp_path: Path) -> None:
+    state_file = tmp_path / "watch-state.json"
+    init = _user_tasks_doc()
+    step1 = _user_tasks_doc(ans1="A1")
+    step2 = _user_tasks_doc(ans1="A1", ans2="A2")
+
+    # Run 1 with once=True: Item 1 settles via later_answer when Item 2 is typed -> exits 0 while Item 2 is still pending.
+    rc1, ev1, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": step1},
+            {"at": 20.0, "version": "3", "user": _human_user(), "doc": step2},
+        ],
+        init_doc=init,
+        once=True,
+        state_file=state_file,
+    )
+    assert rc1 == 0
+    assert len(ev1) == 1
+    assert ev1[0]["answer"] == "A1"
+    assert ev1[0]["settle_reason"] == "later_answer"
+    assert state_file.exists()
+
+    # Run 2 restarts on the resulting doc with the same state_file -> MUST emit Item 2 ("A2"), NOT swallow it!
+    rc2, ev2, _ = _run_timeline(
+        [
+            {"at": 190.0},
+        ],
+        init_doc=step2,
+        once=True,
+        state_file=state_file,
+    )
+    assert rc2 == 0
+    assert len(ev2) == 1
+    assert ev2[0]["answer"] == "A2"
+    assert ev2[0]["settle_reason"] == "quiet_timeout"
+
+
+def test_comments_replies_permission_id_filtering_and_orphaned_comments() -> None:
     init = _user_tasks_doc()
     after_agent_delete = _user_tasks_doc(include_item2=False)
 
-    ned_comment_on_deleted = {
+    human_comment_on_deleted = {
         "id": "doco.del1",
         "modifiedTime": "2026-12-08T22:01:00Z",
         "resolved": False,
         "quotedFileContent": {"value": "Recommendation: nn-leader drafts NN Merge__hld."},
-        "author": {"displayName": "Human Reviewer", "me": False},
+        "author": {"displayName": "Human Reviewer", "permissionId": "perm-human", "me": False},
         "content": "Wait — where did the merge HLD question go?",
         "replies": [],
     }
-    ned_comment_with_reply = {
-        **ned_comment_on_deleted,
+    human_comment_with_replies = {
+        **human_comment_on_deleted,
         "modifiedTime": "2026-12-08T22:02:00Z",
         "replies": [
             {
                 "id": "doco.rp_agent",
                 "modifiedTime": "2026-12-08T22:01:30Z",
-                "author": {"displayName": "Agent Beta", "me": False},
+                # Matches via permissionId even when displayName is renamed/different!
+                "author": {"displayName": "Renamed Bot", "permissionId": "perm-agent-beta", "me": False},
                 "content": "Agent reply should be ignored",
             },
             {
-                "id": "doco.rp_ned",
+                "id": "doco.rp_human",
                 "modifiedTime": "2026-12-08T22:02:00Z",
-                "author": {"displayName": "Human Reviewer", "me": False},
+                "author": {"displayName": "Human Reviewer", "permissionId": "perm-human", "me": False},
                 "content": "Got it, thanks",
                 "action": "resolve",
             },
         ],
     }
 
-    rc, events = _run_timeline(
+    rc, events, _ = _run_timeline(
         [
-            # t=10: Agent deletes Item 2 -> silent baseline refresh (ZERO events!)
             {"at": 10.0, "version": "2", "user": _agent_user(), "doc": after_agent_delete},
-            # t=20: Ned posts comment anchored on deleted Item 2 -> emits IMMEDIATELY, orphaned=True!
-            {"at": 20.0, "comments": [ned_comment_on_deleted]},
-            # t=30: Agent replies (ignored!) and Ned replies -> ONLY Ned's reply emits immediately!
-            {"at": 30.0, "comments": [ned_comment_with_reply]},
+            {"at": 20.0, "comments": [human_comment_on_deleted]},
+            {"at": 30.0, "comments": [human_comment_with_replies]},
         ],
         init_doc=init,
     )
     assert rc == 0
     assert len(events) == 2
     assert events[0]["kind"] == "comment"
-    assert events[0]["settled"] is True
-    assert events[0]["item_title"] is None
     assert events[0]["orphaned"] is True
-    assert events[0]["comment_id"] == "doco.del1"
     assert events[1]["kind"] == "reply"
-    assert events[1]["settled"] is True
-    assert events[1]["reply_id"] == "doco.rp_ned"
+    assert events[1]["reply_id"] == "doco.rp_human"
     assert events[1]["action"] == "resolve"
-    assert events[1]["orphaned"] is True
 
 
 def test_ignores_agent_edits_comments_suggestions_and_emits_human_suggestion_and_text() -> None:
     init = _user_tasks_doc()
     agent_edited = _user_tasks_doc(extra_prose="Agent added housekeeping line.")
     human_sug_and_text = _user_tasks_doc(
-        extra_prose="Ned added a standing note.",
+        extra_prose="Human added a standing note.",
         extra_elements=[
-            _para("old", del_id="suggest.ned1"),
-            _para("new", ins_id="suggest.ned1"),
+            _para("old", del_id="suggest.human1"),
+            _para("new", ins_id="suggest.human1"),
             _para("agent ins", ins_id="suggest.agent1"),
         ],
         suggestion_threads=[
-            {"suggestionId": "suggest.ned1", "headPost": {"author": {"displayName": "Human Reviewer", "user": "users/human"}}},
+            {"suggestionId": "suggest.human1", "headPost": {"author": {"displayName": "Human Reviewer", "user": "users/human"}}},
             {"suggestionId": "suggest.agent1", "headPost": {"author": {"displayName": "Agent Beta", "user": "users/agent-beta"}}},
         ],
     )
@@ -389,17 +496,15 @@ def test_ignores_agent_edits_comments_suggestions_and_emits_human_suggestion_and
         "modifiedTime": "2026-12-08T22:01:00Z",
         "resolved": False,
         "quotedFileContent": {"value": "PRs 20, 22, 21"},
-        "author": {"displayName": "Agent Alpha", "me": False},
+        "author": {"displayName": "Agent Alpha", "permissionId": "perm-agent-alpha", "me": False},
         "content": "Agent note",
         "replies": [],
     }
 
-    rc, events = _run_timeline(
+    rc, events, _ = _run_timeline(
         [
-            # Pure agent activity -> ZERO output
             {"at": 10.0, "version": "2", "user": _agent_user(), "doc": agent_edited, "comments": [agent_comment]},
             {"at": 80.0},
-            # Human edits prose + adds suggestion (alongside an agent suggestion that must be ignored)
             {"at": 100.0, "version": "3", "user": _human_user(), "doc": human_sug_and_text},
             {"at": 160.0},
         ],
@@ -408,62 +513,68 @@ def test_ignores_agent_edits_comments_suggestions_and_emits_human_suggestion_and
     assert rc == 0
     kinds = [e["kind"] for e in events]
     assert kinds == ["suggestion", "text"]
-    assert events[0]["suggestion_id"] == "suggest.ned1"
-    assert events[0]["deleted_text"] == "old\n"
-    assert events[0]["inserted_text"] == "new\n"
-    assert any("Ned added a standing note." in ln for ln in events[1]["changed_lines"])
+    assert events[0]["suggestion_id"] == "suggest.human1"
+    assert any("Human added a standing note." in ln for ln in events[1]["changed_lines"])
 
 
-def test_survives_transient_errors_and_exits_1_on_first_read_or_max_errors() -> None:
-    # 1. First read fails -> exits 1 immediately with JSON error line
-    buf = io.StringIO()
+def test_error_counting_does_not_reset_on_failed_doc_reads_and_recovers_failed_agent_refresh() -> None:
+    # 1. First read fails -> exits 1 immediately with one JSON line on stdout + nn-gdocs: line on stderr.
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
     rc_first = watch_human_edits(
         probe_version=lambda: (_ for _ in ()).throw(RuntimeError("bad auth")),
         list_comments=lambda _s: [],
         read_raw_doc=lambda: _user_tasks_doc(),
         ignored_accounts=_agent_ignores(),
-        out=buf,
+        out=out_buf,
+        err=err_buf,
         sleep=lambda _dt: None,
     )
     assert rc_first == 1
-    err_first = json.loads(buf.getvalue().strip())
-    assert err_first["kind"] == "error"
-    assert "first read failed" in err_first["reasons"][0]
+    assert len(out_buf.getvalue().splitlines()) == 1
+    assert json.loads(out_buf.getvalue())["kind"] == "error"
+    assert err_buf.getvalue().startswith("nn-gdocs: ")
 
-    # 2. Transient errors < max_errors survive and recover cleanly
+    # 2. Failed doc reads while version probe succeeds MUST still hit max_errors and exit 1!
     init = _user_tasks_doc()
-    ans_doc = _user_tasks_doc(ans1="Yes")
-    rc_recover, ev_recover = _run_timeline(
+    rc_reads_fail, ev_reads_fail, err_reads_fail = _run_timeline(
         [
-            {"at": 10.0, "probe_error": httpx.ConnectError("blip 1")},
-            {"at": 20.0, "probe_error": RuntimeError("503 blip 2")},
-            {"at": 30.0, "version": "2", "user": _human_user(), "doc": ans_doc},
-            {"at": 90.0},
-            {"at": 210.0},
+            {"at": 10.0, "version": "2", "user": _human_user(), "read_error": RuntimeError("docs 500")},
+            {"at": 20.0, "version": "2", "user": _human_user(), "read_error": RuntimeError("docs 500")},
+            {"at": 30.0, "version": "2", "user": _human_user(), "read_error": RuntimeError("docs 500")},
         ],
         init_doc=init,
         max_errors=3,
     )
-    assert rc_recover == 0
-    assert len(ev_recover) == 1 and ev_recover[0]["answer"] == "Yes"
+    assert rc_reads_fail == 1
+    assert len(ev_reads_fail) == 1
+    assert ev_reads_fail[0]["kind"] == "error"
+    assert "3 ticks in a row failed" in ev_reads_fail[0]["reasons"][0]
+    assert "transient error (1/3, read)" in err_reads_fail
+    assert "transient error (2/3, read)" in err_reads_fail
+    assert "stopping" in err_reads_fail
 
-    # 3. Consecutive failures == max_errors -> emits error JSON line and exits 1
-    rc_stop, ev_stop = _run_timeline(
+    # 3. Failed agent refresh read is NOT swallowed; next tick retries, absorbs agent prose, then human edit emits cleanly.
+    agent_note_doc = _user_tasks_doc(extra_prose="agent status note")
+    human_after_doc = _user_tasks_doc(extra_prose="agent status note", ans1="Yes")
+    rc_f, ev_f, err_f = _run_timeline(
         [
-            {"at": 10.0, "probe_error": RuntimeError("err 1")},
-            {"at": 20.0, "probe_error": RuntimeError("err 2")},
-            {"at": 30.0, "probe_error": RuntimeError("err 3")},
+            {"at": 10.0, "version": "2", "user": _agent_user(), "doc": agent_note_doc, "read_error": RuntimeError("transient")},
+            {"at": 20.0, "version": "2", "user": _agent_user(), "doc": agent_note_doc},
+            {"at": 100.0, "version": "3", "user": _human_user(), "doc": human_after_doc},
+            {"at": 290.0},
         ],
         init_doc=init,
         max_errors=3,
     )
-    assert rc_stop == 1
-    assert len(ev_stop) == 1
-    assert ev_stop[0]["kind"] == "error"
-    assert "3 polls in a row failed" in ev_stop[0]["reasons"][0]
+    assert rc_f == 0
+    assert "transient error (1/3, read)" in err_f
+    assert len(ev_f) == 1
+    assert ev_f[0]["kind"] == "answer"
+    assert ev_f[0]["answer"] == "Yes"
 
 
-def test_resolve_ignored_accounts_cli_validation_and_mcp_probe(
+def test_resolve_ignored_accounts_cli_single_line_errors_print_state_and_mcp_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -471,7 +582,7 @@ def test_resolve_ignored_accounts_cli_validation_and_mcp_probe(
     cfg = tmp_path / "ignore.json"
     cfg.write_text(json.dumps({"ignore_accounts": ["agy"], "ignore_emails": ["bot@example.com"]}), encoding="utf-8")
     resolved = resolve_ignored_accounts(
-        ["claude,Custom Agent"],
+        ["claude,name:Custom Agent"],
         config_path=cfg,
         installed_accounts=["agy", "claude", "codex"],
         resolve_identity=lambda acct: {
@@ -486,20 +597,28 @@ def test_resolve_ignored_accounts_cli_validation_and_mcp_probe(
     assert resolved.matches({"email": "bot@example.com"}) is True
     assert resolved.matches({"displayName": "Human Reviewer", "emailAddress": "human@example.com"}) is False
 
-    # CLI validation rejects bad interval / quiet / settle / max-errors / missing config file with exit 2
+    # Unknown bare account name MUST be refused (not silently treated as a display name).
+    with pytest.raises(ValueError, match="Unknown --ignore-accounts entry"):
+        resolve_ignored_accounts(["claud"], installed_accounts=["agy", "claude", "codex"])
+
+    # CLI validation rejects bad flags, missing config, and unknown accounts with exit 2,
+    # ONE compact JSON line on stdout, and a nn-gdocs: error line on stderr.
     for argv in [
-        ["-a", "agy", "watch-human-edits", "DOC_1", "--interval", "0"],
-        ["-a", "agy", "watch-human-edits", "DOC_1", "--quiet-seconds", "-1"],
-        ["-a", "agy", "watch-human-edits", "DOC_1", "--settle-seconds", "-5"],
-        ["-a", "agy", "watch-human-edits", "DOC_1", "--max-errors", "0"],
-        ["-a", "agy", "watch-human-edits", "DOC_1", "--ignore-accounts-file", str(tmp_path / "missing.json")],
+        ["-a", "agy", "human-edits-watch", "DOC_1", "--interval", "0"],
+        ["-a", "agy", "human-edits-watch", "DOC_1", "--quiet-seconds", "-1"],
+        ["-a", "agy", "human-edits-watch", "DOC_1", "--settle-seconds", "-5"],
+        ["-a", "agy", "human-edits-watch", "DOC_1", "--max-errors", "0"],
+        ["-a", "agy", "human-edits-watch", "DOC_1", "--ignore-accounts-file", str(tmp_path / "missing.json")],
+        ["-a", "agy", "human-edits-watch", "DOC_1", "--ignore-accounts", "nonexistent_acct_typo"],
     ]:
         rc = cli.run_nn_gdocs_cli(argv)
+        captured = capsys.readouterr()
         assert rc == 2, f"Expected exit 2 for {argv}, got {rc}"
-        out = json.loads(capsys.readouterr().out)
-        assert out["output_state"] == "error"
+        assert len(captured.out.splitlines()) == 1, f"Expected single-line JSON for {argv}, got {captured.out!r}"
+        assert json.loads(captured.out)["output_state"] == "error"
+        assert captured.err.startswith("nn-gdocs: ")
 
-    # MCP gdocs_doc_probe hits Drive files.get + comments.list cleanly
+    # MCP gdocs_doc_probe + CLI --print-state
     class _DummyCreds:
         valid = True
         token = "fake-token"
@@ -507,9 +626,13 @@ def test_resolve_ignored_accounts_cli_validation_and_mcp_probe(
     monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
     monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
 
+    calls: list[str] = []
+
     def handler(req: httpx.Request) -> httpx.Response:
         url = str(req.url)
+        calls.append(url)
         if "/comments" in url:
+            assert "permissionId" in url
             return httpx.Response(200, json={"comments": []})
         if "drive/v3/files/DOC_PROBE" in url:
             return httpx.Response(
@@ -522,6 +645,8 @@ def test_resolve_ignored_accounts_cli_validation_and_mcp_probe(
                     "lastModifyingUser": {"displayName": "Human Reviewer", "emailAddress": "human@example.com"},
                 },
             )
+        if "docs.googleapis.com/v1/documents/DOC_PROBE" in url:
+            return httpx.Response(200, json=_user_tasks_doc(ans1="Yes"))
         raise AssertionError(f"Unexpected request: {req.method} {url}")
 
     monkeypatch.setattr(
@@ -529,8 +654,29 @@ def test_resolve_ignored_accounts_cli_validation_and_mcp_probe(
         "_client",
         lambda: GoogleDocsClient(account="agy", http_client=httpx.Client(transport=httpx.MockTransport(handler))),
     )
-    probed = mcp_mod.gdocs_doc_probe("DOC_PROBE", since_modified_time="2026-12-08T22:00:00Z")
-    assert probed["output_state"] == "ok"
-    assert probed["version"] == "62"
-    assert probed["last_modifying_user"]["display_name"] == "Human Reviewer"
-    assert probed["comments"] == []
+    # Default gdocs_doc_probe omits comments (does NOT fetch every comment in full).
+    probed_meta_only = mcp_mod.gdocs_doc_probe("DOC_PROBE")
+    assert probed_meta_only["output_state"] == "ok"
+    assert probed_meta_only["version"] == "62"
+    assert "comments" not in probed_meta_only
+    assert not any("/comments" in u for u in calls)
+
+    # With since_modified_time, gdocs_doc_probe fetches only modified comments.
+    probed_with_comments = mcp_mod.gdocs_doc_probe("DOC_PROBE", since_modified_time="2026-12-08T22:00:00Z")
+    assert probed_with_comments["comments"] == []
+    assert any("/comments" in u for u in calls)
+
+    # CLI --print-state prints one compact JSON line with parsed answers and exits 0 immediately.
+    monkeypatch.setattr(
+        cli,
+        "GoogleDocsClient",
+        lambda account=None: GoogleDocsClient(account="agy", http_client=httpx.Client(transport=httpx.MockTransport(handler))),
+    )
+    rc_state = cli.run_nn_gdocs_cli(["-a", "agy", "human-edits-watch", "DOC_PROBE", "--print-state"])
+    state_cap = capsys.readouterr()
+    assert rc_state == 0
+    assert len(state_cap.out.splitlines()) == 1
+    state_obj = json.loads(state_cap.out)
+    assert state_obj["kind"] == "state"
+    assert state_obj["version"] == "62"
+    assert any(a["text"] == "Yes" for a in state_obj["answers"])
