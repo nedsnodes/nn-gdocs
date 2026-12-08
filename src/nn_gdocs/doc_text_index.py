@@ -570,18 +570,51 @@ def _render_structural_content(
     return lines
 
 
+def _first_horizontal_rule_index(body_content: list[dict[str, Any]]) -> int | None:
+    """Return index of the first top-level paragraph containing a ``horizontalRule`` element."""
+    for idx, structural in enumerate(body_content):
+        para = structural.get("paragraph")
+        if not isinstance(para, dict):
+            continue
+        if any("horizontalRule" in pe for pe in para.get("elements", [])):
+            return idx
+    return None
+
+
 def render_document_markdown(
     doc: dict[str, Any],
     *,
     tab_id: str | None = None,
     tab_id_only: bool = False,
 ) -> dict[str, Any]:
-    """Render a readable view of text, inline suggestions, links, comments, and suggestion threads."""
+    """Render a readable view of text, inline suggestions, links, comments, and suggestion threads.
+
+    Also computes ``header_before_first_hr``: the exact prefix of ``text`` rendered from
+    structural elements up to and including the first ``horizontalRule`` paragraph (matching
+    ``GoogleDocsClient.replace_all``'s preserved boundary), or ``""`` when the tab has no
+    horizontal rule.
+    """
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
     links: list[dict[str, str]] = []
     suggestions: list[dict[str, Any]] = []
-    lines = _render_structural_content(body_content, links, suggestions, inline=False)
+    hr_idx = _first_horizontal_rule_index(body_content)
+    if hr_idx is None:
+        lines = _render_structural_content(body_content, links, suggestions, inline=False)
+        full_text = "\n".join(lines).strip()
+        header_before_first_hr = ""
+    else:
+        header_lines = _render_structural_content(
+            body_content[: hr_idx + 1], links, suggestions, inline=False
+        )
+        body_lines = _render_structural_content(
+            body_content[hr_idx + 1 :], links, suggestions, inline=False
+        )
+        raw_full = "\n".join(header_lines + body_lines)
+        full_text = raw_full.strip()
+        lead_stripped = len(raw_full) - len(raw_full.lstrip())
+        header_end_in_raw = len("\n".join(header_lines)) + (1 if body_lines else 0)
+        header_before_first_hr = full_text[: max(0, header_end_in_raw - lead_stripped)]
 
     available_tabs = [
         {
@@ -597,7 +630,8 @@ def render_document_markdown(
         "revision_id": doc.get("revisionId"),
         "tab_id": resolved_tab_id,
         "tabs": available_tabs,
-        "text": "\n".join(lines).strip(),
+        "text": full_text,
+        "header_before_first_hr": header_before_first_hr,
         "links": links,
         "suggestions": suggestions,
         "suggestion_threads": doc.get("suggestions", []),
