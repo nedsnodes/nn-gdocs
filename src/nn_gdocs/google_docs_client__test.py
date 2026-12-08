@@ -555,6 +555,7 @@ def test_cli_and_mcp_export_wire_unescape_flag(monkeypatch: pytest.MonkeyPatch, 
             unescape: bool = False,
             tab_id: str | None = None,
             drive_export: bool = False,
+            pending_suggestions: str = "exclude",
         ) -> dict[str, Any]:
             return {
                 "doc": doc,
@@ -562,6 +563,7 @@ def test_cli_and_mcp_export_wire_unescape_flag(monkeypatch: pytest.MonkeyPatch, 
                 "unescape": unescape,
                 "tab_id": tab_id,
                 "drive_export": drive_export,
+                "pending_suggestions": pending_suggestions,
             }
 
     monkeypatch.setattr(cli, "GoogleDocsClient", _FakeExportClient)

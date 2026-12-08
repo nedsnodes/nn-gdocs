@@ -24,9 +24,10 @@ from nn_gdocs.doc_text_index import (
     TextRange,
     body_end_index,
     body_ends_in_link,
+    collect_tab_suggestion_ids,
     find_header_last_edit_range,
     find_text_range,
-    render_accepted_markdown_with_meta,
+    render_accepted_markdown,
     render_document_markdown,
     select_tab,
     utf16_len,
@@ -1535,32 +1536,41 @@ class GoogleDocsClient:
         unescape: bool = False,
         tab_id: str | None = None,
         drive_export: bool = False,
+        pending_suggestions: Literal["exclude", "apply"] = "exclude",
     ) -> dict[str, Any]:
         """Export a Google Doc to Markdown.
 
-        By default (``drive_export=False``), fetches the document through Docs API v1 with
-        ``suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS`` so only accepted text is exported
-        (never baking in pending Suggested Edits or comments). Pass ``drive_export=True`` to
-        use Google Drive API v3's raw ``text/markdown`` export (with optional ``unescape``).
+        By default (``drive_export=False``, ``pending_suggestions="exclude"``), fetches the
+        document through Docs API v1 with ``suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS``
+        so only already-accepted text is exported. Pass ``pending_suggestions="apply"`` to
+        export via ``PREVIEW_SUGGESTIONS_ACCEPTED`` with every pending suggestion cleanly
+        applied (recording ``applied_suggestion_ids`` from the selected tab in the result JSON).
+        Pass ``drive_export=True`` for legacy Drive API v3 raw ``text/markdown`` export.
 
         Raises ``ValueError`` if incompatible flags are combined:
-        - ``drive_export=True`` with ``tab_id`` or a ``?tab=`` URL;
+        - ``pending_suggestions`` is not ``"exclude"`` or ``"apply"``;
+        - ``drive_export=True`` with ``tab_id``, a ``?tab=`` URL, or ``pending_suggestions="apply"``;
         - ``unescape=True`` without ``drive_export=True``.
         """
+        if pending_suggestions not in ("exclude", "apply"):
+            raise ValueError(f"Invalid pending_suggestions {pending_suggestions!r}; expected 'exclude' or 'apply'.")
         _, url_tab = extract_doc_and_tab(doc_id_or_url)
         if drive_export and (tab_id is not None or url_tab is not None):
             raise ValueError("Cannot combine drive_export (--drive-export) with tab_id (--tab) or a ?tab= URL; Drive export always exports the whole document.")
-        if unescape and not drive_export:
+        if drive_export and pending_suggestions != "exclude":
             raise ValueError(
-                "Cannot use unescape (--unescape) without drive_export (--drive-export); Docs API accepted export does not emit Drive backslash escapes."
+                "Cannot combine drive_export (--drive-export) with pending_suggestions='apply' (--pending-suggestions apply); "
+                "Drive export does not support Docs API suggestionsViewMode."
             )
+        if unescape and not drive_export:
+            raise ValueError("Cannot use unescape (--unescape) without drive_export (--drive-export); Docs API export does not emit Drive backslash escapes.")
 
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         validated_root_and_parts: tuple[Path, tuple[str, ...]] | None = None
         if output_path is not None and allowed_dir is not None:
             validated_root_and_parts = _validate_contained_relative_parts(output_path, allowed_dir)
 
-        extra_meta: dict[str, Any] = {}
+        extra_fields: dict[str, Any] = {}
         if drive_export:
             markdown = self._request_text(
                 "GET",
@@ -1572,20 +1582,33 @@ class GoogleDocsClient:
                 markdown = unescape_google_markdown(markdown)
             export_mode = "drive_markdown"
         else:
+            view_mode = "PREVIEW_SUGGESTIONS_ACCEPTED" if pending_suggestions == "apply" else "PREVIEW_WITHOUT_SUGGESTIONS"
             raw = self.get_raw_doc(
                 doc_id,
                 include_comments=False,
-                suggestions_view_mode="PREVIEW_WITHOUT_SUGGESTIONS",
+                suggestions_view_mode=view_mode,
             )
-            rendered = render_accepted_markdown_with_meta(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+            rendered = render_accepted_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
             markdown = rendered.markdown
-            export_mode = "docs_accepted"
-            extra_meta["tab_id"] = rendered.tab_id
-            extra_meta["tab_count"] = rendered.tab_count
-            extra_meta["dropped_elements"] = rendered.dropped_elements
+            export_mode = "docs_suggestions_applied" if pending_suggestions == "apply" else "docs_accepted"
+            extra_fields["pending_suggestions"] = pending_suggestions
+            extra_fields["tab_id"] = rendered.tab_id
+            extra_fields["tab_count"] = rendered.tab_count
+            extra_fields["dropped_elements"] = rendered.dropped_elements
+            if pending_suggestions == "apply":
+                raw_inline = self.get_raw_doc(
+                    doc_id,
+                    include_comments=False,
+                    suggestions_view_mode="SUGGESTIONS_INLINE",
+                )
+                extra_fields["applied_suggestion_ids"] = collect_tab_suggestion_ids(
+                    raw_inline,
+                    tab_id=effective_tab,
+                    tab_id_only=tab_id_only,
+                )
             warnings: list[str] = []
             if rendered.skipped_tabs:
-                extra_meta["skipped_tabs"] = rendered.skipped_tabs
+                extra_fields["skipped_tabs"] = rendered.skipped_tabs
                 warnings.append(
                     f"Exported tab {rendered.tab_id!r} (1 of {rendered.tab_count} tabs); "
                     f"skipped {len(rendered.skipped_tabs)} other tab(s). Pass --tab to export another tab."
@@ -1594,14 +1617,14 @@ class GoogleDocsClient:
                 parts = [f"{k}={v}" for k, v in sorted(rendered.dropped_elements.items())]
                 warnings.append(f"Dropped non-Markdown element(s): {', '.join(parts)}.")
             if warnings:
-                extra_meta["warnings"] = warnings
+                extra_fields["warnings"] = warnings
 
         result: dict[str, Any] = {
             "output_state": "ok",
             "document_id": doc_id,
             "url": doc_url(doc_id),
             "export_mode": export_mode,
-            **extra_meta,
+            **extra_fields,
             "bytes": len(markdown.encode()),
         }
         if output_path is not None:

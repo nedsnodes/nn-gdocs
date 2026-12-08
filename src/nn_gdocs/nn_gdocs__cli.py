@@ -382,9 +382,19 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("-o", "--output", type=Path, help="Optional destination .md file path.")
     ex.add_argument("--tab", help="Optional tab ID or title (used in default Docs API export).")
     ex.add_argument(
+        "--pending-suggestions",
+        choices=["exclude", "apply"],
+        default="exclude",
+        help=(
+            "How to handle pending Suggested Edits in Docs API export: "
+            "'exclude' (default, PREVIEW_WITHOUT_SUGGESTIONS) exports already-accepted text only; "
+            "'apply' (PREVIEW_SUGGESTIONS_ACCEPTED) applies pending suggestions and lists applied_suggestion_ids."
+        ),
+    )
+    ex.add_argument(
         "--drive-export",
         action="store_true",
-        help="Use legacy Drive API text/markdown export instead of accepted-only Docs API export (warning: merges pending suggestions inline).",
+        help="Use legacy Drive API text/markdown export instead of Docs API export (incompatible with --tab or --pending-suggestions apply).",
     )
     ex.add_argument(
         "--unescape",
@@ -647,6 +657,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                         unescape=args.unescape,
                         tab_id=args.tab,
                         drive_export=args.drive_export,
+                        pending_suggestions=args.pending_suggestions,
                     )
                 )
             )

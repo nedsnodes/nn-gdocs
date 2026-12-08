@@ -459,10 +459,11 @@ def test_export_incompatible_flags_refused_in_cli_and_mcp(monkeypatch: pytest.Mo
     monkeypatch.setattr(cli, "GoogleDocsClient", make_fail_if_called_client)
     monkeypatch.setattr(mcp_mod, "_client", lambda: make_fail_if_called_client("agy"))
 
-    # CLI: all 3 incompatible combinations exit 2 with output_state="error"
+    # CLI: all 4 incompatible combinations exit 2 with output_state="error"
     for argv in [
         ["-a", "agy", "export", "DOC_1", "--drive-export", "--tab", "t.0"],
         ["-a", "agy", "export", "https://docs.google.com/document/d/DOC_1/edit?tab=t.0", "--drive-export"],
+        ["-a", "agy", "export", "DOC_1", "--drive-export", "--pending-suggestions", "apply"],
         ["-a", "agy", "export", "DOC_1", "--unescape"],
     ]:
         rc = cli.run_nn_gdocs_cli(argv)
@@ -470,13 +471,17 @@ def test_export_incompatible_flags_refused_in_cli_and_mcp(monkeypatch: pytest.Mo
         payload = json.loads(capsys.readouterr().out)
         assert payload["output_state"] == "error"
 
-    # MCP: all 3 incompatible combinations raise ValueError
+    # MCP: incompatible combinations & invalid pending_suggestions raise ValueError
     with pytest.raises(ValueError, match="drive_export"):
         mcp_mod.gdocs_export_md("DOC_1", drive_export=True, tab_id="t.0")
     with pytest.raises(ValueError, match="drive_export"):
         mcp_mod.gdocs_export_md("https://docs.google.com/document/d/DOC_1/edit?tab=t.0", drive_export=True)
+    with pytest.raises(ValueError, match="drive_export"):
+        mcp_mod.gdocs_export_md("DOC_1", drive_export=True, pending_suggestions="apply")
     with pytest.raises(ValueError, match="unescape"):
         mcp_mod.gdocs_export_md("DOC_1", unescape=True)
+    with pytest.raises(ValueError, match="pending_suggestions"):
+        mcp_mod.gdocs_export_md("DOC_1", pending_suggestions="bogus")
 
 
 def test_export_default_tab_errors_and_multitab_dropped_metadata(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -561,3 +566,99 @@ def test_export_default_tab_errors_and_multitab_dropped_metadata(monkeypatch: py
     rc_stale = cli.run_nn_gdocs_cli(["-a", "agy", "export", "https://docs.google.com/document/d/DOC_MULTI/edit?tab=t.deleted"])
     assert rc_stale == 1
     assert json.loads(capsys.readouterr().out)["output_state"] == "not_found"
+
+
+def test_export_pending_suggestions_apply_records_applied_suggestion_ids(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    seen_modes: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        mode = req.url.params.get("suggestionsViewMode", "")
+        seen_modes.append(mode)
+        if mode == "PREVIEW_SUGGESTIONS_ACCEPTED":
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "DOC_SUG",
+                    "tabs": [
+                        {
+                            "tabProperties": {"tabId": "t.0", "title": "Main"},
+                            "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Updated text\n"}}]}}]}},
+                        },
+                        {
+                            "tabProperties": {"tabId": "t.1", "title": "Other"},
+                            "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Other\n"}}]}}]}},
+                        },
+                    ],
+                },
+            )
+        if mode == "SUGGESTIONS_INLINE":
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "DOC_SUG",
+                    "tabs": [
+                        {
+                            "tabProperties": {"tabId": "t.0", "title": "Main"},
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        {
+                                            "paragraph": {
+                                                "elements": [
+                                                    {"textRun": {"content": "Old", "suggestedDeletionIds": ["suggest.b"]}},
+                                                    {"textRun": {"content": "Updated", "suggestedInsertionIds": ["suggest.b"]}},
+                                                    {
+                                                        "textRun": {
+                                                            "content": " text\n",
+                                                            "suggestedTextStyleChanges": {"suggest.a": {"textStyle": {"bold": True}}},
+                                                        }
+                                                    },
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                        {
+                            "tabProperties": {"tabId": "t.1", "title": "Other"},
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        {
+                                            "paragraph": {
+                                                "elements": [{"textRun": {"content": "Skip other tab\n", "suggestedInsertionIds": ["suggest.other_tab"]}}]
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected mode: {mode}")
+
+    monkeypatch.setattr(
+        cli,
+        "GoogleDocsClient",
+        lambda account=None: GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(handler))),
+    )
+
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_SUG", "--pending-suggestions", "apply"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["export_mode"] == "docs_suggestions_applied"
+    assert payload["pending_suggestions"] == "apply"
+    assert payload["markdown"] == "Updated text\n"
+    assert payload["applied_suggestion_ids"] == ["suggest.a", "suggest.b"]
+    assert seen_modes == ["PREVIEW_SUGGESTIONS_ACCEPTED", "SUGGESTIONS_INLINE"]

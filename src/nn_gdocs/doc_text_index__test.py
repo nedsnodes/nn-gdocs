@@ -998,7 +998,7 @@ def test_render_accepted_markdown_headings_lists_hr_tables_and_links() -> None:
         ],
     }
 
-    md = render_accepted_markdown(doc)
+    md = render_accepted_markdown(doc).markdown
     assert md == (
         "Owner: documentation-expert · [NN Home](https://example.com/home)\n"
         "\n"
@@ -1018,7 +1018,7 @@ def test_render_accepted_markdown_headings_lists_hr_tables_and_links() -> None:
 
 
 def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> None:
-    from nn_gdocs.doc_text_index import render_accepted_markdown_with_meta
+    from nn_gdocs.doc_text_index import render_accepted_markdown
 
     doc = {
         "documentId": "DOC_RICH",
@@ -1041,6 +1041,8 @@ def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> Non
                             {"paragraph": {"elements": [{"textRun": {"content": "- Not a bullet\n"}}]}},
                             {"paragraph": {"elements": [{"textRun": {"content": "+ Not a plus bullet\n"}}]}},
                             {"paragraph": {"elements": [{"textRun": {"content": "1. Not a list\n"}}]}},
+                            {"paragraph": {"elements": [{"textRun": {"content": "1) Not an ordered paren list\n"}}]}},
+                            {"paragraph": {"elements": [{"textRun": {"content": "  # Leading space not heading\n"}}]}},
                             # 2. Bold, italic, bold+italic, monospace code (adjacent merge + outer whitespace)
                             {
                                 "paragraph": {
@@ -1067,7 +1069,7 @@ def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> Non
                                         {"textRun": {"content": "Ask "}},
                                         {"person": {"personProperties": {"name": "Alice Smith", "email": "alice@example.com"}}},
                                         {"textRun": {"content": " or see "}},
-                                        {"richLink": {"richLinkProperties": {"title": "NN Spec", "uri": "https://example.com/spec"}}},
+                                        {"richLink": {"richLinkProperties": {"title": "NN Spec", "uri": "https://example.com/spec_(v2)"}}},
                                         {"textRun": {"content": " ("}},
                                         {"textRun": {"content": "Section 2", "textStyle": {"link": {"headingId": "h.abc"}}}},
                                         {"textRun": {"content": ", "}},
@@ -1084,7 +1086,7 @@ def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> Non
                             {
                                 "paragraph": {
                                     "elements": [
-                                        {"textRun": {"content": "First line\x0b# Second line\x0b"}},
+                                        {"textRun": {"content": "First line\x0b# Second line\x0b1) Third line\x0b"}},
                                         {"textRun": {"content": "Bold A\x0bBold B\n", "textStyle": {"bold": True}}},
                                     ]
                                 }
@@ -1100,7 +1102,7 @@ def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> Non
         ],
     }
 
-    res = render_accepted_markdown_with_meta(doc)
+    res = render_accepted_markdown(doc)
     assert res.tab_id == "t.0"
     assert res.tab_count == 2
     assert res.skipped_tabs == [{"tab_id": "t.1", "title": "Appendix"}]
@@ -1116,12 +1118,17 @@ def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> Non
         "\n"
         "1\\. Not a list\n"
         "\n"
+        "1\\) Not an ordered paren list\n"
+        "\n"
+        "\\# Leading space not heading\n"
+        "\n"
         "Use **bold span** and  *italic* and ***both*** plus `src/nn/<node>` and `` a `tick` ``\n"
         "\n"
-        "Ask Alice Smith or see [NN Spec](https://example.com/spec) (Section 2, Bookmark).\n"
+        "Ask Alice Smith or see [NN Spec](https://example.com/spec_%28v2%29) (Section 2, Bookmark).\n"
         "\n"
         "First line  \n"
         "\\# Second line  \n"
+        "1\\) Third line  \n"
         "**Bold A**  \n"
         "**Bold B**\n"
     )
@@ -1223,7 +1230,7 @@ def test_render_accepted_markdown_nested_list_indentation_counter_reset_and_rich
         ],
     }
 
-    md = render_accepted_markdown(doc)
+    md = render_accepted_markdown(doc).markdown
     assert md == (
         "1. Step one\n"
         "   - Sub bullet\n"

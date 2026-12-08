@@ -86,12 +86,15 @@ def gdocs_export_md(
     unescape: bool = False,
     tab_id: str | None = None,
     drive_export: bool = False,
+    pending_suggestions: str = "exclude",
 ) -> dict[str, Any]:
-    """Export accepted Google Doc content to Markdown.
+    """Export Google Doc content to Markdown.
 
-    By default (``drive_export=False``), exports only accepted text via Docs API
-    ``PREVIEW_WITHOUT_SUGGESTIONS`` (never baking in pending Suggested Edits). Pass
-    ``drive_export=True`` to use Drive's raw Markdown export (with optional ``unescape=True``).
+    By default (``drive_export=False``, ``pending_suggestions="exclude"``), exports only
+    already-accepted text via Docs API ``PREVIEW_WITHOUT_SUGGESTIONS``. Pass
+    ``pending_suggestions="apply"`` to export via ``PREVIEW_SUGGESTIONS_ACCEPTED`` with
+    ``applied_suggestion_ids`` recorded in the result JSON. Pass ``drive_export=True`` to
+    use Drive's raw Markdown export (with optional ``unescape=True``).
     Writing to ``output_path`` over MCP requires ``NN_GDOCS_EXPORT_DIR``.
     """
     allowed_dir: str | None = None
@@ -108,6 +111,7 @@ def gdocs_export_md(
             unescape=unescape,
             tab_id=tab_id,
             drive_export=drive_export,
+            pending_suggestions=pending_suggestions,  # type: ignore[arg-type]
         )
 
 

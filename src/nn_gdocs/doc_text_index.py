@@ -677,8 +677,8 @@ _HEADING_PREFIX_MAP = {
     "HEADING_6": "###### ",
 }
 _MD_ESCAPE_RE = re.compile(r"([\\`*_[\]<>~|])")
-_LINE_START_PUNCT_RE = re.compile(r"^([#\-+])(?=\s|#|-|$)")
-_LINE_START_ORDERED_RE = re.compile(r"^(\d+)\.(?=\s|$)")
+_LINE_START_PUNCT_RE = re.compile(r"^([ \t]*)([#\-+])(?=\s|#|-|$)")
+_LINE_START_ORDERED_RE = re.compile(r"^([ \t]*)(\d+)([.)])(?=\s|$)")
 _MONOSPACE_FONTS = frozenset(
     {
         "anonymous pro",
@@ -729,8 +729,8 @@ def _escape_markdown_text(text: str) -> str:
 
 
 def _escape_line_start(line: str) -> str:
-    line = _LINE_START_PUNCT_RE.sub(r"\\\1", line)
-    return _LINE_START_ORDERED_RE.sub(r"\1\\.", line)
+    line = _LINE_START_PUNCT_RE.sub(r"\1\\\2", line)
+    return _LINE_START_ORDERED_RE.sub(r"\1\2\\\3", line)
 
 
 def _format_code_span(text: str, *, in_table: bool) -> str:
@@ -744,7 +744,7 @@ def _format_code_span(text: str, *, in_table: bool) -> str:
 
 
 def _encode_markdown_url(url: str) -> str:
-    return url.replace(" ", "%20").replace("|", "%7C")
+    return url.replace(" ", "%20").replace("|", "%7C").replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E")
 
 
 def _render_styled_text(
@@ -1072,13 +1072,44 @@ def _render_accepted_blocks(
     return blocks
 
 
-def render_accepted_markdown_with_meta(
+def collect_tab_suggestion_ids(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> list[str]:
+    """Return sorted unique suggestion IDs present in the selected tab of a ``SUGGESTIONS_INLINE`` doc."""
+    doc_tab, _ = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
+    found: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key.startswith("suggested"):
+                    if isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, str) and item:
+                                found.add(item)
+                    elif isinstance(value, dict):
+                        for sid in value:
+                            if isinstance(sid, str) and sid:
+                                found.add(sid)
+                _walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(doc_tab)
+    return sorted(found)
+
+
+def render_accepted_markdown(
     doc: dict[str, Any],
     *,
     tab_id: str | None = None,
     tab_id_only: bool = False,
 ) -> AcceptedMarkdownResult:
-    """Render a Docs API ``PREVIEW_WITHOUT_SUGGESTIONS`` document tab as clean Git Markdown with metadata."""
+    """Render a Docs API preview document tab as clean Git Markdown with tab and dropped-element results."""
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     flat_tabs = _flatten_tabs(doc.get("tabs") or [])
     tab_count = len(flat_tabs) if flat_tabs else 1
@@ -1115,16 +1146,6 @@ def render_accepted_markdown_with_meta(
         skipped_tabs=skipped_tabs,
         dropped_elements=dropped,
     )
-
-
-def render_accepted_markdown(
-    doc: dict[str, Any],
-    *,
-    tab_id: str | None = None,
-    tab_id_only: bool = False,
-) -> str:
-    """Render a Docs API ``PREVIEW_WITHOUT_SUGGESTIONS`` document tab as clean Git Markdown."""
-    return render_accepted_markdown_with_meta(doc, tab_id=tab_id, tab_id_only=tab_id_only).markdown
 
 
 def render_document_markdown(
