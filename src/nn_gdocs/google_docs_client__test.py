@@ -28,6 +28,7 @@ from nn_gdocs.google_docs_client import (
     extract_doc_id,
     extract_folder_id,
     parse_inline_links,
+    plan_table_column_widths,
     unescape_google_markdown,
 )
 
@@ -1395,3 +1396,525 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
         "tabId": "t.0",
     }
     assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}
+
+
+def _make_table_element(start_index: int, rows: list[list[str]]) -> dict[str, Any]:
+    return {
+        "startIndex": start_index,
+        "table": {
+            "tableRows": [
+                {
+                    "tableCells": [
+                        {"content": [{"paragraph": {"elements": [{"textRun": {"content": text + "\n"}}]}}]}
+                        for text in row
+                    ]
+                }
+                for row in rows
+            ],
+            "tableStyle": {
+                "tableColumnProperties": [
+                    {"widthType": "FIXED_WIDTH", "width": {"magnitude": 200.0, "unit": "PT"}}
+                    for _ in range(max(len(r) for r in rows))
+                ]
+            },
+        },
+    }
+
+
+def test_plan_table_column_widths_unifies_same_header_tables_and_warns_without_deleting() -> None:
+    t1 = _make_table_element(
+        10,
+        [
+            ["Document", "Summary"],
+            ["NN Goals", "One-page agent summary of the project goals and operating principles."],
+            ["NN Glossary", "Canonical terms used across design documents and code reviews."],
+        ],
+    )
+    t2 = _make_table_element(
+        200,
+        [
+            ["Document", "Summary"],
+            [
+                "NN Python Tooling & Pre-Tool Hooks",
+                "Workflow commands, pyproject settings, ruff rules, and CI checks enforced across all PRs.",
+            ],
+            [
+                "NN Machine Setup (Mac & ned-box)",
+                "Dual-machine topology, canonical worktree paths, virtual environments, and bootstrap order.",
+            ],
+        ],
+    )
+    t3_short = _make_table_element(
+        500,
+        [
+            ["Key", "Value"],
+            ["mode", "pageless"],
+            ["owner", "tools-manager"],
+        ],
+    )
+    t4_warn = _make_table_element(
+        700,
+        [
+            ["Item", "Notes", ""],
+            ["Alpha", "Longer note text here that wraps nicely across the prose column.", ""],
+            ["Beta", "Jagged row missing col 3"],
+        ],
+    )
+    raw_doc = {
+        "documentId": "DOC_TBL_1",
+        "revisionId": "rev-1",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {"body": {"content": [t1, t2, t3_short, t4_warn]}},
+            }
+        ],
+    }
+
+    plan = plan_table_column_widths(raw_doc)
+    tables = plan["tables"]
+    assert len(tables) == 4
+    # T1 and T2 share ['Document', 'Summary'] -> identical widths across sections!
+    assert tables[0]["widths_pt"] == tables[1]["widths_pt"]
+    doc_w, sum_w = tables[0]["widths_pt"]
+    assert 190.0 <= doc_w <= 245.0  # tight fit for ~32-34 char doc names
+    assert sum_w >= 695.0  # wide prose summary column taking remaining budget
+    assert round(doc_w + sum_w, 1) == 940.0
+
+    # T3 (['Key', 'Value']) stays tight and independent, not stretched to 940 PT.
+    assert sum(tables[2]["widths_pt"]) < 300.0
+
+    # T4 triggers empty-column and jagged-row warnings and NEVER emits deleteTableColumn.
+    assert any("Table 4 column 3 is completely empty" in w for w in plan["warnings"])
+    assert any("Table 4 row 3 has 2 cell(s), expected 3" in w for w in plan["warnings"])
+    assert all("deleteTableColumn" not in req for req in plan["requests"])
+
+    # Invalid widths raise ValueError (including max_label_col_pt).
+    with pytest.raises(ValueError, match="target_width_pt"):
+        plan_table_column_widths(raw_doc, target_width_pt=0)
+    with pytest.raises(ValueError, match="min_col_pt"):
+        plan_table_column_widths(raw_doc, min_col_pt=float("nan"))
+    with pytest.raises(ValueError, match="max_label_col_pt"):
+        plan_table_column_widths(raw_doc, max_label_col_pt=-10)
+
+
+def test_plan_table_widths_small_group_outlier_nested_table_multiline_bullets_cjk_and_paged() -> None:
+    # 1. Small-group outlier (5x 32-char + 1x 46-char): outlier wraps instead of widening col 1.
+    outlier_tbl = _make_table_element(
+        10,
+        [
+            ["Document", "Summary"],
+            ["A" * 32, "Prose summary text explaining what this document covers in detail."],
+            ["B" * 32, "Prose summary text explaining what this document covers in detail."],
+            ["C" * 32, "Prose summary text explaining what this document covers in detail."],
+            ["D" * 32, "Prose summary text explaining what this document covers in detail."],
+            ["E" * 32, "Prose summary text explaining what this document covers in detail."],
+            ["F" * 46, "Prose summary text explaining what this document covers in detail."],
+        ],
+    )
+    # 2. Multi-paragraph short-bullet cell: measured by longest paragraph, stays compact label!
+    bullet_cell = {
+        "content": [
+            {"paragraph": {"elements": [{"textRun": {"content": f"Item {i}\n"}}]}}
+            for i in range(1, 6)
+        ]
+    }
+    prose_cell = {
+        "content": [
+            {
+                "paragraph": {
+                    "elements": [
+                        {
+                            "textRun": {
+                                "content": "Long prose explanation covering all five short bullet items cleanly.\n"
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    bullet_tbl = {
+        "startIndex": 300,
+        "table": {
+            "tableRows": [
+                {
+                    "tableCells": [
+                        {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Items\n"}}]}}]},
+                        {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Details\n"}}]}}]},
+                    ]
+                },
+                {"tableCells": [bullet_cell, prose_cell]},
+            ],
+            "tableStyle": {"tableColumnProperties": []},
+        },
+    }
+    # 3. Nested table inside a cell: skipped with a warning (zero resize requests for it).
+    nested_tbl = {
+        "startIndex": 500,
+        "table": {
+            "tableRows": [
+                {
+                    "tableCells": [
+                        {"content": [{"table": {"tableRows": []}}]},
+                        {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Note\n"}}]}}]},
+                    ]
+                }
+            ],
+            "tableStyle": {"tableColumnProperties": []},
+        },
+    }
+    # 4. CJK wide characters get wider allocation than the same number of ASCII chars.
+    cjk_tbl = _make_table_element(
+        700,
+        [
+            ["項目", "概要"],
+            ["日本語テスト文字列", "ASCII " + "x" * 60],
+        ],
+    )
+    ascii_tbl = _make_table_element(
+        900,
+        [
+            ["Item", "Desc"],
+            ["123456789", "ASCII " + "x" * 60],
+        ],
+    )
+    raw_doc = {
+        "documentId": "DOC_EDGE_1",
+        "revisionId": "rev-1",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "documentStyle": {
+                        "pageSize": {"width": {"magnitude": 612, "unit": "PT"}},
+                        "marginLeft": {"magnitude": 72, "unit": "PT"},
+                        "marginRight": {"magnitude": 72, "unit": "PT"},
+                    },
+                    "body": {"content": [outlier_tbl, bullet_tbl, nested_tbl, cjk_tbl, ascii_tbl]},
+                },
+            }
+        ],
+    }
+
+    plan = plan_table_column_widths(raw_doc, pageless=True)
+    # Outlier table (5x 32-char + 1x 46-char): classified as label and given max_label_col_pt (245 PT)
+    # because the 46-char outlier exceeds the 1-line label ceiling (36 chars) without exceeding 2x it.
+    assert plan["tables"][0]["widths_pt"] == [245.0, 695.0]
+    # Bullet table: col 0 stays compact (< 120 PT), col 1 gets prose width (> 800 PT).
+    assert plan["tables"][1]["widths_pt"][0] < 120.0
+    assert plan["tables"][1]["widths_pt"][1] > 800.0
+    # Nested table was skipped with warning and emitted zero requests for startIndex=500.
+    assert any("nested table" in w.lower() for w in plan["warnings"])
+    assert all(
+        r["updateTableColumnProperties"]["tableStartLocation"]["index"] != 500 for r in plan["requests"]
+    )
+    # CJK label column wider than same-char-count ASCII label column.
+    assert plan["tables"][2]["widths_pt"][0] > plan["tables"][3]["widths_pt"][0]
+
+    # Paged mode (--no-pageless on a paged doc, target_width_pt=None) uses printable Letter width 468 PT.
+    paged = plan_table_column_widths(raw_doc, target_width_pt=None, pageless=False)
+    assert paged["target_width_pt"] == 468.0
+    assert round(sum(paged["tables"][0]["widths_pt"]), 1) == 468.0
+
+
+def test_plan_table_widths_n1_n2_long_outliers_and_n3_no_pageless_on_pageless_doc() -> None:
+    # N1 probe: Document | Summary with "Short", "Short too", and one 150-char summary ->
+    # Summary exceeds 2x label limit so it stays a wide prose column (not squeezed to 77.8 PT!).
+    n1_tbl = _make_table_element(
+        10,
+        [
+            ["Document", "Summary"],
+            ["Doc A", "Short"],
+            ["Doc B", "Short too"],
+            ["Doc C", "X" * 150],
+        ],
+    )
+    # N2 probe: Status | Notes with 6x "n/a" and 2 long notes -> NO 75% cliff!
+    n2_tbl = _make_table_element(
+        200,
+        [
+            ["Status", "Notes"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["warn", "Long note explaining the exact failure mode and remediation steps in detail."],
+            ["warn", "Another long note explaining a separate operational finding and next step."],
+        ],
+    )
+    raw_pageless = {
+        "documentId": "DOC_N123",
+        "revisionId": "rev-1",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "documentStyle": {
+                        "documentFormat": {"documentMode": "PAGELESS"},
+                        "pageSize": {"width": {"magnitude": 612, "unit": "PT"}},
+                        "marginLeft": {"magnitude": 72, "unit": "PT"},
+                        "marginRight": {"magnitude": 72, "unit": "PT"},
+                    },
+                    "body": {"content": [n1_tbl, n2_tbl]},
+                },
+            }
+        ],
+    }
+
+    # N3 probe: --no-pageless (pageless=False, target_width_pt=None) on an ALREADY-PAGELESS doc
+    # keeps the 940 PT Pageless target width instead of shrinking to 468 PT!
+    plan = plan_table_column_widths(raw_pageless, target_width_pt=None, pageless=False)
+    assert plan["target_width_pt"] == 940.0
+    assert plan["tables"][0]["widths_pt"] == [75.0, 865.0]
+    assert plan["tables"][1]["widths_pt"] == [75.0, 865.0]
+
+
+def test_format_tables_dry_run_live_apply_cli_and_mcp(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent_payloads: list[dict[str, Any]] = []
+    raw_doc = {
+        "documentId": "DOC_FMT_1",
+        "revisionId": "rev-5",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            _make_table_element(
+                                10,
+                                [
+                                    ["Document", "Summary"],
+                                    [
+                                        "NN Named Agents Lifecycle",
+                                        "Operational lifecycle of long-lived named agents from creation to retirement.",
+                                    ],
+                                ],
+                            )
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=raw_doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            body = json.loads(request.content.decode("utf-8"))
+            sent_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={"writeControl": {"requiredRevisionId": "rev-6"}, "replies": [{}]},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # Dry run makes zero batchUpdate calls.
+    dry = client.format_tables("DOC_FMT_1", dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["tables_formatted"] == 1
+    assert sent_payloads == []
+
+    # Live apply sends updateDocumentStyle (PAGELESS) + updateTableColumnProperties with revision guard
+    # and tabId inside tableStartLocation.
+    applied = client.format_tables("DOC_FMT_1")
+    assert applied["dry_run"] is False
+    assert applied["changed"] is True
+    assert applied["revision_id"] == "rev-6"
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["writeControl"] == {"requiredRevisionId": "rev-5"}
+    reqs = sent_payloads[0]["requests"]
+    assert reqs[0]["updateDocumentStyle"]["documentStyle"]["documentFormat"]["documentMode"] == "PAGELESS"
+    assert [r["updateTableColumnProperties"]["columnIndices"] for r in reqs[1:]] == [[0], [1]]
+    assert all(
+        r["updateTableColumnProperties"]["tableStartLocation"]["tabId"] == "t.0" for r in reqs[1:]
+    )
+
+    # Re-running when Pageless and widths already match skips batchUpdate and reports changed=False.
+    planned_widths = applied["tables"][0]["widths_pt"]
+    raw_doc["tabs"][0]["documentTab"]["documentStyle"] = {
+        "documentFormat": {"documentMode": "PAGELESS"}
+    }
+    raw_doc["tabs"][0]["documentTab"]["body"]["content"][0]["table"]["tableStyle"][
+        "tableColumnProperties"
+    ] = [
+        {"widthType": "FIXED_WIDTH", "width": {"magnitude": w, "unit": "PT"}} for w in planned_widths
+    ]
+    noop = client.format_tables("DOC_FMT_1")
+    assert noop["changed"] is False
+    assert len(sent_payloads) == 1  # still only 1 batchUpdate
+
+    # CLI and MCP wire through cleanly (including min_col_pt, max_label_col_pt, expected_revision_id).
+    from nn_gdocs import nn_gdocs__cli as cli
+
+    class _FakeFormatClient:
+        def __init__(self, account: str | None = None) -> None:
+            self.account = account
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def format_tables(
+            self,
+            doc: str,
+            *,
+            tab_id: str | None = None,
+            target_width_pt: float | None = None,
+            min_col_pt: float = 75.0,
+            max_label_col_pt: float = 245.0,
+            expected_revision_id: str | None = None,
+            pageless: bool = True,
+            dry_run: bool = False,
+        ) -> dict[str, Any]:
+            return {
+                "doc": doc,
+                "target_width_pt": target_width_pt,
+                "min_col_pt": min_col_pt,
+                "max_label_col_pt": max_label_col_pt,
+                "expected_revision_id": expected_revision_id,
+                "pageless": pageless,
+                "dry_run": dry_run,
+            }
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", _FakeFormatClient)
+    monkeypatch.setattr(mcp_server, "_client", lambda: _FakeFormatClient())
+
+    assert (
+        cli.run_nn_gdocs_cli(
+            [
+                "format-tables",
+                "DOC_FMT_1",
+                "--target-width",
+                "960",
+                "--max-label-col",
+                "220",
+                "--expected-revision-id",
+                "rev-5",
+                "--no-pageless",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out == {
+        "doc": "DOC_FMT_1",
+        "target_width_pt": 960.0,
+        "min_col_pt": 75.0,
+        "max_label_col_pt": 220.0,
+        "expected_revision_id": "rev-5",
+        "pageless": False,
+        "dry_run": True,
+    }
+
+    mcp_out = mcp_server.gdocs_format_tables(
+        "DOC_FMT_1",
+        target_width_pt=900.0,
+        min_col_pt=80.0,
+        max_label_col_pt=210.0,
+        expected_revision_id="rev-5",
+        dry_run=True,
+    )
+    assert mcp_out == {
+        "doc": "DOC_FMT_1",
+        "target_width_pt": 900.0,
+        "min_col_pt": 80.0,
+        "max_label_col_pt": 210.0,
+        "expected_revision_id": "rev-5",
+        "pageless": True,
+        "dry_run": True,
+    }
+
+
+def test_format_tables_error_paths_revision_guards_tabs_and_empty_doc() -> None:
+    calls: list[tuple[str, str]] = []
+    state: dict[str, Any] = {
+        "doc": {
+            "documentId": "DOC_ERR_1",
+            "revisionId": "rev-10",
+            "tabs": [
+                {
+                    "tabProperties": {"tabId": "t.1", "title": "Dup"},
+                    "documentTab": {
+                        "body": {
+                            "content": [
+                                _make_table_element(
+                                    10,
+                                    [["Doc", "Summary"], ["A", "Long summary text here for testing."]],
+                                )
+                            ]
+                        }
+                    },
+                },
+                {
+                    "tabProperties": {"tabId": "t.2", "title": "Dup"},
+                    "documentTab": {"body": {"content": []}},
+                },
+            ],
+        },
+        "batch_status": 200,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.method == "GET":
+            return httpx.Response(200, json=state["doc"])
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            if state["batch_status"] >= 400:
+                return httpx.Response(
+                    state["batch_status"],
+                    json={"error": {"status": "INVALID_ARGUMENT", "message": "revision mismatch"}},
+                )
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # 1. Invalid width rejected BEFORE fetching the doc (zero HTTP calls!).
+    with pytest.raises(ValueError, match="max_label_col_pt"):
+        client.format_tables("DOC_ERR_1", max_label_col_pt=0)
+    assert calls == []
+
+    # 2. expected_revision_id mismatch refuses with zero batchUpdate calls.
+    with pytest.raises(ValueError, match="Revision mismatch"):
+        client.format_tables("DOC_ERR_1", expected_revision_id="rev-old")
+    assert all(":batchUpdate" not in url for _, url in calls)
+
+    # 3. Server-side requiredRevisionId HTTP 400 raises RuntimeError.
+    state["batch_status"] = 400
+    with pytest.raises(RuntimeError, match="INVALID_ARGUMENT"):
+        client.format_tables("DOC_ERR_1", tab_id="t.1")
+    state["batch_status"] = 200
+
+    # 4. Missing revisionId refuses without calling batchUpdate.
+    calls.clear()
+    state["doc"]["revisionId"] = None
+    with pytest.raises(ValueError, match="missing revisionId"):
+        client.format_tables("DOC_ERR_1", tab_id="t.1")
+    assert all(":batchUpdate" not in url for _, url in calls)
+    state["doc"]["revisionId"] = "rev-10"
+
+    # 5. Unknown tab, ambiguous tab title, and URL ?tab= id_only title rejection.
+    with pytest.raises(ValueError, match="not found"):
+        client.format_tables("DOC_ERR_1", tab_id="t.missing")
+    with pytest.raises(ValueError, match="Ambiguous tab title"):
+        client.format_tables("DOC_ERR_1", tab_id="Dup")
+    with pytest.raises(ValueError, match="not found"):
+        client.format_tables("https://docs.google.com/document/d/DOC_ERR_1/edit?tab=Dup")
+
+    # 6. --no-pageless on a tab with zero tables sends zero batchUpdate and returns changed=False.
+    calls.clear()
+    res_empty = client.format_tables("DOC_ERR_1", tab_id="t.2", pageless=False)
+    assert res_empty["changed"] is False
+    assert res_empty["tables_formatted"] == 0
+    assert all(":batchUpdate" not in url for _, url in calls)

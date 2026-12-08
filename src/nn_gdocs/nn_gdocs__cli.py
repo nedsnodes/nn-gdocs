@@ -314,6 +314,46 @@ def build_parser() -> argparse.ArgumentParser:
     lk.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
     lk.add_argument("--tab", help="Optional tab ID or title.")
 
+    # format-tables
+    ft = sub.add_parser(
+        "format-tables",
+        help="Resize all tables in one tab (default: first tab) to consistent content-fit widths.",
+    )
+    ft.add_argument("doc", help="Document ID or URL.")
+    ft.add_argument("--tab", help="Optional tab ID or title (defaults to the first tab).")
+    ft.add_argument(
+        "--target-width",
+        type=float,
+        default=None,
+        help="Target total table width in points (default: 940 for Pageless, or page width minus margins with --no-pageless).",
+    )
+    ft.add_argument(
+        "--min-col",
+        type=float,
+        default=75.0,
+        help="Minimum column width in points (default: 75).",
+    )
+    ft.add_argument(
+        "--max-label-col",
+        type=float,
+        default=245.0,
+        help="Maximum tight-fit width for short/label columns in points (default: 245).",
+    )
+    ft.add_argument(
+        "--expected-revision-id",
+        help="Fail cleanly if the document revision changed since this revision ID (e.g. from --dry-run).",
+    )
+    ft.add_argument(
+        "--no-pageless",
+        action="store_true",
+        help="Keep existing page mode (using printable page width by default) and only update table column widths.",
+    )
+    ft.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan widths and warnings without modifying the Google Doc.",
+    )
+
     # comment
     cm = sub.add_parser("comment", help="Add a native text-anchored inline comment.")
     cm.add_argument("doc", help="Document ID or URL.")
@@ -448,6 +488,19 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 tab_id=args.tab,
             )
             _print_json(res.model_dump())
+        elif args.command == "format-tables":
+            _print_json(
+                client.format_tables(
+                    args.doc,
+                    tab_id=args.tab,
+                    target_width_pt=args.target_width,
+                    min_col_pt=args.min_col,
+                    max_label_col_pt=args.max_label_col,
+                    expected_revision_id=args.expected_revision_id,
+                    pageless=not args.no_pageless,
+                    dry_run=args.dry_run,
+                )
+            )
         elif args.command == "comment":
             res = client.comment(
                 args.doc,
