@@ -436,3 +436,128 @@ def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pyt
     out_suggest = mcp_mod.gdocs_suggest_replace("DOC_1", find="a", replace="b", dry_run=True)
     assert out_suggest["dry_run"] is True
     assert out_suggest["last_edit"] is None
+
+
+def test_export_incompatible_flags_refused_in_cli_and_mcp(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import httpx
+
+    from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    def make_fail_if_called_client(account: str | None = None) -> GoogleDocsClient:
+        def fail_handler(req: httpx.Request) -> httpx.Response:
+            raise AssertionError(f"Should refuse before hitting network: {req.method} {req.url}")
+
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(fail_handler)))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_fail_if_called_client)
+    monkeypatch.setattr(mcp_mod, "_client", lambda: make_fail_if_called_client("agy"))
+
+    # CLI: all 3 incompatible combinations exit 2 with output_state="error"
+    for argv in [
+        ["-a", "agy", "export", "DOC_1", "--drive-export", "--tab", "t.0"],
+        ["-a", "agy", "export", "https://docs.google.com/document/d/DOC_1/edit?tab=t.0", "--drive-export"],
+        ["-a", "agy", "export", "DOC_1", "--unescape"],
+    ]:
+        rc = cli.run_nn_gdocs_cli(argv)
+        assert rc == 2, f"Expected exit 2 for {argv}, got {rc}"
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["output_state"] == "error"
+
+    # MCP: all 3 incompatible combinations raise ValueError
+    with pytest.raises(ValueError, match="drive_export"):
+        mcp_mod.gdocs_export_md("DOC_1", drive_export=True, tab_id="t.0")
+    with pytest.raises(ValueError, match="drive_export"):
+        mcp_mod.gdocs_export_md("https://docs.google.com/document/d/DOC_1/edit?tab=t.0", drive_export=True)
+    with pytest.raises(ValueError, match="unescape"):
+        mcp_mod.gdocs_export_md("DOC_1", unescape=True)
+
+
+def test_export_default_tab_errors_and_multitab_dropped_metadata(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    multi_tab_doc = {
+        "documentId": "DOC_MULTI",
+        "title": "Multi Tab",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Notes"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Hello"}},
+                                        {"footnoteReference": {"footnoteId": "kix.f1"}},
+                                        {"inlineObjectElement": {"inlineObjectId": "kix.i1"}},
+                                        {"textRun": {"content": "\n"}},
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+            },
+            {
+                "tabProperties": {"tabId": "t.1", "title": "Notes"},
+                "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Second\n"}}]}}]}},
+            },
+            {
+                "tabProperties": {"tabId": "t.2", "title": "t.deleted"},
+                "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Trap title\n"}}]}}]}},
+            },
+        ],
+    }
+
+    def make_client(account: str | None = None) -> GoogleDocsClient:
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=multi_tab_doc))
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_client)
+
+    # Default export reports tab_id, tab_count, skipped_tabs, dropped_elements, and warnings
+    rc_ok = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI"])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["export_mode"] == "docs_accepted"
+    assert out_ok["tab_id"] == "t.0"
+    assert out_ok["tab_count"] == 3
+    assert len(out_ok["skipped_tabs"]) == 2
+    assert out_ok["dropped_elements"] == {"footnotes": 1, "images": 1}
+    assert len(out_ok["warnings"]) == 2
+
+    # Unknown --tab -> exit 1 (not_found)
+    rc_missing = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI", "--tab", "t.nonexistent"])
+    assert rc_missing == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "not_found"
+
+    # Ambiguous --tab title -> exit 2 (error)
+    rc_ambig = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI", "--tab", "Notes"])
+    assert rc_ambig == 2
+    out_ambig = json.loads(capsys.readouterr().out)
+    assert out_ambig["output_state"] == "error"
+    assert "Ambiguous" in out_ambig["reasons"][0]
+
+    # Empty --tab -> exit 2 (error)
+    rc_empty = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI", "--tab", "   "])
+    assert rc_empty == 2
+    assert json.loads(capsys.readouterr().out)["output_state"] == "error"
+
+    # Stale ?tab=t.deleted URL must NOT fall back to title "t.deleted" -> exit 1 (not_found)
+    rc_stale = cli.run_nn_gdocs_cli(["-a", "agy", "export", "https://docs.google.com/document/d/DOC_MULTI/edit?tab=t.deleted"])
+    assert rc_stale == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "not_found"

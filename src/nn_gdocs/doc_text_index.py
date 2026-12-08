@@ -676,53 +676,290 @@ _HEADING_PREFIX_MAP = {
     "HEADING_5": "##### ",
     "HEADING_6": "###### ",
 }
+_MD_ESCAPE_RE = re.compile(r"([\\`*_[\]<>~|])")
+_LINE_START_PUNCT_RE = re.compile(r"^([#\-+])(?=\s|#|-|$)")
+_LINE_START_ORDERED_RE = re.compile(r"^(\d+)\.(?=\s|$)")
+_MONOSPACE_FONTS = frozenset(
+    {
+        "anonymous pro",
+        "consolas",
+        "courier",
+        "courier new",
+        "cousine",
+        "droid sans mono",
+        "fira code",
+        "fira mono",
+        "ibm plex mono",
+        "inconsolata",
+        "jetbrains mono",
+        "menlo",
+        "monaco",
+        "overpass mono",
+        "pt mono",
+        "roboto mono",
+        "sf mono",
+        "share tech mono",
+        "source code pro",
+        "space mono",
+        "ubuntu mono",
+    }
+)
 
 
-def _render_accepted_paragraph_runs(elements: list[dict[str, Any]]) -> str:
-    """Render accepted paragraph runs as plain text + merged inline ``[label](url)`` links.
+@dataclass(frozen=True)
+class AcceptedMarkdownResult:
+    """Rendered accepted Markdown plus tab and dropped-element metadata."""
 
-    Skips any ``suggestedInsertionIds`` runs defensively and merges consecutive runs
-    sharing the exact same link URL so split runs never produce broken adjacent links.
-    """
-    segments: list[tuple[str, str | None]] = []  # (text, link_url)
-    for pe in elements:
-        tr = pe.get("textRun")
-        if not tr:
+    markdown: str
+    tab_id: str | None
+    tab_count: int
+    skipped_tabs: list[dict[str, Any]]
+    dropped_elements: dict[str, int]
+
+
+def _is_monospace_font(font_family: str | None) -> bool:
+    if not font_family:
+        return False
+    low = font_family.strip().lower()
+    return low in _MONOSPACE_FONTS or "mono" in low or "courier" in low or "consolas" in low
+
+
+def _escape_markdown_text(text: str) -> str:
+    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+
+
+def _escape_line_start(line: str) -> str:
+    line = _LINE_START_PUNCT_RE.sub(r"\\\1", line)
+    return _LINE_START_ORDERED_RE.sub(r"\1\\.", line)
+
+
+def _format_code_span(text: str, *, in_table: bool) -> str:
+    code = text.replace("|", r"\|") if in_table else text
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", code)), default=0)
+    fence = "`" * (max_ticks + 1)
+    needs_pad = code.startswith("`") or code.endswith("`") or (len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip())
+    if needs_pad:
+        return f"{fence} {code} {fence}"
+    return f"{fence}{code}{fence}"
+
+
+def _encode_markdown_url(url: str) -> str:
+    return url.replace(" ", "%20").replace("|", "%7C")
+
+
+def _render_styled_text(
+    text: str,
+    *,
+    is_code: bool,
+    is_bold: bool,
+    is_italic: bool,
+    line_break: str,
+    in_table: bool,
+) -> str:
+    pieces = text.split("\x0b")
+    rendered_pieces: list[str] = []
+    for piece in pieces:
+        lead_len = len(piece) - len(piece.lstrip(" \t\n"))
+        trail_len = len(piece) - len(piece.rstrip(" \t\n"))
+        core = piece[lead_len : len(piece) - trail_len if trail_len else len(piece)]
+        lead = piece[:lead_len]
+        trail = piece[len(piece) - trail_len :] if trail_len else ""
+        if not core:
+            rendered_pieces.append(piece)
             continue
-        if tr.get("suggestedInsertionIds"):
-            continue
-        txt = tr.get("content", "")
+        formatted = _format_code_span(core, in_table=in_table) if is_code else _escape_markdown_text(core)
+        if is_bold and is_italic:
+            formatted = f"***{formatted}***"
+        elif is_bold:
+            formatted = f"**{formatted}**"
+        elif is_italic:
+            formatted = f"*{formatted}*"
+        rendered_pieces.append(f"{lead}{formatted}{trail}")
+    return line_break.join(rendered_pieces)
+
+
+def _merge_styled_runs(runs: list[tuple[str, bool, bool, bool]]) -> list[tuple[str, bool, bool, bool]]:
+    merged: list[tuple[str, bool, bool, bool]] = []
+    for txt, is_code, is_bold, is_italic in runs:
         if not txt:
             continue
-        url = (tr.get("textStyle") or {}).get("link", {}).get("url")
-        link_url = str(url) if isinstance(url, str) and url else None
-        if segments and segments[-1][1] == link_url:
-            segments[-1] = (segments[-1][0] + txt, link_url)
+        if merged and merged[-1][1:] == (is_code, is_bold, is_italic):
+            merged[-1] = (merged[-1][0] + txt, is_code, is_bold, is_italic)
         else:
-            segments.append((txt, link_url))
+            merged.append((txt, is_code, is_bold, is_italic))
+    return merged
+
+
+def _split_runs_whitespace(
+    runs: list[tuple[str, bool, bool, bool]],
+) -> tuple[str, list[tuple[str, bool, bool, bool]], str]:
+    """Pull leading and trailing whitespace outside a sequence of styled runs."""
+    if not runs:
+        return "", [], ""
+    lead_parts: list[str] = []
+    trimmed = list(runs)
+    while trimmed:
+        txt, is_code, is_bold, is_italic = trimmed[0]
+        stripped = txt.lstrip(" \t\n")
+        if stripped:
+            lead_parts.append(txt[: len(txt) - len(stripped)])
+            trimmed[0] = (stripped, is_code, is_bold, is_italic)
+            break
+        lead_parts.append(txt)
+        trimmed.pop(0)
+    trail_parts: list[str] = []
+    while trimmed:
+        txt, is_code, is_bold, is_italic = trimmed[-1]
+        stripped = txt.rstrip(" \t\n")
+        if stripped:
+            trail_parts.append(txt[len(stripped) :])
+            trimmed[-1] = (stripped, is_code, is_bold, is_italic)
+            break
+        trail_parts.append(txt)
+        trimmed.pop()
+    trail_parts.reverse()
+    return "".join(lead_parts), trimmed, "".join(trail_parts)
+
+
+def _render_accepted_paragraph_runs(
+    elements: list[dict[str, Any]],
+    *,
+    dropped: dict[str, int],
+    line_break: str,
+    in_table: bool,
+    escape_line_starts: bool,
+) -> str:
+    """Render accepted paragraph elements with Markdown escaping, emphasis, code, links, and smart chips."""
+    # Group consecutive runs by link URL (None for unlinked text/chips).
+    groups: list[tuple[str | None, list[tuple[str, bool, bool, bool]]]] = []
+
+    def _push(txt: str, link_url: str | None, is_code: bool, is_bold: bool, is_italic: bool) -> None:
+        if not txt:
+            return
+        if groups and groups[-1][0] == link_url:
+            groups[-1][1].append((txt, is_code, is_bold, is_italic))
+        else:
+            groups.append((link_url, [(txt, is_code, is_bold, is_italic)]))
+
+    for pe in elements:
+        if "textRun" in pe:
+            tr = pe["textRun"]
+            txt = tr.get("content", "")
+            if not txt:
+                continue
+            ts = tr.get("textStyle") or {}
+            url = (ts.get("link") or {}).get("url")
+            link_url = str(url) if isinstance(url, str) and url else None
+            font_family = (ts.get("weightedFontFamily") or {}).get("fontFamily")
+            _push(
+                txt,
+                link_url,
+                _is_monospace_font(font_family if isinstance(font_family, str) else None),
+                bool(ts.get("bold")),
+                bool(ts.get("italic")),
+            )
+        elif "richLink" in pe:
+            rl = pe["richLink"]
+            props = rl.get("richLinkProperties") or {}
+            title = str(props.get("title") or "")
+            uri = str(props.get("uri") or "")
+            ts = rl.get("textStyle") or {}
+            label = title or uri
+            if label:
+                _push(label, uri or None, False, bool(ts.get("bold")), bool(ts.get("italic")))
+        elif "person" in pe:
+            person = pe["person"]
+            props = person.get("personProperties") or {}
+            name = str(props.get("name") or props.get("email") or "")
+            ts = person.get("textStyle") or {}
+            if name:
+                _push(name, None, False, bool(ts.get("bold")), bool(ts.get("italic")))
+        elif "dateElement" in pe:
+            de = pe["dateElement"]
+            display = str((de.get("dateElementProperties") or {}).get("displayText") or "")
+            ts = de.get("textStyle") or {}
+            if display:
+                _push(display, None, False, bool(ts.get("bold")), bool(ts.get("italic")))
+        elif "footnoteReference" in pe:
+            dropped["footnotes"] = dropped.get("footnotes", 0) + 1
+        elif "inlineObjectElement" in pe:
+            dropped["images"] = dropped.get("images", 0) + 1
+        elif "equation" in pe:
+            dropped["equations"] = dropped.get("equations", 0) + 1
+
+    # Strip the paragraph-terminating newline from the very last run before formatting.
+    while groups:
+        _, last_runs = groups[-1]
+        if not last_runs:
+            groups.pop()
+            continue
+        txt, is_code, is_bold, is_italic = last_runs[-1]
+        if txt.endswith("\n"):
+            trimmed = txt.rstrip("\n")
+            if trimmed:
+                last_runs[-1] = (trimmed, is_code, is_bold, is_italic)
+            else:
+                last_runs.pop()
+                if not last_runs:
+                    groups.pop()
+        break
 
     parts: list[str] = []
-    for txt, link_url in segments:
+    for link_url, raw_runs in groups:
         if not link_url:
-            parts.append(txt)
+            for txt, is_code, is_bold, is_italic in _merge_styled_runs(raw_runs):
+                parts.append(
+                    _render_styled_text(
+                        txt,
+                        is_code=is_code,
+                        is_bold=is_bold,
+                        is_italic=is_italic,
+                        line_break=line_break,
+                        in_table=in_table,
+                    )
+                )
             continue
-        # Keep leading/trailing whitespace outside the Markdown link brackets.
-        lead_len = len(txt) - len(txt.lstrip(" \t\n"))
-        trail_len = len(txt) - len(txt.rstrip(" \t\n"))
-        core = txt[lead_len : len(txt) - trail_len if trail_len else len(txt)]
-        lead = txt[:lead_len]
-        trail = txt[len(txt) - trail_len :] if trail_len else ""
-        if core:
-            parts.append(f"{lead}[{core}]({link_url}){trail}")
-        else:
-            parts.append(txt)
-    return "".join(parts).rstrip("\n")
+
+        lead, core_runs, trail = _split_runs_whitespace(raw_runs)
+        if not core_runs:
+            parts.append(f"{lead}{trail}".replace("\x0b", line_break))
+            continue
+        label_parts = [
+            _render_styled_text(
+                txt,
+                is_code=is_code,
+                is_bold=is_bold,
+                is_italic=is_italic,
+                line_break=line_break,
+                in_table=in_table,
+            )
+            for txt, is_code, is_bold, is_italic in _merge_styled_runs(core_runs)
+        ]
+        encoded_url = _encode_markdown_url(link_url)
+        parts.append(f"{lead.replace(chr(0x0B), line_break)}[{''.join(label_parts)}]({encoded_url}){trail.replace(chr(0x0B), line_break)}")
+
+    rendered = "".join(parts)
+    if escape_line_starts and rendered:
+        rendered = "\n".join(_escape_line_start(line) for line in rendered.split("\n"))
+    return rendered
 
 
-def _list_item_prefix(bullet: dict[str, Any], lists_map: dict[str, Any], ordered_counters: dict[tuple[str, int], int]) -> str:
+def _list_item_prefix(
+    bullet: dict[str, Any],
+    lists_map: dict[str, Any],
+    ordered_counters: dict[tuple[str, int], int],
+    level_marker_widths: dict[int, int],
+    *,
+    inline: bool = False,
+) -> str:
     list_id = str(bullet.get("listId") or "")
-    level = int(bullet.get("nestingLevel") or 0)
-    indent = "  " * max(0, level)
+    level = max(0, int(bullet.get("nestingLevel") or 0))
+    # Reset deeper counters and marker widths on BOTH bullet and ordered paths.
+    for k in [k for k in ordered_counters if k[0] == list_id and k[1] > level]:
+        del ordered_counters[k]
+    for lvl in [lvl for lvl in level_marker_widths if lvl > level]:
+        del level_marker_widths[lvl]
+
     is_ordered = False
     list_def = lists_map.get(list_id)
     if isinstance(list_def, dict):
@@ -730,48 +967,70 @@ def _list_item_prefix(bullet: dict[str, Any], lists_map: dict[str, Any], ordered
         if 0 <= level < len(levels) and isinstance(levels[level], dict):
             glyph_type = str(levels[level].get("glyphType") or "")
             is_ordered = glyph_type in _ORDERED_GLYPH_TYPES
+
     if is_ordered:
         key = (list_id, level)
-        # Reset deeper level counters when returning to an outer level.
-        for k in [k for k in ordered_counters if k[0] == list_id and k[1] > level]:
-            del ordered_counters[k]
         ordered_counters[key] = ordered_counters.get(key, 0) + 1
-        return f"{indent}{ordered_counters[key]}. "
-    return f"{indent}- "
+        marker = f"{ordered_counters[key]}. "
+    else:
+        marker = "- "
+
+    level_marker_widths[level] = len(marker)
+    if inline:
+        return marker
+    indent_width = sum(level_marker_widths.get(lvl, 2) for lvl in range(level))
+    return f"{' ' * indent_width}{marker}"
 
 
 def _render_accepted_blocks(
     content: list[dict[str, Any]],
     *,
     lists_map: dict[str, Any],
+    dropped: dict[str, int],
     inline: bool = False,
 ) -> list[tuple[str, str]]:
     """Render accepted structural elements as ``(block_kind, markdown_line)`` tuples."""
     blocks: list[tuple[str, str]] = []
     ordered_counters: dict[tuple[str, int], int] = {}
+    level_marker_widths: dict[int, int] = {}
+
+    def _reset_lists() -> None:
+        ordered_counters.clear()
+        level_marker_widths.clear()
 
     for structural in content:
         if "paragraph" in structural:
             p = structural["paragraph"]
-            if p.get("suggestedInsertionIds"):
-                continue
             elements = p.get("elements", [])
             has_hr = any("horizontalRule" in pe for pe in elements)
-            rendered = _render_accepted_paragraph_runs(elements)
+            style = (p.get("paragraphStyle") or {}).get("namedStyleType", "NORMAL_TEXT")
+            heading_prefix = "" if inline else _HEADING_PREFIX_MAP.get(style, "")
+            line_break = "<br>" if inline else (" " if heading_prefix else "  \n")
+            rendered = _render_accepted_paragraph_runs(
+                elements,
+                dropped=dropped,
+                line_break=line_break,
+                in_table=inline,
+                escape_line_starts=not bool(heading_prefix) and not inline,
+            )
             if inline:
+                bullet = p.get("bullet")
                 if rendered.strip():
-                    blocks.append(("inline", rendered.strip()))
+                    if isinstance(bullet, dict):
+                        prefix = _list_item_prefix(bullet, lists_map, ordered_counters, level_marker_widths, inline=True)
+                        blocks.append(("inline", f"{prefix}{rendered.strip()}"))
+                    else:
+                        _reset_lists()
+                        blocks.append(("inline", rendered.strip()))
                 continue
             if has_hr:
-                ordered_counters.clear()
+                _reset_lists()
                 blocks.append(("hr", "---"))
                 if rendered.strip():
                     blocks.append(("para", rendered.strip()))
                 continue
-            style = (p.get("paragraphStyle") or {}).get("namedStyleType", "NORMAL_TEXT")
-            heading_prefix = _HEADING_PREFIX_MAP.get(style, "")
             if heading_prefix:
-                ordered_counters.clear()
+                _reset_lists()
                 if rendered.strip():
                     blocks.append(("heading", f"{heading_prefix}{rendered.strip()}"))
                 continue
@@ -779,28 +1038,22 @@ def _render_accepted_blocks(
             if isinstance(bullet, dict):
                 if not rendered.strip():
                     continue
-                prefix = _list_item_prefix(bullet, lists_map, ordered_counters)
+                prefix = _list_item_prefix(bullet, lists_map, ordered_counters, level_marker_widths, inline=False)
                 blocks.append(("list", f"{prefix}{rendered.strip()}"))
                 continue
-            ordered_counters.clear()
+            _reset_lists()
             if rendered.strip():
                 blocks.append(("para", rendered.strip()))
         elif "table" in structural:
-            ordered_counters.clear()
+            _reset_lists()
             table = structural["table"]
-            if table.get("suggestedInsertionIds"):
-                continue
             rows = table.get("tableRows", [])
             table_lines: list[str] = []
             for r_idx, row in enumerate(rows):
-                if row.get("suggestedInsertionIds"):
-                    continue
                 cells_txt: list[str] = []
                 for cell in row.get("tableCells", []):
-                    if cell.get("suggestedInsertionIds"):
-                        continue
-                    cell_blocks = _render_accepted_blocks(cell.get("content", []), lists_map=lists_map, inline=True)
-                    cell_val = " ".join(text for _, text in cell_blocks).strip().replace("\n", " ").replace("|", r"\|")
+                    cell_blocks = _render_accepted_blocks(cell.get("content", []), lists_map=lists_map, dropped=dropped, inline=True)
+                    cell_val = "<br>".join(text for _, text in cell_blocks).strip().replace("\n", "<br>")
                     cells_txt.append(cell_val)
                 if inline:
                     table_lines.append(" | ".join(cells_txt))
@@ -815,10 +1068,53 @@ def _render_accepted_blocks(
                     blocks.append(("table", "\n".join(table_lines)))
         elif "tableOfContents" in structural:
             toc = structural["tableOfContents"]
-            if toc.get("suggestedInsertionIds"):
-                continue
-            blocks.extend(_render_accepted_blocks(toc.get("content", []), lists_map=lists_map, inline=inline))
+            blocks.extend(_render_accepted_blocks(toc.get("content", []), lists_map=lists_map, dropped=dropped, inline=inline))
     return blocks
+
+
+def render_accepted_markdown_with_meta(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> AcceptedMarkdownResult:
+    """Render a Docs API ``PREVIEW_WITHOUT_SUGGESTIONS`` document tab as clean Git Markdown with metadata."""
+    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
+    flat_tabs = _flatten_tabs(doc.get("tabs") or [])
+    tab_count = len(flat_tabs) if flat_tabs else 1
+    skipped_tabs = [
+        {
+            "tab_id": t.get("tabProperties", {}).get("tabId"),
+            "title": t.get("tabProperties", {}).get("title"),
+        }
+        for t in flat_tabs
+        if t.get("tabProperties", {}).get("tabId") != resolved_tab_id
+    ]
+
+    body_content = doc_tab.get("body", {}).get("content", [])
+    lists_map = doc_tab.get("lists") or {}
+    dropped: dict[str, int] = {}
+    blocks = _render_accepted_blocks(body_content, lists_map=lists_map, dropped=dropped, inline=False)
+    if not blocks:
+        markdown = ""
+    else:
+        out_lines: list[str] = []
+        prev_kind: str | None = None
+        for kind, text in blocks:
+            # Keep consecutive list items tight; separate all other blocks with a blank line.
+            if prev_kind is not None and not (prev_kind == "list" and kind == "list"):
+                out_lines.append("")
+            out_lines.append(text)
+            prev_kind = kind
+        markdown = "\n".join(out_lines) + "\n"
+
+    return AcceptedMarkdownResult(
+        markdown=markdown,
+        tab_id=resolved_tab_id,
+        tab_count=tab_count,
+        skipped_tabs=skipped_tabs,
+        dropped_elements=dropped,
+    )
 
 
 def render_accepted_markdown(
@@ -827,29 +1123,8 @@ def render_accepted_markdown(
     tab_id: str | None = None,
     tab_id_only: bool = False,
 ) -> str:
-    """Render a Docs API ``PREVIEW_WITHOUT_SUGGESTIONS`` document tab as clean Git Markdown.
-
-    Preserves headings, horizontal rules (``---``), bullet/numbered lists, tables,
-    and inline clickable ``[label](url)`` hyperlinks while excluding all pending
-    suggested insertions and avoiding Drive export artifacts (mashed suggestions,
-    ``- ## Heading`` bullets, and backslash escapes).
-    """
-    doc_tab, _ = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
-    body_content = doc_tab.get("body", {}).get("content", [])
-    lists_map = doc_tab.get("lists") or {}
-    blocks = _render_accepted_blocks(body_content, lists_map=lists_map, inline=False)
-    if not blocks:
-        return ""
-
-    out_lines: list[str] = []
-    prev_kind: str | None = None
-    for kind, text in blocks:
-        # Keep consecutive list items tight; separate all other blocks with a blank line.
-        if prev_kind is not None and not (prev_kind == "list" and kind == "list"):
-            out_lines.append("")
-        out_lines.append(text)
-        prev_kind = kind
-    return "\n".join(out_lines) + "\n"
+    """Render a Docs API ``PREVIEW_WITHOUT_SUGGESTIONS`` document tab as clean Git Markdown."""
+    return render_accepted_markdown_with_meta(doc, tab_id=tab_id, tab_id_only=tab_id_only).markdown
 
 
 def render_document_markdown(

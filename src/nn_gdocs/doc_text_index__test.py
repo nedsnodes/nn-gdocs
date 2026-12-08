@@ -893,7 +893,7 @@ def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
     assert find_header_last_edit_range(_doc_from_elements([p_mid, hr_mid])) is None
 
 
-def test_render_accepted_markdown_headings_lists_hr_tables_links_and_no_suggestions() -> None:
+def test_render_accepted_markdown_headings_lists_hr_tables_and_links() -> None:
     from nn_gdocs.doc_text_index import render_accepted_markdown
 
     doc = {
@@ -915,7 +915,6 @@ def test_render_accepted_markdown_headings_lists_hr_tables_links_and_no_suggesti
                                     "elements": [
                                         {"textRun": {"content": "Owner: "}},
                                         {"textRun": {"content": "documentation-expert"}},
-                                        {"textRun": {"content": "documentation-manager", "suggestedInsertionIds": ["s.1"]}},
                                         {"textRun": {"content": " · "}},
                                         # Split link across two consecutive runs sharing one URL -> merged into one link
                                         {"textRun": {"content": "NN ", "textStyle": {"link": {"url": "https://example.com/home"}}}},
@@ -989,13 +988,6 @@ def test_render_accepted_markdown_headings_lists_hr_tables_links_and_no_suggesti
                                                 },
                                             ]
                                         },
-                                        {
-                                            "suggestedInsertionIds": ["s.row"],
-                                            "tableCells": [
-                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Unaccepted row\n"}}]}}]},
-                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Skip me\n"}}]}}]},
-                                            ],
-                                        },
                                     ]
                                 }
                             },
@@ -1022,4 +1014,227 @@ def test_render_accepted_markdown_headings_lists_hr_tables_links_and_no_suggesti
         "| Col A | Col B |\n"
         "| --- | --- |\n"
         "| a\\|b | See [Doc](https://example.com/doc) |\n"
+    )
+
+
+def test_render_accepted_markdown_escaping_styles_soft_breaks_and_chips() -> None:
+    from nn_gdocs.doc_text_index import render_accepted_markdown_with_meta
+
+    doc = {
+        "documentId": "DOC_RICH",
+        "title": "Rich Export",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            # 1. Markdown escaping in plain text + line-start escaping
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Path src/nn/<system>/<node>/ and ~/NN, ~/NN-worktrees/ with *a* _b_ `c` [d] \\e|f\n"}},
+                                    ]
+                                }
+                            },
+                            {"paragraph": {"elements": [{"textRun": {"content": "# Not a heading\n"}}]}},
+                            {"paragraph": {"elements": [{"textRun": {"content": "- Not a bullet\n"}}]}},
+                            {"paragraph": {"elements": [{"textRun": {"content": "+ Not a plus bullet\n"}}]}},
+                            {"paragraph": {"elements": [{"textRun": {"content": "1. Not a list\n"}}]}},
+                            # 2. Bold, italic, bold+italic, monospace code (adjacent merge + outer whitespace)
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Use "}},
+                                        {"textRun": {"content": "bold ", "textStyle": {"bold": True}}},
+                                        {"textRun": {"content": "span ", "textStyle": {"bold": True}}},
+                                        {"textRun": {"content": "and "}},
+                                        {"textRun": {"content": " italic ", "textStyle": {"italic": True}}},
+                                        {"textRun": {"content": "and "}},
+                                        {"textRun": {"content": "both", "textStyle": {"bold": True, "italic": True}}},
+                                        {"textRun": {"content": " plus "}},
+                                        {"textRun": {"content": "src/nn/<node>", "textStyle": {"weightedFontFamily": {"fontFamily": "Roboto Mono"}}}},
+                                        {"textRun": {"content": " and "}},
+                                        {"textRun": {"content": "a `tick`", "textStyle": {"weightedFontFamily": {"fontFamily": "Courier New"}}}},
+                                        {"textRun": {"content": "\n"}},
+                                    ]
+                                }
+                            },
+                            # 3. Smart chips, internal heading/bookmark links, and dropped footnotes/images
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Ask "}},
+                                        {"person": {"personProperties": {"name": "Alice Smith", "email": "alice@example.com"}}},
+                                        {"textRun": {"content": " or see "}},
+                                        {"richLink": {"richLinkProperties": {"title": "NN Spec", "uri": "https://example.com/spec"}}},
+                                        {"textRun": {"content": " ("}},
+                                        {"textRun": {"content": "Section 2", "textStyle": {"link": {"headingId": "h.abc"}}}},
+                                        {"textRun": {"content": ", "}},
+                                        {"textRun": {"content": "Bookmark", "textStyle": {"link": {"bookmarkId": "kix.bm1"}}}},
+                                        {"textRun": {"content": ")."}},
+                                        {"footnoteReference": {"footnoteId": "kix.fn1", "footnoteNumber": "1"}},
+                                        {"inlineObjectElement": {"inlineObjectId": "kix.img1"}},
+                                        {"inlineObjectElement": {"inlineObjectId": "kix.img2"}},
+                                        {"textRun": {"content": "\n"}},
+                                    ]
+                                }
+                            },
+                            # 4. Soft line breaks (\x0b) inside paragraph + bold + line-start escaping
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "First line\x0b# Second line\x0b"}},
+                                        {"textRun": {"content": "Bold A\x0bBold B\n", "textStyle": {"bold": True}}},
+                                    ]
+                                }
+                            },
+                        ]
+                    }
+                },
+            },
+            {
+                "tabProperties": {"tabId": "t.1", "title": "Appendix"},
+                "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Extra tab\n"}}]}}]}},
+            },
+        ],
+    }
+
+    res = render_accepted_markdown_with_meta(doc)
+    assert res.tab_id == "t.0"
+    assert res.tab_count == 2
+    assert res.skipped_tabs == [{"tab_id": "t.1", "title": "Appendix"}]
+    assert res.dropped_elements == {"footnotes": 1, "images": 2}
+    assert res.markdown == (
+        "Path src/nn/\\<system\\>/\\<node\\>/ and \\~/NN, \\~/NN-worktrees/ with \\*a\\* \\_b\\_ \\`c\\` \\[d\\] \\\\e\\|f\n"
+        "\n"
+        "\\# Not a heading\n"
+        "\n"
+        "\\- Not a bullet\n"
+        "\n"
+        "\\+ Not a plus bullet\n"
+        "\n"
+        "1\\. Not a list\n"
+        "\n"
+        "Use **bold span** and  *italic* and ***both*** plus `src/nn/<node>` and `` a `tick` ``\n"
+        "\n"
+        "Ask Alice Smith or see [NN Spec](https://example.com/spec) (Section 2, Bookmark).\n"
+        "\n"
+        "First line  \n"
+        "\\# Second line  \n"
+        "**Bold A**  \n"
+        "**Bold B**\n"
+    )
+
+
+def test_render_accepted_markdown_nested_list_indentation_counter_reset_and_rich_table_cells() -> None:
+    from nn_gdocs.doc_text_index import render_accepted_markdown
+
+    doc = {
+        "documentId": "DOC_LISTS",
+        "title": "Lists and Tables",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "lists": {
+                        "kix.mix": {
+                            "listProperties": {
+                                "nestingLevels": [
+                                    {"glyphType": "DECIMAL"},
+                                    {"glyphSymbol": "•"},
+                                    {"glyphType": "DECIMAL"},
+                                ]
+                            }
+                        },
+                        "kix.bul_ord": {
+                            "listProperties": {
+                                "nestingLevels": [
+                                    {"glyphSymbol": "•"},
+                                    {"glyphType": "DECIMAL"},
+                                ]
+                            }
+                        },
+                    },
+                    "body": {
+                        "content": [
+                            # Child of ordered "1. " must indent by 3 spaces; grandchild by 5 spaces
+                            {"paragraph": {"bullet": {"listId": "kix.mix", "nestingLevel": 0}, "elements": [{"textRun": {"content": "Step one\n"}}]}},
+                            {"paragraph": {"bullet": {"listId": "kix.mix", "nestingLevel": 1}, "elements": [{"textRun": {"content": "Sub bullet\n"}}]}},
+                            {"paragraph": {"bullet": {"listId": "kix.mix", "nestingLevel": 2}, "elements": [{"textRun": {"content": "Grandchild\n"}}]}},
+                            # Bullet at level 0 resets deeper ordered counter at level 1
+                            {"paragraph": {"bullet": {"listId": "kix.bul_ord", "nestingLevel": 0}, "elements": [{"textRun": {"content": "Group A\n"}}]}},
+                            {"paragraph": {"bullet": {"listId": "kix.bul_ord", "nestingLevel": 1}, "elements": [{"textRun": {"content": "Item A1\n"}}]}},
+                            {"paragraph": {"bullet": {"listId": "kix.bul_ord", "nestingLevel": 1}, "elements": [{"textRun": {"content": "Item A2\n"}}]}},
+                            {"paragraph": {"bullet": {"listId": "kix.bul_ord", "nestingLevel": 0}, "elements": [{"textRun": {"content": "Group B\n"}}]}},
+                            {"paragraph": {"bullet": {"listId": "kix.bul_ord", "nestingLevel": 1}, "elements": [{"textRun": {"content": "Item B1\n"}}]}},
+                            # Table cell with multiple paragraphs, soft break, list markers, and code with pipe
+                            {
+                                "table": {
+                                    "tableRows": [
+                                        {
+                                            "tableCells": [
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Topic\n"}}]}}]},
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Details\n"}}]}}]},
+                                            ]
+                                        },
+                                        {
+                                            "tableCells": [
+                                                {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Line1\x0bLine2\n"}}]}}]},
+                                                {
+                                                    "content": [
+                                                        {
+                                                            "paragraph": {
+                                                                "elements": [
+                                                                    {"textRun": {"content": "Intro "}},
+                                                                    {
+                                                                        "textRun": {
+                                                                            "content": "a|b",
+                                                                            "textStyle": {"weightedFontFamily": {"fontFamily": "Roboto Mono"}},
+                                                                        }
+                                                                    },
+                                                                    {"textRun": {"content": "\n"}},
+                                                                ]
+                                                            }
+                                                        },
+                                                        {
+                                                            "paragraph": {
+                                                                "bullet": {"listId": "kix.bul_ord", "nestingLevel": 0},
+                                                                "elements": [{"textRun": {"content": "Bullet one\n"}}],
+                                                            }
+                                                        },
+                                                        {
+                                                            "paragraph": {
+                                                                "bullet": {"listId": "kix.bul_ord", "nestingLevel": 1},
+                                                                "elements": [{"textRun": {"content": "Num one\n"}}],
+                                                            }
+                                                        },
+                                                    ]
+                                                },
+                                            ]
+                                        },
+                                    ]
+                                }
+                            },
+                        ]
+                    },
+                },
+            }
+        ],
+    }
+
+    md = render_accepted_markdown(doc)
+    assert md == (
+        "1. Step one\n"
+        "   - Sub bullet\n"
+        "     1. Grandchild\n"
+        "- Group A\n"
+        "  1. Item A1\n"
+        "  2. Item A2\n"
+        "- Group B\n"
+        "  1. Item B1\n"
+        "\n"
+        "| Topic | Details |\n"
+        "| --- | --- |\n"
+        "| Line1<br>Line2 | Intro `a\\|b`<br>- Bullet one<br>1. Num one |\n"
     )

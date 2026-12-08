@@ -26,7 +26,7 @@ from nn_gdocs.doc_text_index import (
     body_ends_in_link,
     find_header_last_edit_range,
     find_text_range,
-    render_accepted_markdown,
+    render_accepted_markdown_with_meta,
     render_document_markdown,
     select_tab,
     utf16_len,
@@ -1542,12 +1542,25 @@ class GoogleDocsClient:
         ``suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS`` so only accepted text is exported
         (never baking in pending Suggested Edits or comments). Pass ``drive_export=True`` to
         use Google Drive API v3's raw ``text/markdown`` export (with optional ``unescape``).
+
+        Raises ``ValueError`` if incompatible flags are combined:
+        - ``drive_export=True`` with ``tab_id`` or a ``?tab=`` URL;
+        - ``unescape=True`` without ``drive_export=True``.
         """
+        _, url_tab = extract_doc_and_tab(doc_id_or_url)
+        if drive_export and (tab_id is not None or url_tab is not None):
+            raise ValueError("Cannot combine drive_export (--drive-export) with tab_id (--tab) or a ?tab= URL; Drive export always exports the whole document.")
+        if unescape and not drive_export:
+            raise ValueError(
+                "Cannot use unescape (--unescape) without drive_export (--drive-export); Docs API accepted export does not emit Drive backslash escapes."
+            )
+
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         validated_root_and_parts: tuple[Path, tuple[str, ...]] | None = None
         if output_path is not None and allowed_dir is not None:
             validated_root_and_parts = _validate_contained_relative_parts(output_path, allowed_dir)
 
+        extra_meta: dict[str, Any] = {}
         if drive_export:
             markdown = self._request_text(
                 "GET",
@@ -1564,14 +1577,31 @@ class GoogleDocsClient:
                 include_comments=False,
                 suggestions_view_mode="PREVIEW_WITHOUT_SUGGESTIONS",
             )
-            markdown = render_accepted_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+            rendered = render_accepted_markdown_with_meta(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+            markdown = rendered.markdown
             export_mode = "docs_accepted"
+            extra_meta["tab_id"] = rendered.tab_id
+            extra_meta["tab_count"] = rendered.tab_count
+            extra_meta["dropped_elements"] = rendered.dropped_elements
+            warnings: list[str] = []
+            if rendered.skipped_tabs:
+                extra_meta["skipped_tabs"] = rendered.skipped_tabs
+                warnings.append(
+                    f"Exported tab {rendered.tab_id!r} (1 of {rendered.tab_count} tabs); "
+                    f"skipped {len(rendered.skipped_tabs)} other tab(s). Pass --tab to export another tab."
+                )
+            if rendered.dropped_elements:
+                parts = [f"{k}={v}" for k, v in sorted(rendered.dropped_elements.items())]
+                warnings.append(f"Dropped non-Markdown element(s): {', '.join(parts)}.")
+            if warnings:
+                extra_meta["warnings"] = warnings
 
         result: dict[str, Any] = {
             "output_state": "ok",
             "document_id": doc_id,
             "url": doc_url(doc_id),
             "export_mode": export_mode,
+            **extra_meta,
             "bytes": len(markdown.encode()),
         }
         if output_path is not None:
