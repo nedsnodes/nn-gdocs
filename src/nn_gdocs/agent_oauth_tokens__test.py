@@ -396,8 +396,10 @@ def test_cli_prints_clean_stderr_no_traceback_on_auth_error(
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
     rc = cli.run_nn_gdocs_cli(["-a", "missing", "auth", "whoami"])
-    assert rc == 1
+    assert rc == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.startswith("Error: ")
+    parsed = json.loads(captured.out)
+    assert parsed["output_state"] == "error"
+    assert parsed["reasons"]
+    assert captured.err.startswith("nn-gdocs: ")
     assert "Traceback" not in captured.err

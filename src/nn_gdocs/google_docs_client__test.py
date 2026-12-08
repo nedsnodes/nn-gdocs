@@ -1869,6 +1869,7 @@ def test_format_tables_dry_run_live_apply_cli_and_mcp(
     )
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out == {
+        "output_state": "ok",
         "doc": "DOC_FMT_1",
         "target_width_pt": 960.0,
         "min_col_pt": 75.0,

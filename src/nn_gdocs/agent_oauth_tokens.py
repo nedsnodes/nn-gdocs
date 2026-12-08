@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -349,3 +350,8 @@ def read_token_metadata(account: str) -> dict[str, object]:
         "scopes": raw.get("scopes", []),
         "has_refresh_token": bool(raw.get("refresh_token")),
     }
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
+    sys.exit(2)

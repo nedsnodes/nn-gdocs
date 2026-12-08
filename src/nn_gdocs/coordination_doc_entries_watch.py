@@ -11,6 +11,7 @@ started, so an agent's harness can wake the agent with the complete message.
 from __future__ import annotations
 
 import re
+import sys
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -221,3 +222,8 @@ def watch(
                 if ready and once:
                     return 0
         sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs watch --help\n")
+    sys.exit(2)

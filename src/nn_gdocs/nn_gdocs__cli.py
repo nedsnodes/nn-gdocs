@@ -1,4 +1,4 @@
-"""Command-line interface for nn-gdocs."""
+"""Command-line interface for nn-gdocs (conforms to NN How to Write a Tool §3)."""
 
 from __future__ import annotations
 
@@ -28,10 +28,31 @@ from nn_gdocs.coordination_doc_entry_post import (
     validate_sender,
 )
 from nn_gdocs.google_docs_client import GoogleDocsClient
+from nn_gdocs.nn_gdocs_errors import (
+    ApiNotFoundError,
+    RevisionConflictError,
+    SoleEditorRefusedError,
+    TargetNotFoundError,
+)
+
+_TOOL_NAME = "nn-gdocs"
 
 
-def _print_json(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+def _one_line(exc: BaseException) -> str:
+    return " ".join(str(exc).split()) or type(exc).__name__
+
+
+def _print_json(data: dict[str, Any], *, compact: bool = False) -> None:
+    if compact:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _with_output_state(data: dict[str, Any], state: str = "ok") -> dict[str, Any]:
+    if "output_state" in data:
+        return data
+    return {"output_state": state, **data}
 
 
 def _default_folder(explicit: str | None) -> str | None:
@@ -44,16 +65,20 @@ def _run_auth_status(explicit_account: str | None) -> int:
         cfg_dir = str(config_dir())
         secret_exists = client_secret_path().exists()
     except (OSError, RuntimeError, ValueError) as exc:
+        msg = f"Failed to resolve nn-gdocs configuration directory: {exc}"
+        print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json(
             {
+                "output_state": "error",
                 "ok": False,
                 "config_dir": None,
                 "client_secret_exists": False,
                 "accounts": [],
-                "error": f"Failed to resolve nn-gdocs configuration directory: {exc}",
+                "error": msg,
+                "reasons": [msg],
             }
         )
-        return 1
+        return 2
 
     if explicit_account is not None:
         accounts = [explicit_account]
@@ -61,30 +86,39 @@ def _run_auth_status(explicit_account: str | None) -> int:
         try:
             accounts = list_accounts()
         except OSError as exc:
+            msg = f"Failed to list configured accounts: {exc}"
+            print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
             _print_json(
                 {
+                    "output_state": "error",
                     "ok": False,
                     "config_dir": cfg_dir,
                     "client_secret_exists": secret_exists,
                     "accounts": [],
-                    "error": f"Failed to list configured accounts: {exc}",
+                    "error": msg,
+                    "reasons": [msg],
                 }
             )
-            return 1
+            return 2
 
     if not accounts:
+        msg = "No authenticated accounts found. Run: nn-gdocs auth login <account>"
+        print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json(
             {
+                "output_state": "unhealthy",
                 "ok": False,
                 "config_dir": cfg_dir,
                 "client_secret_exists": secret_exists,
                 "accounts": [],
-                "error": "No authenticated accounts found. Run: nn-gdocs auth login <account>",
+                "error": msg,
+                "reasons": [msg],
             }
         )
         return 1
 
     results: list[dict[str, Any]] = []
+    reasons: list[str] = []
     all_ok = True
     for acct in accounts:
         entry: dict[str, Any] = {"account": acct}
@@ -111,20 +145,26 @@ def _run_auth_status(explicit_account: str | None) -> int:
             entry["email"] = email
             entry["has_refresh_token"] = True
         except (RuntimeError, FileNotFoundError, ValueError, TypeError, OSError, httpx.HTTPError) as exc:
+            err_text = _one_line(exc)
             entry["status"] = "error"
-            entry["error"] = str(exc)
+            entry["error"] = err_text
+            reasons.append(f"{acct}: {err_text}")
             all_ok = False
 
         results.append(entry)
 
-    _print_json(
-        {
-            "ok": all_ok,
-            "config_dir": cfg_dir,
-            "client_secret_exists": secret_exists,
-            "accounts": results,
-        }
-    )
+    payload: dict[str, Any] = {
+        "output_state": "ok" if all_ok else "unhealthy",
+        "ok": all_ok,
+        "config_dir": cfg_dir,
+        "client_secret_exists": secret_exists,
+        "accounts": results,
+    }
+    if reasons:
+        payload["reasons"] = reasons
+        for reason in reasons:
+            print(f"{_TOOL_NAME}: {reason}", file=sys.stderr)
+    _print_json(payload)
     return 0 if all_ok else 1
 
 
@@ -176,15 +216,21 @@ def _run_entry_post(args: argparse.Namespace) -> int:
             body=body,
             sender=sender,
             tab_id=args.tab,
+            dry_run=args.dry_run,
         )
-    print(json.dumps(result, ensure_ascii=False))
+    _print_json(_with_output_state(result), compact=True)
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nn-gdocs",
-        description="Shared Google Docs CLI with native Suggested Edits and anchored comments.",
+        description=(
+            "Shared Google Docs CLI with native Suggested Edits and anchored comments. "
+            "Exit 0 if the command succeeded, 1 if the target was not found / check failed / "
+            "write was refused, 2 on usage, config, auth, API, or unexpected error "
+            "(watch streams events and may exit 130 on Ctrl-C)."
+        ),
     )
     parser.add_argument(
         "--account",
@@ -194,17 +240,38 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # auth
-    auth_p = sub.add_parser("auth", help="Manage per-agent Google OAuth logins.")
+    auth_p = sub.add_parser(
+        "auth",
+        help="Manage per-agent Google OAuth logins.",
+        description="Manage per-agent Google OAuth logins. Exit 0 if healthy/succeeded, 1 if unhealthy, 2 on error.",
+    )
     auth_sub = auth_p.add_subparsers(dest="auth_cmd", required=True)
-    login_p = auth_sub.add_parser("login", help="Sign in a named agent via browser OAuth.")
+    login_p = auth_sub.add_parser(
+        "login",
+        help="Sign in a named agent via browser OAuth.",
+        description="Sign in a named agent via browser OAuth. Exit 0 if signed in, 2 on error.",
+    )
     login_p.add_argument("agent_name", help="Short handle, e.g. agy, claude, codex.")
     login_p.add_argument(
         "--no-browser", action="store_true", help="Print URL instead of opening browser."
     )
-    auth_sub.add_parser("list", help="List locally authenticated agent accounts.")
-    auth_sub.add_parser("whoami", help="Verify active token identity against Google userinfo.")
+    auth_sub.add_parser(
+        "list",
+        help="List locally authenticated agent accounts.",
+        description="List locally authenticated agent accounts. Exit 0 on success, 2 on error.",
+    )
+    auth_sub.add_parser(
+        "whoami",
+        help="Verify active token identity against Google userinfo.",
+        description="Verify active token identity. Exit 0 if authenticated, 2 on error.",
+    )
     status_p = auth_sub.add_parser(
-        "status", help="Force-refresh and verify all (or one) configured agent OAuth tokens."
+        "status",
+        help="Force-refresh and verify all (or one) configured agent OAuth tokens.",
+        description=(
+            "Force-refresh and verify configured agent OAuth tokens. "
+            "Exit 0 if all checked accounts are healthy, 1 if any account is unhealthy or none exist, 2 on config/OS error."
+        ),
     )
     status_p.add_argument(
         "--account",
@@ -214,13 +281,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # list-folder
-    lf = sub.add_parser("list-folder", help="List files in a shared Google Drive folder.")
+    lf = sub.add_parser(
+        "list-folder",
+        help="List files in a shared Google Drive folder.",
+        description="List files in a shared Drive folder as {\"output_state\": \"ok\", \"files\": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.",
+    )
     lf.add_argument(
         "folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER)."
     )
 
     # read
-    rd = sub.add_parser("read", help="Read doc text, inline suggestions, links, and comments.")
+    rd = sub.add_parser(
+        "read",
+        help="Read doc text, inline suggestions, links, and comments.",
+        description="Read a Google Doc. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
+    )
     rd.add_argument("doc", help="Document ID or URL.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
 
@@ -228,6 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
     wt = sub.add_parser(
         "watch",
         help="Print each new dated entry ([YYYY-MM-DD HH:MM ... — sender] or [... — sender → recipient]) added to a doc.",
+        description=(
+            "Stream new dated coordination entries as they settle (streaming exception to single-JSON stdout). "
+            "Exit 0 after emitting with --once, 1 after read failure(s), 2 on invalid arguments, 130 on Ctrl-C."
+        ),
     )
     wt.add_argument("doc", help="Document ID or URL.")
     wt.add_argument("--tab", help="Optional tab ID or title.")
@@ -263,6 +342,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Append a dated addressed entry ([YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]) built from "
             "the clock and active account; refuses empty bodies or body lines starting with a dated header."
         ),
+        description=(
+            "Append a dated addressed coordination entry built from the system clock and active account, "
+            "printing one JSON line. Exit 0 if posted (or dry-run previewed), 1 if target doc/tab not found, "
+            "2 on usage, invalid handle/body, auth, or API error."
+        ),
     )
     ep.add_argument("doc", help="Document ID or URL.")
     ep.add_argument(
@@ -285,9 +369,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional lowercase sender handle override for named agents sharing one Docs account (defaults to the signed-in account).",
     )
     ep.add_argument("--tab", help="Optional tab ID or title.")
+    ep.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs and print the formatted header JSON without appending to the doc.",
+    )
 
     # export
-    ex = sub.add_parser("export", help="Export a Google Doc directly to Markdown (.md).")
+    ex = sub.add_parser(
+        "export",
+        help="Export a Google Doc directly to Markdown (.md).",
+        description="Export a Google Doc to Markdown. Exit 0 if exported, 1 if doc not found or target exists without overwrite, 2 on error.",
+    )
     ex.add_argument("doc", help="Document ID or URL.")
     ex.add_argument("-o", "--output", type=Path, help="Optional destination .md file path.")
     ex.add_argument(
@@ -297,7 +390,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # create
-    cr = sub.add_parser("create", help="Create a new Google Doc in a shared folder.")
+    cr = sub.add_parser(
+        "create",
+        help="Create a new Google Doc in a shared folder.",
+        description="Create a new Google Doc. Exit 0 if created, 1 if folder not found, 2 on error.",
+    )
     cr.add_argument("--title", required=True, help="Document title.")
     cr.add_argument("--folder", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
     cr.add_argument(
@@ -314,7 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("suggest-replace", "Submit a native Suggested Edit replacing text."),
         ("edit-replace", "Directly replace live text (writeMode=EDIT)."),
     ]:
-        rp = sub.add_parser(name, help=mode_desc)
+        rp = sub.add_parser(
+            name,
+            help=mode_desc,
+            description=f"{mode_desc} Exit 0 if applied, 1 if doc/tab/text not found, 2 on error.",
+        )
         rp.add_argument("doc", help="Document ID or URL.")
         rp.add_argument("--find", required=True, help="Exact substring to replace.")
         rp.add_argument("--replace", required=True, help="Replacement text.")
@@ -333,7 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("suggest-insert", "Submit a native Suggested Insertion after anchor text."),
         ("edit-insert", "Directly insert text after anchor text (writeMode=EDIT)."),
     ]:
-        ins = sub.add_parser(name, help=mode_desc)
+        ins = sub.add_parser(
+            name,
+            help=mode_desc,
+            description=f"{mode_desc} Exit 0 if applied, 1 if doc/tab/anchor not found, 2 on error.",
+        )
         ins.add_argument("doc", help="Document ID or URL.")
         ins.add_argument("--after", required=True, help="Exact substring to insert after.")
         ins.add_argument("--text", required=True, help="Text to insert.")
@@ -343,7 +448,11 @@ def build_parser() -> argparse.ArgumentParser:
         ins.add_argument("--tab", help="Optional tab ID or title.")
 
     # edit-append
-    ap = sub.add_parser("edit-append", help="Append text to the end of a doc/tab.")
+    ap = sub.add_parser(
+        "edit-append",
+        help="Append text to the end of a doc/tab.",
+        description="Append text to a doc/tab. Exit 0 if appended, 1 if doc/tab not found, 2 on error.",
+    )
     ap.add_argument("doc", help="Document ID or URL.")
     ap.add_argument("--text", required=True, help="Text to append.")
     ap.add_argument(
@@ -355,6 +464,10 @@ def build_parser() -> argparse.ArgumentParser:
     ra = sub.add_parser(
         "edit-replace-all",
         help="Replace an entire working doc/tab body in one live edit (Markdown headings + inline links).",
+        description=(
+            "Replace body below the first horizontal rule in one live edit. "
+            "Exit 0 if replaced, 1 if refused (non-sole editor) or revision/target conflict, 2 on error."
+        ),
     )
     ra.add_argument("doc", help="Document ID or URL.")
     ra_src = ra.add_mutually_exclusive_group(required=True)
@@ -367,7 +480,11 @@ def build_parser() -> argparse.ArgumentParser:
     ra.add_argument("--tab", help="Optional tab ID or title.")
 
     # edit-link
-    lk = sub.add_parser("edit-link", help="Turn an existing text span into a clickable hyperlink.")
+    lk = sub.add_parser(
+        "edit-link",
+        help="Turn an existing text span into a clickable hyperlink.",
+        description="Turn an existing text span into a hyperlink. Exit 0 if linked, 1 if doc/tab/text not found, 2 on error.",
+    )
     lk.add_argument("doc", help="Document ID or URL.")
     lk.add_argument("--text", required=True, help="Exact text to hyperlink.")
     lk.add_argument("--url", required=True, help="Target URL.")
@@ -378,6 +495,10 @@ def build_parser() -> argparse.ArgumentParser:
     ft = sub.add_parser(
         "format-tables",
         help="Resize all tables in one tab (default: first tab) to consistent content-fit widths.",
+        description=(
+            "Resize all tables in one tab to consistent content-fit widths. "
+            "Exit 0 if formatted (or unchanged / dry-run), 1 if doc/tab not found or revision conflict, 2 on error."
+        ),
     )
     ft.add_argument("doc", help="Document ID or URL.")
     ft.add_argument("--tab", help="Optional tab ID or title (defaults to the first tab).")
@@ -415,7 +536,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # comment
-    cm = sub.add_parser("comment", help="Add a native text-anchored inline comment.")
+    cm = sub.add_parser(
+        "comment",
+        help="Add a native text-anchored inline comment.",
+        description="Add a native text-anchored inline comment. Exit 0 if added, 1 if doc/tab/quote not found, 2 on error.",
+    )
     cm.add_argument("doc", help="Document ID or URL.")
     cm.add_argument("--quote", required=True, help="Exact text in doc to highlight and anchor to.")
     cm.add_argument("--text", required=True, help="Comment body.")
@@ -425,7 +550,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # reply
     ry = sub.add_parser(
-        "reply", help="Reply to (or resolve/reopen) an existing comment or suggestion thread."
+        "reply",
+        help="Reply to (or resolve/reopen) an existing comment or suggestion thread.",
+        description="Reply to a comment or suggestion thread. Exit 0 if posted, 1 if doc/thread not found, 2 on error.",
     )
     ry.add_argument("doc", help="Document ID or URL.")
     thread_group = ry.add_mutually_exclusive_group(required=True)
@@ -441,7 +568,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("reject-suggestion", "Reject a pending suggestion via Google Docs API rejectSuggestion."),
         ("delete-suggestion", "Delete your own pending suggestion via Google Docs API deleteSuggestion."),
     ]:
-        sp = sub.add_parser(name, help=desc)
+        sp = sub.add_parser(
+            name,
+            help=desc,
+            description=f"{desc} Exit 0 if applied, 1 if doc/suggestion not found, 2 on error.",
+        )
         sp.add_argument("doc", help="Document ID or URL.")
         sp.add_argument("--suggestion-id", required=True, help="Suggestion ID (e.g. suggest.abc123).")
 
@@ -454,11 +585,12 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             saved = login(args.agent_name, open_browser=not args.no_browser)
             with GoogleDocsClient(account=args.agent_name) as client:
                 who = client.whoami()
-            _print_json({"saved_token": str(saved), **who})
+            _print_json(_with_output_state({"saved_token": str(saved), **who}))
             return 0
         if args.auth_cmd == "list":
             _print_json(
                 {
+                    "output_state": "ok",
                     "client_secret": str(client_secret_path()),
                     "client_secret_exists": client_secret_path().exists(),
                     "accounts": list_accounts(),
@@ -467,7 +599,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             return 0
         if args.auth_cmd == "whoami":
             with GoogleDocsClient(account=args.account) as client:
-                _print_json(client.whoami())
+                _print_json(_with_output_state(client.whoami()))
             return 0
         if args.auth_cmd == "status":
             return _run_auth_status(args.account)
@@ -482,23 +614,28 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             folder = _default_folder(args.folder)
             if not folder:
                 parser.error("Pass a folder ID/URL or set NN_GDOCS_DEFAULT_FOLDER.")
-            _print_json(client.list_folder(folder))
+            files = client.list_folder(folder)
+            _print_json({"output_state": "ok", "folder_id": folder, "files": files})
         elif args.command == "read":
-            _print_json(client.read_doc(args.doc, tab_id=args.tab))
+            _print_json(_with_output_state(client.read_doc(args.doc, tab_id=args.tab)))
         elif args.command == "export":
             _print_json(
-                client.export_markdown(
-                    args.doc, output_path=args.output, unescape=args.unescape
+                _with_output_state(
+                    client.export_markdown(
+                        args.doc, output_path=args.output, unescape=args.unescape
+                    )
                 )
             )
         elif args.command == "create":
             md = args.from_md.read_text(encoding="utf-8") if args.from_md else None
             _print_json(
-                client.create_doc(
-                    args.title,
-                    folder_id_or_url=_default_folder(args.folder),
-                    markdown=md,
-                    pageless=not args.no_pageless,
+                _with_output_state(
+                    client.create_doc(
+                        args.title,
+                        folder_id_or_url=_default_folder(args.folder),
+                        markdown=md,
+                        pageless=not args.no_pageless,
+                    )
                 )
             )
         elif args.command in ("suggest-replace", "edit-replace"):
@@ -512,7 +649,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 tab_id=args.tab,
                 preserve_link=not args.no_preserve_link,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command in ("suggest-insert", "edit-insert"):
             mode = "SUGGEST" if args.command == "suggest-insert" else "EDIT"
             res = client.insert_after(
@@ -523,7 +660,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 occurrence=args.occurrence,
                 tab_id=args.tab,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "edit-append":
             res = client.append_text(
                 args.doc,
@@ -531,7 +668,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 write_mode="SUGGEST" if args.suggest else "EDIT",
                 tab_id=args.tab,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "edit-replace-all":
             new_text = args.from_md.read_text(encoding="utf-8") if args.from_md else args.text
             res = client.replace_all(
@@ -540,7 +677,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 expected_revision_id=args.expected_revision_id,
                 tab_id=args.tab,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "edit-link":
             res = client.link_text(
                 args.doc,
@@ -549,18 +686,20 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 occurrence=args.occurrence,
                 tab_id=args.tab,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "format-tables":
             _print_json(
-                client.format_tables(
-                    args.doc,
-                    tab_id=args.tab,
-                    target_width_pt=args.target_width,
-                    min_col_pt=args.min_col,
-                    max_label_col_pt=args.max_label_col,
-                    expected_revision_id=args.expected_revision_id,
-                    pageless=not args.no_pageless,
-                    dry_run=args.dry_run,
+                _with_output_state(
+                    client.format_tables(
+                        args.doc,
+                        tab_id=args.tab,
+                        target_width_pt=args.target_width,
+                        min_col_pt=args.min_col,
+                        max_label_col_pt=args.max_label_col,
+                        expected_revision_id=args.expected_revision_id,
+                        pageless=not args.no_pageless,
+                        dry_run=args.dry_run,
+                    )
                 )
             )
         elif args.command == "comment":
@@ -572,7 +711,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 assignee=args.assignee,
                 tab_id=args.tab,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "reply":
             res = client.reply(
                 args.doc,
@@ -583,24 +722,43 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 reopen=args.reopen,
                 assignee=args.assignee,
             )
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "reject-suggestion":
             res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "delete-suggestion":
             res = client.delete_suggestion(args.doc, suggestion_id=args.suggestion_id)
-            _print_json(res.model_dump())
+            _print_json(_with_output_state(res.model_dump()))
     return 0
 
 
 def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    # Let argparse SystemExit (--help -> 0, usage errors -> 2 with empty stdout) pass through.
     args = parser.parse_args(argv)
+    compact = args.command == "entry-post"
     try:
         return _dispatch(args, parser)
-    except (RuntimeError, FileNotFoundError, ValueError, TypeError, OSError, httpx.HTTPError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except (TargetNotFoundError, ApiNotFoundError) as exc:
+        msg = _one_line(exc)
+        print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
+        _print_json({"output_state": "not_found", "reasons": [msg]}, compact=compact)
         return 1
+    except RevisionConflictError as exc:
+        msg = _one_line(exc)
+        print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
+        _print_json({"output_state": "conflict", "reasons": [msg]}, compact=compact)
+        return 1
+    except (SoleEditorRefusedError, FileExistsError) as exc:
+        msg = _one_line(exc)
+        print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
+        _print_json({"output_state": "refused", "reasons": [msg]}, compact=compact)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - required top-level CLI catch (JSON error + exit 2)
+        msg = _one_line(exc)
+        print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
+        _print_json({"output_state": "error", "reasons": [msg]}, compact=compact)
+        return 2
 
 
 if __name__ == "__main__":

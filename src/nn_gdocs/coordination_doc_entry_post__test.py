@@ -224,7 +224,7 @@ def test_cli_entry_post_missing_to_exits_2(capsys: pytest.CaptureFixture[str]) -
         (["-a", "agy", "entry-post", "DOC_1", "--to", "claude"], "", True, "pass TEXT or pipe body on stdin"),
     ],
 )
-def test_cli_entry_post_error_paths_exit_1_without_calling_api(
+def test_cli_entry_post_error_paths_exit_2_without_calling_api(
     argv: list[str],
     stdin_text: str,
     is_tty: bool,
@@ -242,25 +242,34 @@ def test_cli_entry_post_error_paths_exit_1_without_calling_api(
     monkeypatch.setattr(cli.sys, "stdin", _FakeStdin(stdin_text))
     monkeypatch.setattr(cli, "GoogleDocsClient", _should_not_construct)
     code = cli.run_nn_gdocs_cli(argv)
-    assert code == 1
+    assert code == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert len(captured.out.splitlines()) == 1
+    err_json = json.loads(captured.out)
+    assert err_json["output_state"] == "error"
+    assert expected_err in err_json["reasons"][0]
+    assert captured.err.startswith("nn-gdocs: ")
     assert expected_err in captured.err
 
 
-def test_cli_entry_post_missing_account_and_api_failure_exit_1(
+def test_cli_entry_post_missing_account_and_api_failure_exit_2(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv("NN_GDOCS_ACCOUNT", raising=False)
     code = cli.run_nn_gdocs_cli(["entry-post", "DOC_1", "--to", "claude", "Hello"])
-    assert code == 1
-    assert "No agent account specified" in capsys.readouterr().err
+    assert code == 2
+    cap1 = capsys.readouterr()
+    assert json.loads(cap1.out)["output_state"] == "error"
+    assert "No agent account specified" in cap1.err
 
     failing = _FakeDocStoreClient(account="agy", fail_with=RuntimeError("Google API 503"))
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: failing)
     code2 = cli.run_nn_gdocs_cli(["-a", "agy", "entry-post", "DOC_1", "--to", "claude", "Hello"])
-    assert code2 == 1
-    assert "Google API 503" in capsys.readouterr().err
+    assert code2 == 2
+    cap2 = capsys.readouterr()
+    assert len(cap2.out.splitlines()) == 1
+    assert json.loads(cap2.out)["output_state"] == "error"
+    assert "Google API 503" in cap2.err
 
 
 def test_cli_entry_post_positional_and_stdin_emit_one_json_line(

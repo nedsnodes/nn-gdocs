@@ -35,16 +35,18 @@ def gdocs_whoami() -> dict[str, Any]:
 
 
 @mcp.tool()
-def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool = False) -> list[dict[str, Any]]:
-    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as id, name, modifiedTime; include_links adds mimeType and webViewLink."""
+def gdocs_list_folder(
+    folder_id_or_url: str | None = None, include_links: bool = False
+) -> dict[str, Any]:
+    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
     folder = _folder(folder_id_or_url)
     if not folder:
         raise ValueError("Provide folder_id_or_url or set NN_GDOCS_DEFAULT_FOLDER.")
     with _client() as client:
         files = client.list_folder(folder)
-    if include_links:
-        return files
-    return [{key: f[key] for key in ("id", "name", "modifiedTime") if key in f} for f in files]
+    if not include_links:
+        files = [{key: f[key] for key in ("id", "name", "modifiedTime") if key in f} for f in files]
+    return {"output_state": "ok", "folder_id": folder, "files": files}
 
 
 @mcp.tool()
@@ -351,14 +353,16 @@ def gdocs_entry_post(
     text: str,
     sender: str | None = None,
     tab_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Append a dated addressed entry (``[YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]``) to a coordination doc.
 
     Builds the header from the system clock, the active ``NN_GDOCS_ACCOUNT`` (or optional lowercase
     ``sender`` override for named agents sharing one Docs account, such as ``nn-leader`` on
     ``claude``), and required lowercase ``to`` recipient handle(s) (comma-separated string or list).
-    Refuses empty bodies and any body line starting with a dated entry header. Supports inline
-    ``[Title](https://...)`` links in ``text``.
+    Refuses empty bodies and any body line starting with a dated entry header. Pass ``dry_run=True``
+    to validate and preview the header without writing. Supports inline ``[Title](https://...)``
+    links in ``text``.
     """
     with _client() as client:
         return post_entry(
@@ -368,6 +372,7 @@ def gdocs_entry_post(
             body=text,
             sender=sender,
             tab_id=tab_id,
+            dry_run=dry_run,
         )
 
 

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import sys
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -26,6 +27,11 @@ from nn_gdocs.doc_text_index import (
     render_document_markdown,
     select_tab,
     utf16_len,
+)
+from nn_gdocs.nn_gdocs_errors import (
+    ApiNotFoundError,
+    RevisionConflictError,
+    SoleEditorRefusedError,
 )
 
 DOCS_API = "https://docs.googleapis.com/v1/documents"
@@ -148,6 +154,8 @@ def _safe_api_error_message(operation: str, resp: httpx.Response) -> str:
 
 
 class WriteResult(BaseModel):
+    output_state: str = "ok"
+    changed: bool = True
     document_id: str
     url: str
     write_mode: str
@@ -1425,6 +1433,8 @@ class GoogleDocsClient:
     def _request(self, method: str, url: str, *, operation: str, **kwargs: Any) -> dict[str, Any]:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
+        if resp.status_code == 404:
+            raise ApiNotFoundError(_safe_api_error_message(operation, resp))
         if resp.status_code >= 400:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.json() if resp.content else {}
@@ -1432,6 +1442,8 @@ class GoogleDocsClient:
     def _request_text(self, method: str, url: str, *, operation: str, **kwargs: Any) -> str:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
+        if resp.status_code == 404:
+            raise ApiNotFoundError(_safe_api_error_message(operation, resp))
         if resp.status_code >= 400:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.text
@@ -1472,6 +1484,7 @@ class GoogleDocsClient:
         if unescape:
             markdown = unescape_google_markdown(markdown)
         result: dict[str, Any] = {
+            "output_state": "ok",
             "document_id": doc_id,
             "url": doc_url(doc_id),
             "bytes": len(markdown.encode()),
@@ -1520,7 +1533,12 @@ class GoogleDocsClient:
     def whoami(self) -> dict[str, Any]:
         """Return the authenticated Google email and profile for this account."""
         info = self._request("GET", USERINFO_API, operation="oauth2.userinfo")
-        return {"account": self.account, "email": info.get("email"), "name": info.get("name")}
+        return {
+            "output_state": "ok",
+            "account": self.account,
+            "email": info.get("email"),
+            "name": info.get("name"),
+        }
 
     def list_folder(self, folder_id_or_url: str, *, page_size: int = 100) -> list[dict[str, Any]]:
         """List all non-trashed files inside a shared Google Drive folder (paginated)."""
@@ -1566,6 +1584,7 @@ class GoogleDocsClient:
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=True)
         out = render_document_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+        out["output_state"] = "ok"
         out["url"] = doc_url(str(out["document_id"]))
         return out
 
@@ -1643,6 +1662,8 @@ class GoogleDocsClient:
                 ) from exc
 
         result: dict[str, Any] = {
+            "output_state": "ok",
+            "changed": True,
             "document_id": doc_id,
             "title": created.get("name", title),
             "url": created_url,
@@ -1785,7 +1806,7 @@ class GoogleDocsClient:
         """Fail closed unless every Drive revision of `doc_id` was edited by this calling account."""
         caller_email = str(self.whoami().get("email") or "").strip().lower()
         if not caller_email:
-            raise PermissionError(
+            raise SoleEditorRefusedError(
                 f"Refusing replace_all on {doc_id}: could not determine calling account email."
             )
         revisions: list[dict[str, Any]] = []
@@ -1809,7 +1830,7 @@ class GoogleDocsClient:
                 break
 
         if not revisions:
-            raise PermissionError(
+            raise SoleEditorRefusedError(
                 f"Refusing replace_all on {doc_id}: Drive returned no revision history (fail closed)."
             )
         other_editors: list[str] = []
@@ -1824,7 +1845,7 @@ class GoogleDocsClient:
                     seen.add(label)
                     other_editors.append(label)
         if other_editors:
-            raise PermissionError(
+            raise SoleEditorRefusedError(
                 f"Refusing replace_all on {doc_id}: document was edited by other account(s) "
                 f"({', '.join(other_editors)}) rather than solely by {caller_email}. "
                 "Use Suggested Edits or targeted edits instead."
@@ -1852,7 +1873,7 @@ class GoogleDocsClient:
         raw = self.get_raw_doc(doc_id, include_comments=False)
         current_rev = raw.get("revisionId")
         if expected_revision_id is not None and current_rev != expected_revision_id:
-            raise ValueError(
+            raise RevisionConflictError(
                 f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, "
                 f"current is {current_rev!r}. Re-read the document before overwriting."
             )
@@ -1981,7 +2002,7 @@ class GoogleDocsClient:
         raw = self.get_raw_doc(doc_id, include_comments=False)
         revision_id = raw.get("revisionId")
         if expected_revision_id is not None and revision_id != expected_revision_id:
-            raise ValueError(
+            raise RevisionConflictError(
                 f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, "
                 f"current is {revision_id!r}. Re-run dry-run before applying."
             )
@@ -2024,6 +2045,7 @@ class GoogleDocsClient:
             revision_id = res.revision_id or revision_id
 
         return {
+            "output_state": "ok",
             "document_id": doc_id,
             "url": doc_url(doc_id),
             "tab_id": plan["tab_id"],
@@ -2036,3 +2058,8 @@ class GoogleDocsClient:
             "warnings": plan["warnings"],
             "revision_id": revision_id,
         }
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
+    sys.exit(2)
