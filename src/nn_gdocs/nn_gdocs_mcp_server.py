@@ -347,21 +347,29 @@ def gdocs_delete_suggestion(
 def gdocs_format_tables(
     doc_id_or_url: str,
     tab_id: str | None = None,
-    target_width_pt: float = 940.0,
+    target_width_pt: float | None = None,
+    min_col_pt: float = 75.0,
+    max_label_col_pt: float = 245.0,
+    expected_revision_id: str | None = None,
     pageless: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Resize all tables in a doc/tab to consistent content-fit column widths (and Pageless mode).
+    """Resize all tables in one tab (default: first tab) to consistent content-fit widths.
 
     Tables with the same header row share identical widths; label columns fit tightly and prose
-    columns take the remaining width. Empty columns and jagged rows are reported as warnings and
-    never deleted.
+    columns take the remaining width (940 PT by default for Pageless, or printable page width
+    when ``pageless=False``). Empty columns, jagged rows, and nested tables are reported as
+    warnings and never deleted. Pass ``expected_revision_id`` from a ``dry_run=True`` call to
+    pin the revision before applying.
     """
     with _client() as client:
         return client.format_tables(
             doc_id_or_url,
             tab_id=tab_id,
             target_width_pt=target_width_pt,
+            min_col_pt=min_col_pt,
+            max_label_col_pt=max_label_col_pt,
+            expected_revision_id=expected_revision_id,
             pageless=pageless,
             dry_run=dry_run,
         )

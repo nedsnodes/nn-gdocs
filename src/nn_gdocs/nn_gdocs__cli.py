@@ -317,15 +317,15 @@ def build_parser() -> argparse.ArgumentParser:
     # format-tables
     ft = sub.add_parser(
         "format-tables",
-        help="Resize all tables in a doc/tab to consistent content-fit column widths (and Pageless mode).",
+        help="Resize all tables in one tab (default: first tab) to consistent content-fit widths.",
     )
     ft.add_argument("doc", help="Document ID or URL.")
-    ft.add_argument("--tab", help="Optional tab ID or title.")
+    ft.add_argument("--tab", help="Optional tab ID or title (defaults to the first tab).")
     ft.add_argument(
         "--target-width",
         type=float,
-        default=940.0,
-        help="Target total table width in points (default: 940).",
+        default=None,
+        help="Target total table width in points (default: 940 for Pageless, or page width minus margins with --no-pageless).",
     )
     ft.add_argument(
         "--min-col",
@@ -336,13 +336,17 @@ def build_parser() -> argparse.ArgumentParser:
     ft.add_argument(
         "--max-label-col",
         type=float,
-        default=230.0,
-        help="Maximum tight-fit width for short/label columns in points (default: 230).",
+        default=245.0,
+        help="Maximum tight-fit width for short/label columns in points (default: 245).",
+    )
+    ft.add_argument(
+        "--expected-revision-id",
+        help="Fail cleanly if the document revision changed since this revision ID (e.g. from --dry-run).",
     )
     ft.add_argument(
         "--no-pageless",
         action="store_true",
-        help="Skip setting documentMode=PAGELESS and only update table column widths.",
+        help="Keep existing page mode (using printable page width by default) and only update table column widths.",
     )
     ft.add_argument(
         "--dry-run",
@@ -492,6 +496,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                     target_width_pt=args.target_width,
                     min_col_pt=args.min_col,
                     max_label_col_pt=args.max_label_col,
+                    expected_revision_id=args.expected_revision_id,
                     pageless=not args.no_pageless,
                     dry_run=args.dry_run,
                 )
