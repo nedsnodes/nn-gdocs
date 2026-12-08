@@ -121,7 +121,7 @@ approval_mode = "approve"
 approval_mode = "approve"
 [mcp_servers.nn-gdocs.tools.gdocs_read]
 approval_mode = "approve"
-[mcp_servers.nn-gdocs.tools.gdocs_doc_probe]
+[mcp_servers.nn-gdocs.tools.gdocs_probe_doc]
 approval_mode = "approve"
 [mcp_servers.nn-gdocs.tools.gdocs_export_md]
 approval_mode = "approve"
@@ -139,7 +139,7 @@ approval_mode = "approve"
 
 ### MCP reads are trimmed to save agent context
 
-Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_doc_probe` runs a lightweight Drive metadata probe (`version`, `modified_time`, `last_modifying_user`), fetching comments only when `since_modified_time` or `include_comments=true` is passed. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` where each item in `files` holds `id`, `name`, and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
+Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_probe_doc` (CLI `probe-doc`) runs a lightweight Drive metadata probe (`version`, `modified_time`, `last_modifying_user`), fetching comments only when `since_modified_time` or `include_comments=true` is passed. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` where each item in `files` holds `id`, `name`, and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
 
 ## 4. CLI Quick Reference
 
@@ -153,6 +153,9 @@ nn-gdocs -a agy list-folder <FOLDER_ID>
 
 # Read doc (text, clickable links, inline suggestions, comments, suggestion threads):
 nn-gdocs -a agy read <DOC_ID>
+
+# Lightweight Drive version/author probe (omits comments unless --since-modified-time or --include-comments is passed):
+nn-gdocs -a agy probe-doc <DOC_ID>
 
 # Export accepted Google Doc content to Markdown (.md) via Docs API PREVIEW_WITHOUT_SUGGESTIONS (pass --drive-export --unescape for legacy Drive export):
 nn-gdocs -a agy export <DOC_ID> --output docs/my-doc.md

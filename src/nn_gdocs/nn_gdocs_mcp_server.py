@@ -79,7 +79,7 @@ def gdocs_read(
 
 
 @mcp.tool()
-def gdocs_doc_probe(
+def gdocs_probe_doc(
     doc_id_or_url: str,
     since_modified_time: str | None = None,
     include_comments: bool = False,
@@ -90,7 +90,7 @@ def gdocs_doc_probe(
     or ``include_comments=True`` to return all comments. By default, returns only file version metadata.
     """
     with _client() as client:
-        return client.doc_probe(
+        return client.probe_doc(
             doc_id_or_url,
             since_modified_time=since_modified_time,
             include_comments=include_comments,

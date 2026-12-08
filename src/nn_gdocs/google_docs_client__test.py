@@ -31,6 +31,7 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
+from nn_gdocs.nn_gdocs_errors import RevisionConflictError
 
 
 def _make_mock_client(handler) -> GoogleDocsClient:
@@ -1376,12 +1377,12 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
     assert sent_payloads == []
 
     # 3. Sole-editor revisions.list shows ONLY caller (simulating Drive merged revision),
-    #    yet documents.get revisionId has moved -> refused with RevisionConflictError!
-    from nn_gdocs.nn_gdocs_errors import RevisionConflictError
-
+    #    yet documents.get revisionId has moved -> refused with RevisionConflictError (including --dry-run)!
     rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
     with pytest.raises(RevisionConflictError, match="Revision mismatch"):
         client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
+    with pytest.raises(RevisionConflictError, match="Revision mismatch"):
+        client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale", dry_run=True)
     assert sent_payloads == []
 
     # 4. Valid call preserves everything up to and including the first horizontalRule (start=17, end=39)
@@ -1396,6 +1397,56 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
         "tabId": "t.0",
     }
     assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}
+
+    # 5. Concurrent edit landing between documents.get and batchUpdate returns 400 FAILED_PRECONDITION
+    #    -> mapped to RevisionConflictError (so CLI exits 1 conflict, not 2 error)!
+    def conflict_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and "userinfo" in url:
+            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Lerner"})
+        if request.method == "GET" and "/revisions" in url:
+            return httpx.Response(200, json={"revisions": rev_editors})
+        if request.method == "GET":
+            return handler(request)
+        if request.method == "POST" and ":batchUpdate" in url:
+            return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    with pytest.raises(RevisionConflictError, match="Revision changed .* between read and write"):
+        _make_mock_client(conflict_handler).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
+
+    # 6. Commenter-only account (documents.get omits revisionId) explains why clearly.
+    def no_rev_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and ("userinfo" in url or "/revisions" in url):
+            return handler(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"documentId": "DOC12345678901234567", "body": {"content": []}})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    with pytest.raises(RevisionConflictError, match="commenter-only access"):
+        _make_mock_client(no_rev_handler).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
+
+
+def test_export_markdown_apply_warns_when_revision_id_missing() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(
+            200,
+            json={
+                "documentId": "DOC_COMMENTER",
+                "tabs": [
+                    {
+                        "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                        "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Hello\n"}}]}}]}},
+                    }
+                ],
+            },
+        )
+
+    res = _make_mock_client(handler).export_markdown("DOC_COMMENTER", pending_suggestions="apply")
+    assert res["markdown"] == "Hello\n"
+    assert any("Revision not verified" in w for w in res.get("warnings", []))
 
 
 def _make_table_element(start_index: int, rows: list[list[str]]) -> dict[str, Any]:

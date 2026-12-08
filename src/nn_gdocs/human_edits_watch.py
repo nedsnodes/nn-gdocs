@@ -631,14 +631,21 @@ def _seed_tracked_comments(comments: list[dict[str, Any]]) -> tuple[dict[str, _T
 
 
 def _load_watch_state(state_file: Path, doc_id: str) -> dict[str, Any] | None:
+    """Load persisted watcher state; fail loudly if the state file is corrupt or for another doc."""
     if not state_file.exists():
         return None
     try:
         raw = json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict) or raw.get("document_id") != doc_id:
-        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Cannot read watch state file {state_file}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Corrupt watch state file {state_file} (invalid JSON): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise TypeError(f"Corrupt watch state file {state_file}: root must be a JSON object.")
+    if raw.get("document_id") != doc_id:
+        raise ValueError(f"Watch state file {state_file} belongs to document {raw.get('document_id')!r}, not {doc_id!r}.")
+    if not isinstance(raw.get("emitted_answers", {}), dict) or not isinstance(raw.get("tracked_comments", {}), dict):
+        raise TypeError(f"Corrupt watch state file {state_file}: emitted_answers and tracked_comments must be JSON objects.")
     return raw
 
 
@@ -907,7 +914,13 @@ def watch_human_edits(
                             emitted_any = True
         return emitted_any
 
-    saved = _load_watch_state(state_file, doc_id) if state_file is not None else None
+    try:
+        saved = _load_watch_state(state_file, doc_id) if state_file is not None else None
+    except (ValueError, TypeError) as exc:
+        msg = f"state file error: {_one_line(exc)}"
+        _log_err(f"human-edits-watch {msg}")
+        _emit({"kind": "error", "output_state": "error", "reasons": [msg]})
+        return 1
     if saved is not None:
         startup_now = now()
         emitted_answers = {str(k): str(v) for k, v in (saved.get("emitted_answers") or {}).items()}
@@ -1075,9 +1088,10 @@ def watch_human_edits(
             prev_read_answers = {a.key: a.text for a in last_read.answers}
 
             if is_clean_agent:
-                # Confirmed single agent edit (version delta == 1, post-read version unchanged,
-                # modifier is an ignored agent). Absorb agent changes without losing pending
-                # human answers or attributing agent prose to the human.
+                # Agent-attributed bump: silently absorb non-answer prose, item additions/deletions,
+                # and blank Answer: lines, but NEVER swallow a new or changed non-empty Answer: line
+                # into emitted_answers (live Drive coalesces rapid human+agent edits within ~15-30s
+                # into a single +1 version bump attributed to the agent).
                 if not prose_dirty:
                     emitted_baseline = current
                 else:
@@ -1101,14 +1115,35 @@ def watch_human_edits(
                 for dead_key in [k for k in emitted_answers if k not in active_keys]:
                     del emitted_answers[dead_key]
                 for ans in current.answers:
-                    if ans.key in pending_answers:
-                        pending_answers[ans.key].index = ans.index
-                        pending_answers[ans.key].item_title = ans.item_title
-                    elif ans.text != prev_read_answers.get(ans.key, ""):
-                        if ans.text:
-                            emitted_answers[ans.key] = ans.text
-                        else:
-                            emitted_answers.pop(ans.key, None)
+                    if not ans.text:
+                        pending_answers.pop(ans.key, None)
+                        emitted_answers.pop(ans.key, None)
+                        continue
+                    prev_emitted = emitted_answers.get(ans.key, "")
+                    if ans.text == prev_emitted:
+                        pending_answers.pop(ans.key, None)
+                        continue
+                    existing = pending_answers.get(ans.key)
+                    if existing is None:
+                        if ans.text != prev_read_answers.get(ans.key, ""):
+                            pending_answers[ans.key] = PendingAnswer(
+                                key=ans.key,
+                                item_title=ans.item_title,
+                                index=ans.index,
+                                text=ans.text,
+                                started_at=tick_now,
+                                last_changed_at=tick_now,
+                                updated=bool(prev_emitted),
+                                previous_answer=prev_emitted or None,
+                            )
+                            last_human_change_at = tick_now
+                    else:
+                        existing.index = ans.index
+                        existing.item_title = ans.item_title
+                        if existing.text != ans.text:
+                            existing.text = ans.text
+                            existing.last_changed_at = tick_now
+                            last_human_change_at = tick_now
             else:
                 # Human edit, or multi-edit / concurrent window where a human may have edited.
                 last_human_change_at = tick_now
@@ -1194,7 +1229,7 @@ def watch_human_edits(
                             "kind": "text",
                             "document_id": doc_id,
                             "settled": True,
-                            "author": last_human_author,
+                            "author": last_human_author or "unknown",
                             "text_sha": last_read.text_sha,
                             "changed_lines": changed_lines,
                             "timestamp_utc": _utc_now_iso(),

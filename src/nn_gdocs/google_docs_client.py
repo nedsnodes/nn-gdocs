@@ -1589,6 +1589,7 @@ class GoogleDocsClient:
                 suggestions_view_mode=view_mode,
             )
             applied_suggestion_ids: list[str] | None = None
+            revision_unverified = False
             if pending_suggestions == "apply":
                 raw_inline = self.get_raw_doc(
                     doc_id,
@@ -1612,6 +1613,7 @@ class GoogleDocsClient:
                             f"Document revision changed between PREVIEW_SUGGESTIONS_ACCEPTED ({raw.get('revisionId')!r}) "
                             f"and SUGGESTIONS_INLINE ({raw_inline.get('revisionId')!r}) reads; retry export."
                         )
+                revision_unverified = raw.get("revisionId") is None or raw_inline.get("revisionId") is None
                 applied_suggestion_ids = collect_tab_suggestion_ids(
                     raw_inline,
                     tab_id=effective_tab,
@@ -1627,6 +1629,11 @@ class GoogleDocsClient:
             if applied_suggestion_ids is not None:
                 extra_fields["applied_suggestion_ids"] = applied_suggestion_ids
             warnings: list[str] = []
+            if revision_unverified:
+                warnings.append(
+                    "Revision not verified between PREVIEW_SUGGESTIONS_ACCEPTED and SUGGESTIONS_INLINE reads "
+                    "(Docs API omitted revisionId, e.g. commenter-only access)."
+                )
             if rendered.skipped_tabs:
                 extra_fields["skipped_tabs"] = rendered.skipped_tabs
                 warnings.append(
@@ -1781,7 +1788,7 @@ class GoogleDocsClient:
                 break
         return comments
 
-    def doc_probe(
+    def probe_doc(
         self,
         doc_id_or_url: str,
         *,
@@ -2263,6 +2270,10 @@ class GoogleDocsClient:
         self._verify_sole_editor(doc_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         current_rev = raw.get("revisionId")
+        if current_rev is None:
+            raise RevisionConflictError(
+                f"Cannot verify revision on {doc_id}: Google Docs API omitted revisionId (this usually means commenter-only access without edit permission)."
+            )
         if current_rev != expected_rev:
             raise RevisionConflictError(
                 f"Revision mismatch on {doc_id}: expected {expected_rev!r}, current is {current_rev!r}. Re-read the document before overwriting."
@@ -2300,7 +2311,14 @@ class GoogleDocsClient:
                 revision_id=current_rev,
                 last_edit=stamp_info,
             )
-        result = self.batch_update(doc_id, payload)
+        try:
+            result = self.batch_update(doc_id, payload)
+        except RuntimeError as exc:
+            if "FAILED_PRECONDITION" in str(exc):
+                raise RevisionConflictError(
+                    f"Revision changed on {doc_id} between read and write (expected {expected_rev!r}); re-read the document before overwriting."
+                ) from exc
+            raise
         return result.model_copy(update={"last_edit": stamp_info})
 
     def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:

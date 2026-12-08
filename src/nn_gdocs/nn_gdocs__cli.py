@@ -380,6 +380,16 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("doc", help="Document ID or URL.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
 
+    # probe-doc
+    pd = sub.add_parser(
+        "probe-doc",
+        help="Lightweight Drive probe returning version, modified_time, last_modifying_user, and optional comments.",
+        description="Probe a Google Doc's Drive metadata without fetching the full doc body. Exit 0 if probed, 1 if not found, 2 on error.",
+    )
+    pd.add_argument("doc", help="Document ID or URL.")
+    pd.add_argument("--since-modified-time", help="Optional RFC 3339 UTC timestamp; when set, includes comments modified since then.")
+    pd.add_argument("--include-comments", action="store_true", help="Include all comments even without --since-modified-time.")
+
     # watch
     wt = sub.add_parser(
         "watch",
@@ -811,6 +821,16 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             _print_json({"output_state": "ok", "folder_id": folder, "files": files})
         elif args.command == "read":
             _print_json(_with_output_state(client.read_doc(args.doc, tab_id=args.tab)))
+        elif args.command == "probe-doc":
+            _print_json(
+                _with_output_state(
+                    client.probe_doc(
+                        args.doc,
+                        since_modified_time=args.since_modified_time,
+                        include_comments=args.include_comments,
+                    )
+                )
+            )
         elif args.command == "export":
             _print_json(
                 _with_output_state(
