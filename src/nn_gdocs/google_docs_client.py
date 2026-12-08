@@ -827,6 +827,7 @@ def _compute_group_column_widths(
                     body_units[ci].append(units)
 
     rep_units = [_compute_representative_units(vals) for vals in body_units]
+    max_units = [max(vals, default=0.0) for vals in body_units]
     label_cols: list[int] = []
     prose_cols: list[int] = []
     tight_pts = [min_col_pt] * ncols
@@ -837,10 +838,11 @@ def _compute_group_column_widths(
             label_cols.append(ci)
             continue
         est_pt = max(header_units[ci] * _HEADER_CHAR_WIDTH_PT, rep_units[ci] * _CHAR_WIDTH_PT) + _CELL_PADDING_PT
-        vals = body_units[ci]
-        frac_short = (sum(1 for v in vals if v <= label_max_units) / len(vals)) if vals else 1.0
-        if rep_units[ci] <= label_max_units or frac_short >= 0.75:
-            tight_pts[ci] = max(min_col_pt, min(est_pt, max_label_col_pt))
+        if rep_units[ci] <= label_max_units and max_units[ci] <= 2.0 * label_max_units:
+            if max_units[ci] > label_max_units:
+                tight_pts[ci] = max(min_col_pt, max_label_col_pt)
+            else:
+                tight_pts[ci] = max(min_col_pt, min(est_pt, max_label_col_pt))
             label_cols.append(ci)
         else:
             tight_pts[ci] = max(min_col_pt, est_pt)
@@ -861,12 +863,12 @@ def _compute_group_column_widths(
                 want = max(0.0, tight_pts[ci] - min_col_pt)
                 widths[ci] = min_col_pt + (excess_avail * want / excess_want if excess_want > 0 else 0.0)
         remaining = max(prose_floor, target_width_pt - sum(widths[ci] for ci in label_cols))
-        weights = [max(rep_units[ci], 20.0) ** 0.85 for ci in prose_cols]
+        weights = [max(rep_units[ci], max_units[ci] * 0.6, 20.0) ** 0.85 for ci in prose_cols]
         total_w = sum(weights)
         for ci, weight in zip(prose_cols, weights, strict=True):
             widths[ci] = max(min_col_pt, remaining * weight / total_w)
     elif prose_cols:
-        weights = [max(rep_units[ci], 20.0) ** 0.85 for ci in prose_cols]
+        weights = [max(rep_units[ci], max_units[ci] * 0.6, 20.0) ** 0.85 for ci in prose_cols]
         total_w = sum(weights)
         for ci, weight in zip(prose_cols, weights, strict=True):
             widths[ci] = max(min_col_pt, target_width_pt * weight / total_w)
@@ -907,10 +909,14 @@ def plan_table_column_widths(
     _validate_positive_pt("max_label_col_pt", max_label_col_pt)
 
     doc_tab, resolved_tab = select_tab(raw_doc, tab_id=tab_id, id_only=tab_id_only)
+    current_mode = (
+        (doc_tab.get("documentStyle") or {}).get("documentFormat") or {}
+    ).get("documentMode")
+    effective_pageless = pageless or current_mode == "PAGELESS"
     effective_target_pt = (
         target_width_pt
         if target_width_pt is not None
-        else (DEFAULT_TARGET_TABLE_WIDTH_PT if pageless else _resolve_paged_width_pt(doc_tab))
+        else (DEFAULT_TARGET_TABLE_WIDTH_PT if effective_pageless else _resolve_paged_width_pt(doc_tab))
     )
     warnings: list[str] = []
     parsed_tables: list[dict[str, Any]] = []

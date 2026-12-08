@@ -1598,8 +1598,9 @@ def test_plan_table_widths_small_group_outlier_nested_table_multiline_bullets_cj
     }
 
     plan = plan_table_column_widths(raw_doc, pageless=True)
-    # Outlier table: col 0 fits 32 chars tightly (220.4 PT), NOT blown up to ~290 PT!
-    assert plan["tables"][0]["widths_pt"] == [220.4, 719.6]
+    # Outlier table (5x 32-char + 1x 46-char): classified as label and given max_label_col_pt (245 PT)
+    # because the 46-char outlier exceeds the 1-line label ceiling (36 chars) without exceeding 2x it.
+    assert plan["tables"][0]["widths_pt"] == [245.0, 695.0]
     # Bullet table: col 0 stays compact (< 120 PT), col 1 gets prose width (> 800 PT).
     assert plan["tables"][1]["widths_pt"][0] < 120.0
     assert plan["tables"][1]["widths_pt"][1] > 800.0
@@ -1611,10 +1612,64 @@ def test_plan_table_widths_small_group_outlier_nested_table_multiline_bullets_cj
     # CJK label column wider than same-char-count ASCII label column.
     assert plan["tables"][2]["widths_pt"][0] > plan["tables"][3]["widths_pt"][0]
 
-    # Paged mode (--no-pageless, target_width_pt=None) uses printable Letter width 468 PT.
+    # Paged mode (--no-pageless on a paged doc, target_width_pt=None) uses printable Letter width 468 PT.
     paged = plan_table_column_widths(raw_doc, target_width_pt=None, pageless=False)
     assert paged["target_width_pt"] == 468.0
     assert round(sum(paged["tables"][0]["widths_pt"]), 1) == 468.0
+
+
+def test_plan_table_widths_n1_n2_long_outliers_and_n3_no_pageless_on_pageless_doc() -> None:
+    # N1 probe: Document | Summary with "Short", "Short too", and one 150-char summary ->
+    # Summary exceeds 2x label limit so it stays a wide prose column (not squeezed to 77.8 PT!).
+    n1_tbl = _make_table_element(
+        10,
+        [
+            ["Document", "Summary"],
+            ["Doc A", "Short"],
+            ["Doc B", "Short too"],
+            ["Doc C", "X" * 150],
+        ],
+    )
+    # N2 probe: Status | Notes with 6x "n/a" and 2 long notes -> NO 75% cliff!
+    n2_tbl = _make_table_element(
+        200,
+        [
+            ["Status", "Notes"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["ok", "n/a"],
+            ["warn", "Long note explaining the exact failure mode and remediation steps in detail."],
+            ["warn", "Another long note explaining a separate operational finding and next step."],
+        ],
+    )
+    raw_pageless = {
+        "documentId": "DOC_N123",
+        "revisionId": "rev-1",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "documentStyle": {
+                        "documentFormat": {"documentMode": "PAGELESS"},
+                        "pageSize": {"width": {"magnitude": 612, "unit": "PT"}},
+                        "marginLeft": {"magnitude": 72, "unit": "PT"},
+                        "marginRight": {"magnitude": 72, "unit": "PT"},
+                    },
+                    "body": {"content": [n1_tbl, n2_tbl]},
+                },
+            }
+        ],
+    }
+
+    # N3 probe: --no-pageless (pageless=False, target_width_pt=None) on an ALREADY-PAGELESS doc
+    # keeps the 940 PT Pageless target width instead of shrinking to 468 PT!
+    plan = plan_table_column_widths(raw_pageless, target_width_pt=None, pageless=False)
+    assert plan["target_width_pt"] == 940.0
+    assert plan["tables"][0]["widths_pt"] == [75.0, 865.0]
+    assert plan["tables"][1]["widths_pt"] == [75.0, 865.0]
 
 
 def test_format_tables_dry_run_live_apply_cli_and_mcp(
