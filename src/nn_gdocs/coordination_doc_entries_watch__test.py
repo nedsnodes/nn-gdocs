@@ -79,8 +79,29 @@ def test_dated_entries_finds_headers_and_filters_by_sender() -> None:
 
 
 def test_header_quoted_mid_line_is_not_an_entry() -> None:
-    text = BASE + "Per [2026-12-04 22:30 PST — agy], fixed.\n"
+    text = (
+        BASE
+        + "Per [2026-12-04 22:30 PST — agy], fixed.\n"
+        + "Per [2026-12-08 PST — agy], also quoted.\n"
+    )
     assert first_lines(text, "agy") == [AGY_1]
+
+
+def test_dated_entries_allows_optional_time_and_detects_repeated_same_day_headers() -> None:
+    no_time_tz = "[2026-12-08 PST — claude] New round."
+    no_time_bare = "[2026-12-08 — claude] Bare date."
+    single_digit_hour = "[2026-12-08 6:00 PST — claude] Single-digit hour."
+    second_same_day = "[2026-12-08 PST — claude] Follow-up in same day."
+    text = f"{BASE}{no_time_tz}\n{no_time_bare}\n{single_digit_hour}\n"
+    assert first_lines(text, "claude") == [CLAUDE_1, no_time_tz, no_time_bare, single_digit_hour]
+    assert dated_entries(text, "claude")[1][0] == "[2026-12-08 PST — claude]"
+    assert dated_entries(text, "claude")[2][0] == "[2026-12-08 — claude]"
+    assert dated_entries(text, "claude")[3][0] == "[2026-12-08 6:00 PST — claude]"
+    # Multiset diff catches a second same-day entry with the identical header.
+    later = text + second_same_day + "\n"
+    code, out = run([text, later], sender="claude", once=True)
+    assert code == 0
+    assert out.splitlines() == [second_same_day]
 
 
 def test_headers_rendered_with_link_or_suggestion_prefix_are_entries() -> None:
