@@ -327,13 +327,49 @@ def test_list_folder_pagination_and_create_doc_multipart() -> None:
 def test_export_markdown_cli_and_mcp_containment_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        assert request.url.path == "/drive/v3/files/doc_abc/export"
-        assert request.url.params["mimeType"] == "text/markdown"
-        return httpx.Response(200, text="# Title\n\nHello [world](https://example.com).\n")
+        assert request.url.path == "/v1/documents/doc_abc"
+        assert request.url.params["suggestionsViewMode"] == "PREVIEW_WITHOUT_SUGGESTIONS"
+        assert request.url.params["includeTabsContent"] == "true"
+        assert "commentsViewMode" not in request.url.params
+        return httpx.Response(
+            200,
+            json={
+                "documentId": "doc_abc",
+                "title": "Title",
+                "tabs": [
+                    {
+                        "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                        "documentTab": {
+                            "body": {
+                                "content": [
+                                    {
+                                        "paragraph": {
+                                            "paragraphStyle": {"namedStyleType": "HEADING_1"},
+                                            "elements": [{"textRun": {"content": "Title\n"}}],
+                                        }
+                                    },
+                                    {
+                                        "paragraph": {
+                                            "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                                            "elements": [
+                                                {"textRun": {"content": "Hello "}},
+                                                {"textRun": {"content": "world", "textStyle": {"link": {"url": "https://example.com"}}}},
+                                                {"textRun": {"content": ".\n"}},
+                                            ],
+                                        }
+                                    },
+                                ]
+                            }
+                        },
+                    }
+                ],
+            },
+        )
 
     client = _make_mock_client(handler)
 
     inline = client.export_markdown("doc_abc")
+    assert inline["export_mode"] == "docs_accepted"
     assert inline["markdown"] == "# Title\n\nHello [world](https://example.com).\n"
 
     dest = tmp_path / "docs" / "exported.md"
@@ -485,12 +521,13 @@ def test_export_markdown_unescape_option(tmp_path: Path) -> None:
         return httpx.Response(200, text=raw)
 
     client = _make_mock_client(handler)
-    assert client.export_markdown("doc_esc")["markdown"] == raw
-    res_inline = client.export_markdown("doc_esc", unescape=True)
+    assert client.export_markdown("doc_esc", drive_export=True)["markdown"] == raw
+    res_inline = client.export_markdown("doc_esc", drive_export=True, unescape=True)
+    assert res_inline["export_mode"] == "drive_markdown"
     assert res_inline["markdown"] == expected
     assert res_inline["bytes"] == len(expected.encode())
     dest = tmp_path / "inst.md"
-    res_file = client.export_markdown("doc_esc", output_path=dest, unescape=True)
+    res_file = client.export_markdown("doc_esc", output_path=dest, drive_export=True, unescape=True)
     assert res_file["output_path"] == str(dest)
     assert dest.read_text(encoding="utf-8") == expected
 
@@ -516,24 +553,34 @@ def test_cli_and_mcp_export_wire_unescape_flag(monkeypatch: pytest.MonkeyPatch, 
             allowed_dir: str | None = None,
             overwrite: bool = True,
             unescape: bool = False,
+            tab_id: str | None = None,
+            drive_export: bool = False,
+            pending_suggestions: str = "exclude",
         ) -> dict[str, Any]:
             return {
                 "doc": doc,
                 "output_path": str(output_path) if output_path else None,
                 "unescape": unescape,
+                "tab_id": tab_id,
+                "drive_export": drive_export,
+                "pending_suggestions": pending_suggestions,
             }
 
     monkeypatch.setattr(cli, "GoogleDocsClient", _FakeExportClient)
     monkeypatch.setattr(mcp_server, "_client", lambda: _FakeExportClient())
 
-    assert cli.run_nn_gdocs_cli(["export", "doc_esc", "--unescape"]) == 0
-    assert json.loads(capsys.readouterr().out)["unescape"] is True
+    assert cli.run_nn_gdocs_cli(["export", "doc_esc", "--drive-export", "--unescape"]) == 0
+    out_drive = json.loads(capsys.readouterr().out)
+    assert out_drive["unescape"] is True and out_drive["drive_export"] is True
 
-    assert cli.run_nn_gdocs_cli(["export", "doc_esc"]) == 0
-    assert json.loads(capsys.readouterr().out)["unescape"] is False
+    assert cli.run_nn_gdocs_cli(["export", "doc_esc", "--tab", "t.1"]) == 0
+    out_docs = json.loads(capsys.readouterr().out)
+    assert out_docs["unescape"] is False and out_docs["drive_export"] is False and out_docs["tab_id"] == "t.1"
 
-    assert mcp_server.gdocs_export_md("doc_esc", unescape=True)["unescape"] is True
-    assert mcp_server.gdocs_export_md("doc_esc")["unescape"] is False
+    mcp_drive = mcp_server.gdocs_export_md("doc_esc", drive_export=True, unescape=True)
+    assert mcp_drive["unescape"] is True and mcp_drive["drive_export"] is True
+    mcp_docs = mcp_server.gdocs_export_md("doc_esc", tab_id="t.1")
+    assert mcp_docs["unescape"] is False and mcp_docs["drive_export"] is False and mcp_docs["tab_id"] == "t.1"
 
 
 def test_drive_error_reasons_are_surfaced_without_raw_message_leak() -> None:

@@ -24,8 +24,10 @@ from nn_gdocs.doc_text_index import (
     TextRange,
     body_end_index,
     body_ends_in_link,
+    collect_tab_suggestion_ids,
     find_header_last_edit_range,
     find_text_range,
+    render_accepted_markdown,
     render_document_markdown,
     select_tab,
     utf16_len,
@@ -1532,25 +1534,97 @@ class GoogleDocsClient:
         allowed_dir: str | Path | None = None,
         overwrite: bool = True,
         unescape: bool = False,
+        tab_id: str | None = None,
+        drive_export: bool = False,
+        pending_suggestions: Literal["exclude", "apply"] = "exclude",
     ) -> dict[str, Any]:
-        """Export a native Google Doc directly to Markdown via Drive API v3."""
-        doc_id = extract_doc_id(doc_id_or_url)
+        """Export a Google Doc to Markdown.
+
+        By default (``drive_export=False``, ``pending_suggestions="exclude"``), fetches the
+        document through Docs API v1 with ``suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS``
+        so only already-accepted text is exported. Pass ``pending_suggestions="apply"`` to
+        export via ``PREVIEW_SUGGESTIONS_ACCEPTED`` with every pending suggestion cleanly
+        applied (recording ``applied_suggestion_ids`` from the selected tab in the result JSON).
+        Pass ``drive_export=True`` for legacy Drive API v3 raw ``text/markdown`` export.
+
+        Raises ``ValueError`` if incompatible flags are combined:
+        - ``pending_suggestions`` is not ``"exclude"`` or ``"apply"``;
+        - ``drive_export=True`` with ``tab_id``, a ``?tab=`` URL, or ``pending_suggestions="apply"``;
+        - ``unescape=True`` without ``drive_export=True``.
+        """
+        if pending_suggestions not in ("exclude", "apply"):
+            raise ValueError(f"Invalid pending_suggestions {pending_suggestions!r}; expected 'exclude' or 'apply'.")
+        _, url_tab = extract_doc_and_tab(doc_id_or_url)
+        if drive_export and (tab_id is not None or url_tab is not None):
+            raise ValueError("Cannot combine drive_export (--drive-export) with tab_id (--tab) or a ?tab= URL; Drive export always exports the whole document.")
+        if drive_export and pending_suggestions != "exclude":
+            raise ValueError(
+                "Cannot combine drive_export (--drive-export) with pending_suggestions='apply' (--pending-suggestions apply); "
+                "Drive export does not support Docs API suggestionsViewMode."
+            )
+        if unescape and not drive_export:
+            raise ValueError("Cannot use unescape (--unescape) without drive_export (--drive-export); Docs API export does not emit Drive backslash escapes.")
+
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         validated_root_and_parts: tuple[Path, tuple[str, ...]] | None = None
         if output_path is not None and allowed_dir is not None:
             validated_root_and_parts = _validate_contained_relative_parts(output_path, allowed_dir)
 
-        markdown = self._request_text(
-            "GET",
-            f"{DRIVE_API}/{doc_id}/export",
-            operation="drive.files.export",
-            params={"mimeType": "text/markdown"},
-        )
-        if unescape:
-            markdown = unescape_google_markdown(markdown)
+        extra_fields: dict[str, Any] = {}
+        if drive_export:
+            markdown = self._request_text(
+                "GET",
+                f"{DRIVE_API}/{doc_id}/export",
+                operation="drive.files.export",
+                params={"mimeType": "text/markdown"},
+            )
+            if unescape:
+                markdown = unescape_google_markdown(markdown)
+            export_mode = "drive_markdown"
+        else:
+            view_mode = "PREVIEW_SUGGESTIONS_ACCEPTED" if pending_suggestions == "apply" else "PREVIEW_WITHOUT_SUGGESTIONS"
+            raw = self.get_raw_doc(
+                doc_id,
+                include_comments=False,
+                suggestions_view_mode=view_mode,
+            )
+            rendered = render_accepted_markdown(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+            markdown = rendered.markdown
+            export_mode = "docs_suggestions_applied" if pending_suggestions == "apply" else "docs_accepted"
+            extra_fields["pending_suggestions"] = pending_suggestions
+            extra_fields["tab_id"] = rendered.tab_id
+            extra_fields["tab_count"] = rendered.tab_count
+            extra_fields["dropped_elements"] = rendered.dropped_elements
+            if pending_suggestions == "apply":
+                raw_inline = self.get_raw_doc(
+                    doc_id,
+                    include_comments=False,
+                    suggestions_view_mode="SUGGESTIONS_INLINE",
+                )
+                extra_fields["applied_suggestion_ids"] = collect_tab_suggestion_ids(
+                    raw_inline,
+                    tab_id=effective_tab,
+                    tab_id_only=tab_id_only,
+                )
+            warnings: list[str] = []
+            if rendered.skipped_tabs:
+                extra_fields["skipped_tabs"] = rendered.skipped_tabs
+                warnings.append(
+                    f"Exported tab {rendered.tab_id!r} (1 of {rendered.tab_count} tabs); "
+                    f"skipped {len(rendered.skipped_tabs)} other tab(s). Pass --tab to export another tab."
+                )
+            if rendered.dropped_elements:
+                parts = [f"{k}={v}" for k, v in sorted(rendered.dropped_elements.items())]
+                warnings.append(f"Dropped non-Markdown element(s): {', '.join(parts)}.")
+            if warnings:
+                extra_fields["warnings"] = warnings
+
         result: dict[str, Any] = {
             "output_state": "ok",
             "document_id": doc_id,
             "url": doc_url(doc_id),
+            "export_mode": export_mode,
+            **extra_fields,
             "bytes": len(markdown.encode()),
         }
         if output_path is not None:
@@ -1635,11 +1709,12 @@ class GoogleDocsClient:
         doc_id_or_url: str,
         *,
         include_comments: bool = True,
+        suggestions_view_mode: str = "SUGGESTIONS_INLINE",
     ) -> dict[str, Any]:
-        """Fetch raw Google Doc JSON including tabs, inline suggestions, and comments."""
+        """Fetch raw Google Doc JSON including tabs, suggestions view mode, and optional comments."""
         doc_id = extract_doc_id(doc_id_or_url)
         params: dict[str, str] = {
-            "suggestionsViewMode": "SUGGESTIONS_INLINE",
+            "suggestionsViewMode": suggestions_view_mode,
             "includeTabsContent": "true",
         }
         if include_comments:

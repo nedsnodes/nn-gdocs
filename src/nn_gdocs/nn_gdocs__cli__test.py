@@ -302,6 +302,12 @@ def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(mon
     assert out_exp["output_state"] == "not_found"
     assert "wrong -a / --account" in out_exp["reasons"][0]
 
+    rc_exp_drive = cli.run_nn_gdocs_cli(["-a", "agy", "export", "--drive-export", "DOC_MISSING"])
+    assert rc_exp_drive == 1
+    out_exp_drive = json.loads(capsys.readouterr().out)
+    assert out_exp_drive["output_state"] == "not_found"
+    assert "wrong -a / --account" in out_exp_drive["reasons"][0]
+
 
 def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import httpx
@@ -313,7 +319,14 @@ def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path,
     monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
 
     def make_export_client(account: str | None = None) -> GoogleDocsClient:
-        transport = httpx.MockTransport(lambda _req: httpx.Response(200, text="# Title\n"))
+        doc_json = {
+            "documentId": "DOC_1",
+            "title": "Title",
+            "tabs": [
+                {"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Title\n"}}]}}]}}}
+            ],
+        }
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=doc_json))
         return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
 
     monkeypatch.setattr(cli, "GoogleDocsClient", make_export_client)
@@ -423,3 +436,229 @@ def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pyt
     out_suggest = mcp_mod.gdocs_suggest_replace("DOC_1", find="a", replace="b", dry_run=True)
     assert out_suggest["dry_run"] is True
     assert out_suggest["last_edit"] is None
+
+
+def test_export_incompatible_flags_refused_in_cli_and_mcp(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import httpx
+
+    from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    def make_fail_if_called_client(account: str | None = None) -> GoogleDocsClient:
+        def fail_handler(req: httpx.Request) -> httpx.Response:
+            raise AssertionError(f"Should refuse before hitting network: {req.method} {req.url}")
+
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(fail_handler)))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_fail_if_called_client)
+    monkeypatch.setattr(mcp_mod, "_client", lambda: make_fail_if_called_client("agy"))
+
+    # CLI: all 4 incompatible combinations exit 2 with output_state="error"
+    for argv in [
+        ["-a", "agy", "export", "DOC_1", "--drive-export", "--tab", "t.0"],
+        ["-a", "agy", "export", "https://docs.google.com/document/d/DOC_1/edit?tab=t.0", "--drive-export"],
+        ["-a", "agy", "export", "DOC_1", "--drive-export", "--pending-suggestions", "apply"],
+        ["-a", "agy", "export", "DOC_1", "--unescape"],
+    ]:
+        rc = cli.run_nn_gdocs_cli(argv)
+        assert rc == 2, f"Expected exit 2 for {argv}, got {rc}"
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["output_state"] == "error"
+
+    # MCP: incompatible combinations & invalid pending_suggestions raise ValueError
+    with pytest.raises(ValueError, match="drive_export"):
+        mcp_mod.gdocs_export_md("DOC_1", drive_export=True, tab_id="t.0")
+    with pytest.raises(ValueError, match="drive_export"):
+        mcp_mod.gdocs_export_md("https://docs.google.com/document/d/DOC_1/edit?tab=t.0", drive_export=True)
+    with pytest.raises(ValueError, match="drive_export"):
+        mcp_mod.gdocs_export_md("DOC_1", drive_export=True, pending_suggestions="apply")
+    with pytest.raises(ValueError, match="unescape"):
+        mcp_mod.gdocs_export_md("DOC_1", unescape=True)
+    with pytest.raises(ValueError, match="pending_suggestions"):
+        mcp_mod.gdocs_export_md("DOC_1", pending_suggestions="bogus")
+
+
+def test_export_default_tab_errors_and_multitab_dropped_metadata(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    multi_tab_doc = {
+        "documentId": "DOC_MULTI",
+        "title": "Multi Tab",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Notes"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Hello"}},
+                                        {"footnoteReference": {"footnoteId": "kix.f1"}},
+                                        {"inlineObjectElement": {"inlineObjectId": "kix.i1"}},
+                                        {"textRun": {"content": "\n"}},
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+            },
+            {
+                "tabProperties": {"tabId": "t.1", "title": "Notes"},
+                "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Second\n"}}]}}]}},
+            },
+            {
+                "tabProperties": {"tabId": "t.2", "title": "t.deleted"},
+                "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Trap title\n"}}]}}]}},
+            },
+        ],
+    }
+
+    def make_client(account: str | None = None) -> GoogleDocsClient:
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=multi_tab_doc))
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_client)
+
+    # Default export reports tab_id, tab_count, skipped_tabs, dropped_elements, and warnings
+    rc_ok = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI"])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["export_mode"] == "docs_accepted"
+    assert out_ok["tab_id"] == "t.0"
+    assert out_ok["tab_count"] == 3
+    assert len(out_ok["skipped_tabs"]) == 2
+    assert out_ok["dropped_elements"] == {"footnotes": 1, "images": 1}
+    assert len(out_ok["warnings"]) == 2
+
+    # Unknown --tab -> exit 1 (not_found)
+    rc_missing = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI", "--tab", "t.nonexistent"])
+    assert rc_missing == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "not_found"
+
+    # Ambiguous --tab title -> exit 2 (error)
+    rc_ambig = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI", "--tab", "Notes"])
+    assert rc_ambig == 2
+    out_ambig = json.loads(capsys.readouterr().out)
+    assert out_ambig["output_state"] == "error"
+    assert "Ambiguous" in out_ambig["reasons"][0]
+
+    # Empty --tab -> exit 2 (error)
+    rc_empty = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MULTI", "--tab", "   "])
+    assert rc_empty == 2
+    assert json.loads(capsys.readouterr().out)["output_state"] == "error"
+
+    # Stale ?tab=t.deleted URL must NOT fall back to title "t.deleted" -> exit 1 (not_found)
+    rc_stale = cli.run_nn_gdocs_cli(["-a", "agy", "export", "https://docs.google.com/document/d/DOC_MULTI/edit?tab=t.deleted"])
+    assert rc_stale == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "not_found"
+
+
+def test_export_pending_suggestions_apply_records_applied_suggestion_ids(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+
+    seen_modes: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        mode = req.url.params.get("suggestionsViewMode", "")
+        seen_modes.append(mode)
+        if mode == "PREVIEW_SUGGESTIONS_ACCEPTED":
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "DOC_SUG",
+                    "tabs": [
+                        {
+                            "tabProperties": {"tabId": "t.0", "title": "Main"},
+                            "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Updated text\n"}}]}}]}},
+                        },
+                        {
+                            "tabProperties": {"tabId": "t.1", "title": "Other"},
+                            "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Other\n"}}]}}]}},
+                        },
+                    ],
+                },
+            )
+        if mode == "SUGGESTIONS_INLINE":
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "DOC_SUG",
+                    "tabs": [
+                        {
+                            "tabProperties": {"tabId": "t.0", "title": "Main"},
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        {
+                                            "paragraph": {
+                                                "elements": [
+                                                    {"textRun": {"content": "Old", "suggestedDeletionIds": ["suggest.b"]}},
+                                                    {"textRun": {"content": "Updated", "suggestedInsertionIds": ["suggest.b"]}},
+                                                    {
+                                                        "textRun": {
+                                                            "content": " text\n",
+                                                            "suggestedTextStyleChanges": {"suggest.a": {"textStyle": {"bold": True}}},
+                                                        }
+                                                    },
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                        {
+                            "tabProperties": {"tabId": "t.1", "title": "Other"},
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        {
+                                            "paragraph": {
+                                                "elements": [{"textRun": {"content": "Skip other tab\n", "suggestedInsertionIds": ["suggest.other_tab"]}}]
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected mode: {mode}")
+
+    monkeypatch.setattr(
+        cli,
+        "GoogleDocsClient",
+        lambda account=None: GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(handler))),
+    )
+
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_SUG", "--pending-suggestions", "apply"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["export_mode"] == "docs_suggestions_applied"
+    assert payload["pending_suggestions"] == "apply"
+    assert payload["markdown"] == "Updated text\n"
+    assert payload["applied_suggestion_ids"] == ["suggest.a", "suggest.b"]
+    assert seen_modes == ["PREVIEW_SUGGESTIONS_ACCEPTED", "SUGGESTIONS_INLINE"]
