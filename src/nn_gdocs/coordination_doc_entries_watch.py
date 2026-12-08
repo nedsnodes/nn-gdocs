@@ -190,8 +190,16 @@ def watch(
                         print(file=out, flush=True)
                     print(entry_text, file=out, flush=True)
                     emitted_any = True
-                if ready:
-                    baseline = [*baseline, *ready]
+                # Rebuild baseline from current minus still-pending entries so a
+                # deleted-and-reposted entry with the same header is reported again.
+                pending_remaining = Counter(next_pending)
+                next_baseline: list[tuple[str, str]] = []
+                for entry_pair in current:
+                    if pending_remaining[entry_pair] > 0:
+                        pending_remaining[entry_pair] -= 1
+                    else:
+                        next_baseline.append(entry_pair)
+                baseline = next_baseline
                 pending = next_pending
                 if ready and once:
                     return 0

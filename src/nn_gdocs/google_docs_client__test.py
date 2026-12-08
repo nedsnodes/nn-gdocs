@@ -1672,6 +1672,40 @@ def test_plan_table_widths_n1_n2_long_outliers_and_n3_no_pageless_on_pageless_do
     assert plan["tables"][1]["widths_pt"] == [75.0, 865.0]
 
 
+def test_plan_table_widths_pins_37_to_72_char_label_column_boundary() -> None:
+    # Default label_max_units = (245 - 22) / 6.2 = 35.97 (~36 chars), 2x limit = 71.94 (~72 chars).
+    # A column with mostly short rows and a long cell in the 37..71-char range stays a label
+    # column and receives max_label_col_pt (245 PT). Once max_units reaches 72 (> 71.94), it
+    # switches to a wide prose column taking remaining width (865 PT next to a 75 PT label col).
+    def make_boundary_doc(long_len: int) -> dict[str, Any]:
+        tbl = _make_table_element(
+            10,
+            [
+                ["Key", "Notes"],
+                ["k1", "short"],
+                ["k2", "short"],
+                ["k3", "short"],
+                ["k4", "X" * long_len],
+            ],
+        )
+        return {
+            "documentId": f"DOC_BOUNDARY_{long_len}",
+            "revisionId": "rev-1",
+            "tabs": [
+                {
+                    "tabProperties": {"tabId": "t.0", "title": "Main"},
+                    "documentTab": {"body": {"content": [tbl]}},
+                }
+            ],
+        }
+
+    # 37 chars and 71 chars both stay label columns pinned at max_label_col_pt (245.0 PT).
+    assert plan_table_column_widths(make_boundary_doc(37))["tables"][0]["widths_pt"] == [75.0, 245.0]
+    assert plan_table_column_widths(make_boundary_doc(71))["tables"][0]["widths_pt"] == [75.0, 245.0]
+    # 72 chars crosses 2 * label_max_units (~71.94) and flips to wide prose (865.0 PT).
+    assert plan_table_column_widths(make_boundary_doc(72))["tables"][0]["widths_pt"] == [75.0, 865.0]
+
+
 def test_format_tables_dry_run_live_apply_cli_and_mcp(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
