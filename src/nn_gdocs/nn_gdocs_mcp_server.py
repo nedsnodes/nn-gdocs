@@ -61,7 +61,8 @@ def gdocs_read(
 
     When a count is nonzero and you will act on the doc, read again with include_comments or
     include_suggestions (open threads only). include_links lists link targets. Narrow the text
-    with section (a heading's words), outline_only (headings only) or tail_chars (the end).
+    with section (a heading's words), outline_only (headings only) or tail_chars (the end); outline_only
+    with include_comments fetches the threads without re-reading the text.
     """
     with _client() as client:
         result = client.read_doc(doc_id_or_url, tab_id=tab_id)

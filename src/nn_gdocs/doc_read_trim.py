@@ -38,7 +38,9 @@ def trim_doc_read(
     heading through the line before the next heading of the same or a higher
     level.
     """
-    if sum(bool(x) for x in (section, outline_only, tail_chars is not None)) > 1:
+    if section is not None and not section.strip():
+        raise ValueError("section must be non-empty.")
+    if sum(bool(x) for x in (section is not None, outline_only, tail_chars is not None)) > 1:
         raise ValueError("Use at most one of section, outline_only and tail_chars.")
     if tail_chars is not None and tail_chars <= 0:
         raise ValueError("tail_chars must be positive.")
@@ -60,7 +62,7 @@ def trim_doc_read(
         trimmed["section"] = section
         trimmed["text"] = extract_section(text, section)
     elif outline_only:
-        trimmed["outline"] = [line for line in text.splitlines() if HEADING.match(line)]
+        trimmed["outline"] = [line for line, is_heading in _lines_with_headings(text) if is_heading]
     elif tail_chars is not None:
         trimmed["text"] = text[-tail_chars:]
         trimmed["text_truncated_from"] = len(text) if len(text) > tail_chars else None
@@ -79,21 +81,38 @@ def trim_doc_read(
 
 def extract_section(text: str, section: str) -> str:
     """Return the first section whose heading contains `section`; raise ValueError naming the headings if none does."""
-    lines = text.splitlines()
+    marked = _lines_with_headings(text)
+    lines = [line for line, _ in marked]
     wanted = section.strip().lower()
-    for start, line in enumerate(lines):
-        heading = HEADING.match(line)
+    for start, (line, is_heading) in enumerate(marked):
+        heading = HEADING.match(line) if is_heading else None
         if heading and wanted in heading.group("title").lower():
             level = len(heading.group("marks"))
             end = len(lines)
             for later in range(start + 1, len(lines)):
-                next_heading = HEADING.match(lines[later])
-                if next_heading and len(next_heading.group("marks")) <= level:
+                later_line, later_is_heading = marked[later]
+                if later_is_heading and len(HEADING.match(later_line).group("marks")) <= level:
                     end = later
                     break
             return "\n".join(lines[start:end]).strip()
-    titles = [HEADING.match(line).group("title") for line in lines if HEADING.match(line)]
+    titles = [HEADING.match(line).group("title") for line, is_heading in marked if is_heading]
     raise ValueError(f"No heading contains {section!r}. Headings: {titles}")
+
+
+def _lines_with_headings(text: str) -> list[tuple[str, bool]]:
+    """Pair each line with whether it is a heading; a "# comment" inside a ``` or ~~~ fence is not."""
+    marked: list[tuple[str, bool]] = []
+    fence: str | None = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if fence is None and stripped[:3] in ("```", "~~~"):
+            fence = stripped[:3]
+        elif fence is not None and stripped.startswith(fence):
+            fence = None
+            marked.append((line, False))
+            continue
+        marked.append((line, fence is None and bool(HEADING.match(line))))
+    return marked
 
 
 def _is_open(thread: dict[str, Any]) -> bool:

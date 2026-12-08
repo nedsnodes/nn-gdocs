@@ -72,3 +72,26 @@ def test_tail_returns_the_end_and_says_how_long_the_text_was():
 def test_conflicting_or_bad_narrowing_is_rejected(kwargs):
     with pytest.raises(ValueError):
         trim_doc_read(RESULT, **kwargs)
+
+
+@pytest.mark.parametrize("kwargs", [{"section": ""}, {"section": "  "}, {"section": "", "outline_only": True}])
+def test_empty_section_is_rejected(kwargs):
+    with pytest.raises(ValueError):
+        trim_doc_read(RESULT, **kwargs)
+
+
+FENCED = """## 1. Commands
+Run these:
+```
+# install
+uv sync
+```
+Still in section 1.
+## 2. Next
+Done."""
+
+
+def test_hash_lines_inside_code_fences_are_not_headings():
+    assert extract_section(FENCED, "commands") == "## 1. Commands\nRun these:\n```\n# install\nuv sync\n```\nStill in section 1."
+    trimmed = trim_doc_read(dict(RESULT, text=FENCED), outline_only=True)
+    assert trimmed["outline"] == ["## 1. Commands", "## 2. Next"]
