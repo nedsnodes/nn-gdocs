@@ -22,7 +22,7 @@ from nn_gdocs.agent_oauth_tokens import (
 )
 from nn_gdocs.coordination_doc_entries_watch import watch
 from nn_gdocs.coordination_doc_entry_post import (
-    normalize_body,
+    normalize_entry_body,
     normalize_recipients,
     post_entry,
     validate_sender,
@@ -167,7 +167,7 @@ def _run_entry_post(args: argparse.Namespace) -> int:
         raw_body = sys.stdin.read()
     else:
         raw_body = args.text
-    body = normalize_body(raw_body)
+    body = normalize_entry_body(raw_body)
     with GoogleDocsClient(account=args.account) as client:
         result = post_entry(
             client,
@@ -259,27 +259,30 @@ def build_parser() -> argparse.ArgumentParser:
     # entry-post
     ep = sub.add_parser(
         "entry-post",
-        help="Append a dated addressed entry ([YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]) built from the clock and active account.",
+        help=(
+            "Append a dated addressed entry ([YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]) built from "
+            "the clock and active account; refuses empty bodies or body lines starting with a dated header."
+        ),
     )
     ep.add_argument("doc", help="Document ID or URL.")
     ep.add_argument(
         "text",
         nargs="?",
         default=None,
-        help="Entry body text (omit or pass '-' to read body from stdin).",
+        help="Entry body text (omit or pass '-' to read body from stdin; body lines must not start with a dated header).",
     )
     ep.add_argument(
         "--to",
         dest="recipients",
         action="append",
         required=True,
-        help="Recipient handle(s), comma-separated or repeated (e.g. --to agy or --to agy,codex).",
+        help="Lowercase recipient handle(s), comma-separated or repeated (e.g. --to agy or --to agy,codex).",
     )
     ep.add_argument(
         "--from",
         dest="sender",
         default=None,
-        help="Optional sender handle override (defaults to the signed-in nn-gdocs account).",
+        help="Optional lowercase sender handle override for named agents sharing one Docs account (defaults to the signed-in account).",
     )
     ep.add_argument("--tab", help="Optional tab ID or title.")
 
