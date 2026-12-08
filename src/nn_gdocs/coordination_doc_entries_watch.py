@@ -16,14 +16,15 @@ from typing import TextIO
 
 import httpx
 
-# A dated entry header at the start of a line: "[YYYY-MM-DD HH:MM <zone> — <sender>]".
-# The zone is optional and the dash may be an em dash, an en dash or a plain hyphen.
+# A dated entry header at the start of a line: "[YYYY-MM-DD [HH:MM] [<zone>] — <sender>]".
+# The time (HH:MM) and timezone are optional and the dash may be an em dash, an en dash
+# or a plain hyphen.
 # read_doc renders some entries with a prefix, which is allowed: a Markdown "#" heading,
 # a pending suggested insertion ("[+SUGGESTED_INS:"), or a link ("[[...](url)").
 # Anchoring to the line start keeps a header quoted inside another entry
 # ("Per [2026-12-04 17:41 PST — agy], ...") from counting as a new entry.
 _HEADER = re.compile(
-    r"^(?:#+\s*)?(?:\[\+SUGGESTED_INS:)?\[?(?P<header>\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: [A-Za-z]{2,5})? [—–-] "
+    r"^(?:#+\s*)?(?:\[\+SUGGESTED_INS:)?\[?(?P<header>\[\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?(?: [A-Za-z]{2,5})? [—–-] "
     r"(?P<sender>[^\]\n]+?)\])"
 )
 
