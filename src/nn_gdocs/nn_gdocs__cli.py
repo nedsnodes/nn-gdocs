@@ -139,9 +139,7 @@ def _run_auth_status(explicit_account: str | None) -> int:
                 who = client.whoami()
             email = who.get("email")
             if not email:
-                raise RuntimeError(
-                    f"Google userinfo did not return an email address for account {acct!r}."
-                )
+                raise RuntimeError(f"Google userinfo did not return an email address for account {acct!r}.")
             entry["status"] = "ok"
             entry["email"] = email
             entry["has_refresh_token"] = True
@@ -253,9 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Sign in a named agent via browser OAuth. Exit 0 if signed in, 2 on error.",
     )
     login_p.add_argument("agent_name", help="Short handle, e.g. agy, claude, codex.")
-    login_p.add_argument(
-        "--no-browser", action="store_true", help="Print URL instead of opening browser."
-    )
+    login_p.add_argument("--no-browser", action="store_true", help="Print URL instead of opening browser.")
     auth_sub.add_parser(
         "list",
         help="List locally authenticated agent accounts.",
@@ -285,11 +281,9 @@ def build_parser() -> argparse.ArgumentParser:
     lf = sub.add_parser(
         "list-folder",
         help="List files in a shared Google Drive folder.",
-        description="List files in a shared Drive folder as {\"output_state\": \"ok\", \"files\": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.",
+        description='List files in a shared Drive folder as {"output_state": "ok", "files": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.',
     )
-    lf.add_argument(
-        "folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER)."
-    )
+    lf.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
 
     # read
     rd = sub.add_parser(
@@ -321,9 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="recipient",
         help="Only report entries addressed to this recipient (after → or ->), e.g. agy.",
     )
-    wt.add_argument(
-        "--interval", type=float, default=60.0, help="Seconds between reads (default: 60)."
-    )
+    wt.add_argument("--interval", type=float, default=60.0, help="Seconds between reads (default: 60).")
     wt.add_argument(
         "--once",
         action="store_true",
@@ -398,9 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cr.add_argument("--title", required=True, help="Document title.")
     cr.add_argument("--folder", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
-    cr.add_argument(
-        "--from-md", type=Path, help="Optional Markdown file to import with formatting & links."
-    )
+    cr.add_argument("--from-md", type=Path, help="Optional Markdown file to import with formatting & links.")
     cr.add_argument(
         "--no-pageless",
         action="store_true",
@@ -420,9 +410,7 @@ def build_parser() -> argparse.ArgumentParser:
         rp.add_argument("doc", help="Document ID or URL.")
         rp.add_argument("--find", required=True, help="Exact substring to replace.")
         rp.add_argument("--replace", required=True, help="Replacement text.")
-        rp.add_argument(
-            "--occurrence", type=int, default=1, help="1-based occurrence (default: 1)."
-        )
+        rp.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
         rp.add_argument("--tab", help="Optional tab ID or title.")
         rp.add_argument(
             "--no-preserve-link",
@@ -448,9 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
         ins.add_argument("doc", help="Document ID or URL.")
         ins.add_argument("--after", required=True, help="Exact substring to insert after.")
         ins.add_argument("--text", required=True, help="Text to insert.")
-        ins.add_argument(
-            "--occurrence", type=int, default=1, help="1-based occurrence (default: 1)."
-        )
+        ins.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
         ins.add_argument("--tab", help="Optional tab ID or title.")
         ins.add_argument(
             "--dry-run",
@@ -466,9 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("doc", help="Document ID or URL.")
     ap.add_argument("--text", required=True, help="Text to append.")
-    ap.add_argument(
-        "--suggest", action="store_true", help="Append as a Suggested Edit instead of live edit."
-    )
+    ap.add_argument("--suggest", action="store_true", help="Append as a Suggested Edit instead of live edit.")
     ap.add_argument("--tab", help="Optional tab ID or title.")
     ap.add_argument(
         "--dry-run",
@@ -645,13 +629,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         elif args.command == "read":
             _print_json(_with_output_state(client.read_doc(args.doc, tab_id=args.tab)))
         elif args.command == "export":
-            _print_json(
-                _with_output_state(
-                    client.export_markdown(
-                        args.doc, output_path=args.output, unescape=args.unescape
-                    )
-                )
-            )
+            _print_json(_with_output_state(client.export_markdown(args.doc, output_path=args.output, unescape=args.unescape)))
         elif args.command == "create":
             md = args.from_md.read_text(encoding="utf-8") if args.from_md else None
             _print_json(

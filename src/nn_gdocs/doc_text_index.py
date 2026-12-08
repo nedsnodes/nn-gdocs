@@ -69,23 +69,15 @@ def select_tab(
                     return tab["documentTab"], props.get("tabId")
 
             if not id_only:
-                title_matches = [
-                    tab for tab in flat_tabs if tab.get("tabProperties", {}).get("title") == tab_id
-                ]
+                title_matches = [tab for tab in flat_tabs if tab.get("tabProperties", {}).get("title") == tab_id]
                 if len(title_matches) == 1:
                     tab = title_matches[0]
                     return tab["documentTab"], tab.get("tabProperties", {}).get("tabId")
                 if len(title_matches) > 1:
                     ids = [t.get("tabProperties", {}).get("tabId") for t in title_matches]
-                    raise ValueError(
-                        f"Ambiguous tab title {tab_id!r}; matches multiple tab IDs: {', '.join(map(str, ids))}. "
-                        "Pass an explicit tab ID instead."
-                    )
+                    raise ValueError(f"Ambiguous tab title {tab_id!r}; matches multiple tab IDs: {', '.join(map(str, ids))}. Pass an explicit tab ID instead.")
 
-            available = [
-                f"{t.get('tabProperties', {}).get('tabId')} ({t.get('tabProperties', {}).get('title')})"
-                for t in flat_tabs
-            ]
+            available = [f"{t.get('tabProperties', {}).get('tabId')} ({t.get('tabProperties', {}).get('title')})" for t in flat_tabs]
             raise TargetNotFoundError(f"Tab {tab_id!r} not found. Available tabs: {', '.join(available)}")
         first = flat_tabs[0]
         return first["documentTab"], first.get("tabProperties", {}).get("tabId")
@@ -138,9 +130,7 @@ def _iter_container_elements(
     if segment_end is not None:
         protected_ends.add(segment_end)
     for i in range(len(content) - 1):
-        if "paragraph" in content[i] and any(
-            k in content[i + 1] for k in ("table", "tableOfContents", "sectionBreak")
-        ):
+        if "paragraph" in content[i] and any(k in content[i + 1] for k in ("table", "tableOfContents", "sectionBreak")):
             p_end = content[i].get("endIndex")
             if p_end is not None:
                 protected_ends.add(int(p_end))
@@ -283,13 +273,11 @@ def build_char_index_map(
     skip_table_of_contents: bool = True,
 ) -> tuple[str, list[int], list[int], list[str], list[int | None], list[bool]]:
     """Build character-to-UTF-16 index tables plus structural container & boundary metadata."""
-    text, starts, ends, containers, seg_ends, protected_flags, _ = (
-        _build_char_index_map_with_links(
-            body_content,
-            skip_suggested_deletions=skip_suggested_deletions,
-            skip_suggested_insertions=skip_suggested_insertions,
-            skip_table_of_contents=skip_table_of_contents,
-        )
+    text, starts, ends, containers, seg_ends, protected_flags, _ = _build_char_index_map_with_links(
+        body_content,
+        skip_suggested_deletions=skip_suggested_deletions,
+        skip_suggested_insertions=skip_suggested_insertions,
+        skip_table_of_contents=skip_table_of_contents,
     )
     return text, starts, ends, containers, seg_ends, protected_flags
 
@@ -330,12 +318,10 @@ def find_text_range(
 
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
-    full_text, starts, ends, containers, seg_ends, protected_flags, link_objs = (
-        _build_char_index_map_with_links(
-            body_content,
-            skip_suggested_deletions=skip_suggested_deletions,
-            skip_suggested_insertions=skip_suggested_insertions,
-        )
+    full_text, starts, ends, containers, seg_ends, protected_flags, link_objs = _build_char_index_map_with_links(
+        body_content,
+        skip_suggested_deletions=skip_suggested_deletions,
+        skip_suggested_insertions=skip_suggested_insertions,
     )
 
     search_from = 0
@@ -348,9 +334,7 @@ def find_text_range(
 
     tab_note = f" tab {resolved_tab_id!r}" if resolved_tab_id else ""
     if found_pos == -1:
-        raise TargetNotFoundError(
-            f"Text {needle!r} (occurrence {occurrence}) not found in document{tab_note}."
-        )
+        raise TargetNotFoundError(f"Text {needle!r} (occurrence {occurrence}) not found in document{tab_note}.")
 
     if not _is_contiguous_span(found_pos, len(needle), starts, ends, containers):
         raise ValueError(
@@ -362,14 +346,8 @@ def find_text_range(
     last_char_idx = found_pos + len(needle) - 1
     span_objs = link_objs[found_pos : last_char_idx + 1]
     first_link = span_objs[0]
-    uniform_link = (
-        dict(first_link)
-        if first_link is not None and all(obj == first_link for obj in span_objs)
-        else None
-    )
-    uniform_url = (
-        str(uniform_link["url"]) if uniform_link and uniform_link.get("url") else None
-    )
+    uniform_link = dict(first_link) if first_link is not None and all(obj == first_link for obj in span_objs) else None
+    uniform_url = str(uniform_link["url"]) if uniform_link and uniform_link.get("url") else None
     return TextRange(
         start_index=starts[found_pos],
         end_index=ends[last_char_idx],
@@ -462,13 +440,9 @@ def _render_paragraph_runs(
         if effective_link_url and txt.strip():
             links.append({"text": txt.strip(), "url": effective_link_url})
         if ins_ids:
-            suggestions.append(
-                {"type": "insertion", "ids": ins_ids, "text": txt, "start": pe.get("startIndex")}
-            )
+            suggestions.append({"type": "insertion", "ids": ins_ids, "text": txt, "start": pe.get("startIndex")})
         if del_ids:
-            suggestions.append(
-                {"type": "deletion", "ids": del_ids, "text": txt, "start": pe.get("startIndex")}
-            )
+            suggestions.append({"type": "deletion", "ids": del_ids, "text": txt, "start": pe.get("startIndex")})
         if suggested_link_ids and not ins_ids and not del_ids:
             suggestions.append(
                 {
@@ -526,9 +500,7 @@ def _render_structural_content(
                     "HEADING_3": "### ",
                     "HEADING_4": "#### ",
                 }.get(style, "")
-            rendered = _render_paragraph_runs(
-                p.get("elements", []), links, suggestions, inherited_deletion_ids=p_del_ids
-            )
+            rendered = _render_paragraph_runs(p.get("elements", []), links, suggestions, inherited_deletion_ids=p_del_ids)
             if inline:
                 if rendered:
                     lines.append(rendered)
@@ -550,9 +522,7 @@ def _render_structural_content(
                         inline=True,
                         inherited_deletion_ids=c_del_ids,
                     )
-                    cells_txt.append(
-                        " ".join(cell_parts).strip().replace("\n", " ").replace("|", r"\|")
-                    )
+                    cells_txt.append(" ".join(cell_parts).strip().replace("\n", " ").replace("|", r"\|"))
                 if inline:
                     lines.append(" | ".join(cells_txt))
                 else:
@@ -585,9 +555,7 @@ def _first_horizontal_rule_index(body_content: list[dict[str, Any]]) -> int | No
     return None
 
 
-_HEADER_LAST_EDIT_RE = re.compile(
-    r"(?:^|[\n·|])[ \t]*#last-edit:[ \t]*(?P<value>\d{4}-\d{2}-\d{2}|pending)(?![A-Za-z0-9_-])"
-)
+_HEADER_LAST_EDIT_RE = re.compile(r"(?:^|[\n·|])[ \t]*#last-edit:[ \t]*(?P<value>\d{4}-\d{2}-\d{2}|pending)(?![A-Za-z0-9_-])")
 _MAX_HEADER_PARAGRAPHS = 5
 
 
@@ -620,9 +588,7 @@ def _extract_header_elements(body_content: list[dict[str, Any]]) -> list[dict[st
         live_text = "".join(
             pe.get("textRun", {}).get("content", "")
             for pe in para.get("elements", [])
-            if isinstance(pe.get("textRun"), dict)
-            and not pe["textRun"].get("suggestedDeletionIds")
-            and not pe["textRun"].get("suggestedInsertionIds")
+            if isinstance(pe.get("textRun"), dict) and not pe["textRun"].get("suggestedDeletionIds") and not pe["textRun"].get("suggestedInsertionIds")
         ).strip()
         style = (para.get("paragraphStyle") or {}).get("namedStyleType", "")
         if live_text and style.startswith("HEADING_"):
@@ -666,12 +632,10 @@ def find_header_last_edit_range(
         return None
 
     true_body_end = _segment_end_of(body_content)
-    text, starts, ends, containers, _seg_ends, protected_flags, link_objs = (
-        _build_char_index_map_with_links(
-            header_content,
-            skip_suggested_deletions=True,
-            skip_suggested_insertions=True,
-        )
+    text, starts, ends, containers, _seg_ends, protected_flags, link_objs = _build_char_index_map_with_links(
+        header_content,
+        skip_suggested_deletions=True,
+        skip_suggested_insertions=True,
     )
 
     for match in _HEADER_LAST_EDIT_RE.finditer(text):
@@ -685,16 +649,8 @@ def find_header_last_edit_range(
             continue
         span_links = link_objs[val_start:val_end]
         first_link = span_links[0] if span_links else None
-        uniform_link = (
-            dict(first_link)
-            if first_link is not None and all(lk == first_link for lk in span_links)
-            else None
-        )
-        uniform_url = (
-            str(uniform_link["url"])
-            if uniform_link is not None and isinstance(uniform_link.get("url"), str)
-            else None
-        )
+        uniform_link = dict(first_link) if first_link is not None and all(lk == first_link for lk in span_links) else None
+        uniform_url = str(uniform_link["url"]) if uniform_link is not None and isinstance(uniform_link.get("url"), str) else None
         value_range = TextRange(
             start_index=starts[val_start],
             end_index=ends[val_end - 1],
@@ -733,12 +689,8 @@ def render_document_markdown(
         full_text = "\n".join(lines).strip()
         header_before_first_hr = ""
     else:
-        header_lines = _render_structural_content(
-            body_content[: hr_idx + 1], links, suggestions, inline=False
-        )
-        body_lines = _render_structural_content(
-            body_content[hr_idx + 1 :], links, suggestions, inline=False
-        )
+        header_lines = _render_structural_content(body_content[: hr_idx + 1], links, suggestions, inline=False)
+        body_lines = _render_structural_content(body_content[hr_idx + 1 :], links, suggestions, inline=False)
         raw_full = "\n".join(header_lines + body_lines)
         full_text = raw_full.strip()
         lead_stripped = len(raw_full) - len(raw_full.lstrip())

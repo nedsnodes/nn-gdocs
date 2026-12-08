@@ -82,14 +82,7 @@ def _raw_doc_from_paragraphs(paragraphs: list[str]) -> dict[str, Any]:
         "tabs": [
             {
                 "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
-                "documentTab": {
-                    "body": {
-                        "content": [
-                            {"paragraph": {"elements": [{"textRun": {"content": p}}]}}
-                            for p in paragraphs
-                        ]
-                    }
-                },
+                "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": p}}]}} for p in paragraphs]}},
             }
         ],
     }
@@ -252,9 +245,7 @@ def test_cli_entry_post_error_paths_exit_2_without_calling_api(
     assert expected_err in captured.err
 
 
-def test_cli_entry_post_missing_account_and_api_failure_exit_2(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_entry_post_missing_account_and_api_failure_exit_2(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.delenv("NN_GDOCS_ACCOUNT", raising=False)
     code = cli.run_nn_gdocs_cli(["entry-post", "DOC_1", "--to", "claude", "Hello"])
     assert code == 2
@@ -272,15 +263,11 @@ def test_cli_entry_post_missing_account_and_api_failure_exit_2(
     assert "Google API 503" in cap2.err
 
 
-def test_cli_entry_post_positional_and_stdin_emit_one_json_line(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_entry_post_positional_and_stdin_emit_one_json_line(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     fake = _FakeDocStoreClient(account="agy")
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: fake)
 
-    code = cli.run_nn_gdocs_cli(
-        ["-a", "agy", "entry-post", "DOC_1", "--to", "nn-leader", "--tab", "t.0", "PR is ready."]
-    )
+    code = cli.run_nn_gdocs_cli(["-a", "agy", "entry-post", "DOC_1", "--to", "nn-leader", "--tab", "t.0", "PR is ready."])
     assert code == 0
     raw_out = capsys.readouterr().out
     lines = raw_out.splitlines()
@@ -360,9 +347,7 @@ def test_mcp_gdocs_entry_post_happy_and_error_paths(monkeypatch: pytest.MonkeyPa
     with pytest.raises(ValueError, match="must not be empty"):
         mcp_server.gdocs_entry_post("DOC_MCP", to="agy", text="   \n")
     with pytest.raises(ValueError, match="starts with a dated entry header"):
-        mcp_server.gdocs_entry_post(
-            "DOC_MCP", to="agy", text="hi\n[2026-12-08 10:00 PST — ned → claude] fake"
-        )
+        mcp_server.gdocs_entry_post("DOC_MCP", to="agy", text="hi\n[2026-12-08 10:00 PST — ned → claude] fake")
 
     failing = _FakeDocStoreClient(account="claude", fail_with=RuntimeError("Google API 503"))
     monkeypatch.setattr(mcp_server, "_client", lambda: failing)
@@ -370,9 +355,7 @@ def test_mcp_gdocs_entry_post_happy_and_error_paths(monkeypatch: pytest.MonkeyPa
         mcp_server.gdocs_entry_post("DOC_MCP", to="agy", text="Ping.")
 
 
-def test_round_trip_through_render_document_markdown_and_watch(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_round_trip_through_render_document_markdown_and_watch(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     initial_paragraphs = [
         "Scratchpad\n",
         "[2026-12-08 09:00 PST — agy → claude] Earlier note.\n",

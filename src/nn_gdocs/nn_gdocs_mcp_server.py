@@ -35,9 +35,7 @@ def gdocs_whoami() -> dict[str, Any]:
 
 
 @mcp.tool()
-def gdocs_list_folder(
-    folder_id_or_url: str | None = None, include_links: bool = False
-) -> dict[str, Any]:
+def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool = False) -> dict[str, Any]:
     """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
     folder = _folder(folder_id_or_url)
     if not folder:
@@ -98,10 +96,7 @@ def gdocs_export_md(
     if output_path is not None:
         allowed_dir = os.environ.get("NN_GDOCS_EXPORT_DIR")
         if not allowed_dir:
-            raise ValueError(
-                "Writing exported files over MCP is disabled unless NN_GDOCS_EXPORT_DIR is set. "
-                "Omit output_path to return Markdown inline."
-            )
+            raise ValueError("Writing exported files over MCP is disabled unless NN_GDOCS_EXPORT_DIR is set. Omit output_path to return Markdown inline.")
     with _client() as client:
         return client.export_markdown(
             doc_id_or_url,

@@ -128,9 +128,7 @@ def test_find_text_range_flags_newline_before_table_as_protected() -> None:
                 {
                     "startIndex": 1,
                     "endIndex": 7,
-                    "paragraph": {
-                        "elements": [{"startIndex": 1, "endIndex": 7, "textRun": {"content": "intro\n"}}]
-                    },
+                    "paragraph": {"elements": [{"startIndex": 1, "endIndex": 7, "textRun": {"content": "intro\n"}}]},
                 },
                 {
                     "startIndex": 7,
@@ -144,11 +142,7 @@ def test_find_text_range_flags_newline_before_table_as_protected() -> None:
                                             {
                                                 "startIndex": 9,
                                                 "endIndex": 14,
-                                                "paragraph": {
-                                                    "elements": [
-                                                        {"startIndex": 9, "endIndex": 14, "textRun": {"content": "cell\n"}}
-                                                    ]
-                                                },
+                                                "paragraph": {"elements": [{"startIndex": 9, "endIndex": 14, "textRun": {"content": "cell\n"}}]},
                                             }
                                         ]
                                     }
@@ -160,9 +154,7 @@ def test_find_text_range_flags_newline_before_table_as_protected() -> None:
                 {
                     "startIndex": 16,
                     "endIndex": 20,
-                    "paragraph": {
-                        "elements": [{"startIndex": 16, "endIndex": 20, "textRun": {"content": "end\n"}}]
-                    },
+                    "paragraph": {"elements": [{"startIndex": 16, "endIndex": 20, "textRun": {"content": "end\n"}}]},
                 },
             ]
         },
@@ -206,9 +198,7 @@ def test_render_document_markdown_recurses_nested_tables() -> None:
                                                                                         "endIndex": 15,
                                                                                         "textRun": {
                                                                                             "content": "NestedLink",
-                                                                                            "textStyle": {
-                                                                                                "link": {"url": "https://nested.example"}
-                                                                                            },
+                                                                                            "textStyle": {"link": {"url": "https://nested.example"}},
                                                                                         },
                                                                                     }
                                                                                 ]
@@ -250,11 +240,7 @@ def test_deleted_table_of_contents_is_marked_in_read_and_skipped_in_find() -> No
                             {
                                 "startIndex": 1,
                                 "endIndex": 8,
-                                "paragraph": {
-                                    "elements": [
-                                        {"startIndex": 1, "endIndex": 8, "textRun": {"content": "Budget\n"}}
-                                    ]
-                                },
+                                "paragraph": {"elements": [{"startIndex": 1, "endIndex": 8, "textRun": {"content": "Budget\n"}}]},
                             }
                         ],
                     },
@@ -262,11 +248,7 @@ def test_deleted_table_of_contents_is_marked_in_read_and_skipped_in_find() -> No
                 {
                     "startIndex": 10,
                     "endIndex": 18,
-                    "paragraph": {
-                        "elements": [
-                            {"startIndex": 10, "endIndex": 17, "textRun": {"content": "Budget\n"}}
-                        ]
-                    },
+                    "paragraph": {"elements": [{"startIndex": 10, "endIndex": 17, "textRun": {"content": "Budget\n"}}]},
                 },
             ]
         },
@@ -285,9 +267,7 @@ def test_live_table_of_contents_is_skipped_in_find_and_newline_before_toc_protec
                 {
                     "startIndex": 1,
                     "endIndex": 7,
-                    "paragraph": {
-                        "elements": [{"startIndex": 1, "endIndex": 7, "textRun": {"content": "Title\n"}}]
-                    },
+                    "paragraph": {"elements": [{"startIndex": 1, "endIndex": 7, "textRun": {"content": "Title\n"}}]},
                 },
                 {
                     "startIndex": 7,
@@ -297,11 +277,7 @@ def test_live_table_of_contents_is_skipped_in_find_and_newline_before_toc_protec
                             {
                                 "startIndex": 8,
                                 "endIndex": 20,
-                                "paragraph": {
-                                    "elements": [
-                                        {"startIndex": 8, "endIndex": 20, "textRun": {"content": "Architecture\n"}}
-                                    ]
-                                },
+                                "paragraph": {"elements": [{"startIndex": 8, "endIndex": 20, "textRun": {"content": "Architecture\n"}}]},
                             }
                         ]
                     },
@@ -309,11 +285,7 @@ def test_live_table_of_contents_is_skipped_in_find_and_newline_before_toc_protec
                 {
                     "startIndex": 20,
                     "endIndex": 33,
-                    "paragraph": {
-                        "elements": [
-                            {"startIndex": 20, "endIndex": 33, "textRun": {"content": "Architecture\n"}}
-                        ]
-                    },
+                    "paragraph": {"elements": [{"startIndex": 20, "endIndex": 33, "textRun": {"content": "Architecture\n"}}]},
                 },
             ]
         },
@@ -369,11 +341,7 @@ def test_skip_suggested_insertions_for_direct_edit_targeting() -> None:
                                             {
                                                 "startIndex": 3,
                                                 "endIndex": 10,
-                                                "paragraph": {
-                                                    "elements": [
-                                                        {"startIndex": 3, "endIndex": 10, "textRun": {"content": "Budget\n"}}
-                                                    ]
-                                                },
+                                                "paragraph": {"elements": [{"startIndex": 3, "endIndex": 10, "textRun": {"content": "Budget\n"}}]},
                                             }
                                         ]
                                     }
@@ -386,11 +354,7 @@ def test_skip_suggested_insertions_for_direct_edit_targeting() -> None:
                                             {
                                                 "startIndex": 14,
                                                 "endIndex": 21,
-                                                "paragraph": {
-                                                    "elements": [
-                                                        {"startIndex": 14, "endIndex": 21, "textRun": {"content": "Budget\n"}}
-                                                    ]
-                                                },
+                                                "paragraph": {"elements": [{"startIndex": 14, "endIndex": 21, "textRun": {"content": "Budget\n"}}]},
                                             }
                                         ]
                                     }
@@ -427,11 +391,7 @@ def test_render_escapes_table_pipes_and_lists_tabs() -> None:
                                     {
                                         "startIndex": 24,
                                         "endIndex": 39,
-                                        "paragraph": {
-                                            "elements": [
-                                                {"startIndex": 24, "endIndex": 39, "textRun": {"content": "Sales | Support\n"}}
-                                            ]
-                                        },
+                                        "paragraph": {"elements": [{"startIndex": 24, "endIndex": 39, "textRun": {"content": "Sales | Support\n"}}]},
                                     }
                                 ]
                             }
@@ -488,11 +448,7 @@ def test_enclosing_deletion_takes_precedence_over_inner_suggested_insertion() ->
                 {
                     "startIndex": 15,
                     "endIndex": 23,
-                    "paragraph": {
-                        "elements": [
-                            {"startIndex": 15, "endIndex": 22, "textRun": {"content": "Target\n"}}
-                        ]
-                    },
+                    "paragraph": {"elements": [{"startIndex": 15, "endIndex": 22, "textRun": {"content": "Target\n"}}]},
                 },
             ]
         },
@@ -534,11 +490,7 @@ def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
                                             {
                                                 "startIndex": 14,
                                                 "endIndex": 18,
-                                                "paragraph": {
-                                                    "elements": [
-                                                        {"startIndex": 14, "endIndex": 18, "textRun": {"content": "foo\n"}}
-                                                    ]
-                                                },
+                                                "paragraph": {"elements": [{"startIndex": 14, "endIndex": 18, "textRun": {"content": "foo\n"}}]},
                                             }
                                         ]
                                     },
@@ -547,11 +499,7 @@ def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
                                             {
                                                 "startIndex": 18,
                                                 "endIndex": 22,
-                                                "paragraph": {
-                                                    "elements": [
-                                                        {"startIndex": 18, "endIndex": 22, "textRun": {"content": "bar\n"}}
-                                                    ]
-                                                },
+                                                "paragraph": {"elements": [{"startIndex": 18, "endIndex": 22, "textRun": {"content": "bar\n"}}]},
                                             }
                                         ]
                                     },
@@ -565,11 +513,7 @@ def test_find_text_range_rejects_inline_object_and_cell_boundary_gaps() -> None:
                                             {
                                                 "startIndex": 23,
                                                 "endIndex": 29,
-                                                "paragraph": {
-                                                    "elements": [
-                                                        {"startIndex": 23, "endIndex": 29, "textRun": {"content": "ghost\n"}}
-                                                    ]
-                                                },
+                                                "paragraph": {"elements": [{"startIndex": 23, "endIndex": 29, "textRun": {"content": "ghost\n"}}]},
                                             }
                                         ]
                                     }

@@ -221,9 +221,7 @@ def plan_last_edit_stamp(
         )
     if not has_doc_changes:
         return (
-            LastEditStamp(
-                action="skipped_no_changes", previous=previous, date=target_date, stamped=False
-            ),
+            LastEditStamp(action="skipped_no_changes", previous=previous, date=target_date, stamped=False),
             stamp_range,
             [],
         )
@@ -236,9 +234,7 @@ def plan_last_edit_stamp(
             overlaps = not (main_start >= stamp_range.end_index or main_end <= stamp_range.start_index)
         if overlaps:
             return (
-                LastEditStamp(
-                    action="skipped_overlap", previous=previous, date=target_date, stamped=False
-                ),
+                LastEditStamp(action="skipped_overlap", previous=previous, date=target_date, stamped=False),
                 stamp_range,
                 [],
             )
@@ -281,18 +277,14 @@ def merge_last_edit_stamp_requests(
     if main_range is not None:
         main_start, main_end = main_range
         # Main edit is strictly before the header stamp: stamp first (higher indices), then main.
-        if (main_start == main_end and main_start < stamp_range.start_index) or (
-            main_start != main_end and main_end <= stamp_range.start_index
-        ):
+        if (main_start == main_end and main_start < stamp_range.start_index) or (main_start != main_end and main_end <= stamp_range.start_index):
             return [*stamp_requests, *main_requests]
     # Main edit is at/after the header stamp (or non-shifting style/append): main first, then stamp.
     return [*main_requests, *stamp_requests]
 
 
 def _validate_not_protected_boundary(target: TextRange, *, operation: str) -> None:
-    if target.ends_on_protected_boundary or (
-        target.segment_end_index is not None and target.end_index >= target.segment_end_index
-    ):
+    if target.ends_on_protected_boundary or (target.segment_end_index is not None and target.end_index >= target.segment_end_index):
         raise ValueError(
             f"Cannot {operation} text ending on a protected structural newline (body end, "
             f"table-cell terminator, or newline immediately before a table; endIndex={target.end_index}). "
@@ -404,11 +396,7 @@ def _build_inline_link_style_requests(
     if not plain_text:
         return []
     inserted_len = utf16_len(plain_text)
-    effective_uniform_link = (
-        dict(uniform_link)
-        if uniform_link
-        else ({"url": uniform_link_url} if uniform_link_url else None)
-    )
+    effective_uniform_link = dict(uniform_link) if uniform_link else ({"url": uniform_link_url} if uniform_link_url else None)
     boundary_has_link = bool(ends_in_link or effective_uniform_link)
     reqs: list[dict[str, Any]] = []
     if inline_links:
@@ -476,10 +464,7 @@ def build_replace_requests(
     _validate_not_protected_boundary(target, operation="replace")
     plain_replacement, inline_links = parse_inline_links(replacement)
     if replacement and not plain_replacement:
-        raise ValueError(
-            "Replacement text must not become empty after normalizing stripped characters; "
-            "pass an empty string explicitly to delete."
-        )
+        raise ValueError("Replacement text must not become empty after normalizing stripped characters; pass an empty string explicitly to delete.")
     insert_loc: dict[str, Any] = {"index": target.end_index}
     if target.tab_id:
         insert_loc["tabId"] = target.tab_id
@@ -568,9 +553,7 @@ def build_append_requests(
 
     if inline_links or (ends_in_link and insert_index is not None):
         if insert_index is None:
-            raise ValueError(
-                "insert_index is required when building append requests with inline links."
-            )
+            raise ValueError("insert_index is required when building append requests with inline links.")
         loc: dict[str, Any] = {"index": insert_index}
         if tab_id:
             loc["tabId"] = tab_id
@@ -674,9 +657,7 @@ def build_replace_all_requests(
         plain_lines.append(plain_line)
         line_u16 = utf16_len(plain_line)
         for span in line_links:
-            link_spans.append(
-                InlineLinkSpan(cursor + span.utf16_start, cursor + span.utf16_end, span.url)
-            )
+            link_spans.append(InlineLinkSpan(cursor + span.utf16_start, cursor + span.utf16_end, span.url))
         if style != "NORMAL_TEXT":
             heading_ranges.append((cursor, cursor + line_u16 + 1, style))
         cursor += line_u16 + 1
@@ -781,9 +762,7 @@ def build_reply_comment_requests(
     if bool(comment_id) == bool(suggestion_id):
         raise ValueError("Provide exactly one of comment_id or suggestion_id.")
     if suggestion_id and (action or assignee_email):
-        raise ValueError(
-            "Google Docs API does not allow resolve/reopen or assignee on suggestion-thread replies."
-        )
+        raise ValueError("Google Docs API does not allow resolve/reopen or assignee on suggestion-thread replies.")
     if assignee_email and action:
         raise ValueError("Google Docs API does not allow combining assignee with resolve/reopen.")
 
@@ -868,11 +847,7 @@ def _cell_longest_paragraph_units(cell: dict[str, Any]) -> float:
     longest = 0.0
     for el in cell.get("content", []):
         if "paragraph" in el:
-            para_parts = [
-                str(pe["textRun"].get("content", ""))
-                for pe in el["paragraph"].get("elements", [])
-                if pe.get("textRun")
-            ]
+            para_parts = [str(pe["textRun"].get("content", "")) for pe in el["paragraph"].get("elements", []) if pe.get("textRun")]
             para_text = "".join(para_parts).strip()
             if para_text:
                 longest = max(longest, _visual_char_units(para_text))
@@ -1043,14 +1018,10 @@ def plan_table_column_widths(
     _validate_positive_pt("max_label_col_pt", max_label_col_pt)
 
     doc_tab, resolved_tab = select_tab(raw_doc, tab_id=tab_id, id_only=tab_id_only)
-    current_mode = (
-        (doc_tab.get("documentStyle") or {}).get("documentFormat") or {}
-    ).get("documentMode")
+    current_mode = ((doc_tab.get("documentStyle") or {}).get("documentFormat") or {}).get("documentMode")
     effective_pageless = pageless or current_mode == "PAGELESS"
     effective_target_pt = (
-        target_width_pt
-        if target_width_pt is not None
-        else (DEFAULT_TARGET_TABLE_WIDTH_PT if effective_pageless else _resolve_paged_width_pt(doc_tab))
+        target_width_pt if target_width_pt is not None else (DEFAULT_TARGET_TABLE_WIDTH_PT if effective_pageless else _resolve_paged_width_pt(doc_tab))
     )
     warnings: list[str] = []
     parsed_tables: list[dict[str, Any]] = []
@@ -1071,32 +1042,22 @@ def plan_table_column_widths(
         table_index += 1
 
         if _table_contains_nested_table(table):
-            warnings.append(
-                f"Table {table_index} contains a nested table; skipped to avoid squeezing nested content."
-            )
+            warnings.append(f"Table {table_index} contains a nested table; skipped to avoid squeezing nested content.")
             continue
 
-        rows_units = [
-            [_cell_longest_paragraph_units(cell) for cell in r.get("tableCells", [])] for r in rows
-        ]
+        rows_units = [[_cell_longest_paragraph_units(cell) for cell in r.get("tableCells", [])] for r in rows]
 
         for ri, row_cells in enumerate(rows_texts):
             if len(row_cells) != ncols:
-                warnings.append(
-                    f"Table {table_index} row {ri + 1} has {len(row_cells)} cell(s), expected {ncols} (jagged row)."
-                )
+                warnings.append(f"Table {table_index} row {ri + 1} has {len(row_cells)} cell(s), expected {ncols} (jagged row).")
 
         for ci in range(ncols):
             if all(ci >= len(r) or not r[ci] for r in rows_texts):
-                warnings.append(
-                    f"Table {table_index} column {ci + 1} is completely empty (not deleted; review or remove manually)."
-                )
+                warnings.append(f"Table {table_index} column {ci + 1} is completely empty (not deleted; review or remove manually).")
 
         header_row = rows_texts[0]
         header_norm = tuple(" ".join(cell.lower().split()) for cell in header_row)
-        group_key: tuple[int, tuple[str, ...]] | None = (
-            (ncols, header_norm) if len(header_row) == ncols and any(header_norm) else None
-        )
+        group_key: tuple[int, tuple[str, ...]] | None = (ncols, header_norm) if len(header_row) == ncols and any(header_norm) else None
         if group_key is not None:
             groups.setdefault(group_key, []).append(rows_units)
 
@@ -1155,11 +1116,7 @@ def plan_table_column_widths(
         table_changed = False
         for ci, width_pt in enumerate(widths_pt):
             prev_w = item["previous_widths_pt"][ci]
-            is_same = (
-                item["previous_fixed"][ci]
-                and prev_w is not None
-                and abs(prev_w - width_pt) <= _WIDTH_TOLERANCE_PT
-            )
+            is_same = item["previous_fixed"][ci] and prev_w is not None and abs(prev_w - width_pt) <= _WIDTH_TOLERANCE_PT
             if is_same:
                 continue
             table_changed = True
@@ -1281,12 +1238,7 @@ def _unescape_prose_segment(
                 out.append(f"\\{nxt}")
                 i += 2
                 continue
-            if (
-                at_line_start
-                and nxt == "."
-                and _LINE_START_ORDERED_LIST_RE.match(before)
-                and (i + 2 == n or segment[i + 2].isspace())
-            ):
+            if at_line_start and nxt == "." and _LINE_START_ORDERED_LIST_RE.match(before) and (i + 2 == n or segment[i + 2].isspace()):
                 out.append("\\.")
                 i += 2
                 continue
@@ -1384,23 +1336,14 @@ def unescape_google_markdown(markdown: str) -> str:
                 continue
         else:
             stripped = raw_line.strip()
-            if (
-                len(stripped) >= fence_len
-                and set(stripped) == {fence_char}
-                and len(raw_line) - len(raw_line.lstrip(" ")) <= 3
-            ):
+            if len(stripped) >= fence_len and set(stripped) == {fence_char} and len(raw_line) - len(raw_line.lstrip(" ")) <= 3:
                 fence_char = None
                 fence_len = 0
             out_lines.append(raw_line)
             continue
 
         line_stripped = raw_line.strip()
-        is_table_row = (
-            len(line_stripped) >= 3
-            and line_stripped.startswith("|")
-            and line_stripped.endswith("|")
-            and line_stripped.count("|") >= 2
-        )
+        is_table_row = len(line_stripped) >= 3 and line_stripped.startswith("|") and line_stripped.endswith("|") and line_stripped.count("|") >= 2
         out_lines.append(_unescape_markdown_line(raw_line, is_table_row=is_table_row))
 
     return "".join(out_lines)
@@ -1409,8 +1352,7 @@ def unescape_google_markdown(markdown: str) -> str:
 def _validate_contained_relative_parts(output_path: str | Path, allowed_dir: str | Path) -> tuple[Path, tuple[str, ...]]:
     if not _supports_safe_dir_fd():
         raise RuntimeError(
-            "Contained MCP file export requires POSIX dir_fd support (not available on this OS). "
-            "Omit output_path to return Markdown inline instead."
+            "Contained MCP file export requires POSIX dir_fd support (not available on this OS). Omit output_path to return Markdown inline instead."
         )
     root = Path(allowed_dir).expanduser().resolve()
     if not root.is_dir():
@@ -1420,9 +1362,7 @@ def _validate_contained_relative_parts(output_path: str | Path, allowed_dir: str
     try:
         rel = candidate.relative_to(root)
     except ValueError as exc:
-        raise ValueError(
-            f"Export path {output_path!r} escapes configured export directory {root}."
-        ) from exc
+        raise ValueError(f"Export path {output_path!r} escapes configured export directory {root}.") from exc
     if not rel.parts:
         raise ValueError(f"Export path {output_path!r} cannot target the export root directory itself.")
     return root, rel.parts
@@ -1474,8 +1414,7 @@ def _write_contained_file(
                     os.link(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
                 except FileExistsError as exc:
                     raise ExportTargetExistsError(
-                        f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
-                        "Pass overwrite=True to replace it."
+                        f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. Pass overwrite=True to replace it."
                     ) from exc
                 except OSError as exc:
                     # SMB/CIFS/exFAT/FUSE mounts often reject linkat(); fall back to atomic O_EXCL + O_NOFOLLOW.
@@ -1486,8 +1425,7 @@ def _write_contained_file(
                         direct_fd = os.open(filename, tmp_flags, 0o600, dir_fd=current_fd)
                     except FileExistsError as exists_exc:
                         raise ExportTargetExistsError(
-                            f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
-                            "Pass overwrite=True to replace it."
+                            f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. Pass overwrite=True to replace it."
                         ) from exists_exc
                     direct_stat = os.fstat(direct_fd)
                     try:
@@ -1500,10 +1438,7 @@ def _write_contained_file(
                     except Exception:
                         try:
                             cur_stat = os.lstat(filename, dir_fd=current_fd)
-                            if (
-                                cur_stat.st_dev == direct_stat.st_dev
-                                and cur_stat.st_ino == direct_stat.st_ino
-                            ):
+                            if cur_stat.st_dev == direct_stat.st_dev and cur_stat.st_ino == direct_stat.st_ino:
                                 os.unlink(filename, dir_fd=current_fd)
                         except OSError:
                             pass
@@ -1579,9 +1514,7 @@ class GoogleDocsClient:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.text
 
-    def _resolve_doc_and_tab(
-        self, doc_id_or_url: str, tab_id: str | None
-    ) -> tuple[str, str | None, bool]:
+    def _resolve_doc_and_tab(self, doc_id_or_url: str, tab_id: str | None) -> tuple[str, str | None, bool]:
         doc_id, url_tab = extract_doc_and_tab(doc_id_or_url)
         if tab_id is not None:
             if not tab_id.strip():
@@ -1635,9 +1568,7 @@ class GoogleDocsClient:
                     try:
                         fd = os.open(dest, flags, 0o600)
                     except FileExistsError as exc:
-                        raise ExportTargetExistsError(
-                            f"Refusing to overwrite existing file at {dest}. Pass overwrite=True to replace it."
-                        ) from exc
+                        raise ExportTargetExistsError(f"Refusing to overwrite existing file at {dest}. Pass overwrite=True to replace it.") from exc
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
                         fh.flush()
@@ -1815,10 +1746,9 @@ class GoogleDocsClient:
         req_wc = payload.get("writeControl")
         if isinstance(req_wc, dict) and req_wc.get("writeMode"):
             write_mode = str(req_wc["writeMode"])
-        elif all(
-            isinstance(r, dict) and ("insertComment" in r or "addCommentReply" in r)
-            for r in (payload.get("requests") or [])
-        ) and (payload.get("requests") or []):
+        elif all(isinstance(r, dict) and ("insertComment" in r or "addCommentReply" in r) for r in (payload.get("requests") or [])) and (
+            payload.get("requests") or []
+        ):
             write_mode = "COMMENT"
         else:
             write_mode = "EDIT"
@@ -1830,15 +1760,8 @@ class GoogleDocsClient:
         )
         comment_state = resp.get("commentUpdateState")
         if comment_state == "ALL_FAILED_UNKNOWN_REASON":
-            extra = (
-                " Re-read the document before retrying because the text change may have already committed."
-                if write_mode == "SUGGEST"
-                else ""
-            )
-            raise RuntimeError(
-                f"Google Docs batchUpdate on {doc_id} returned partial failure "
-                f"(commentUpdateState={comment_state}).{extra}"
-            )
+            extra = " Re-read the document before retrying because the text change may have already committed." if write_mode == "SUGGEST" else ""
+            raise RuntimeError(f"Google Docs batchUpdate on {doc_id} returned partial failure (commentUpdateState={comment_state}).{extra}")
         resp_wc = resp.get("writeControl")
         rev_id = resp_wc.get("requiredRevisionId") if isinstance(resp_wc, dict) else None
         return WriteResult(
@@ -2067,9 +1990,7 @@ class GoogleDocsClient:
         """Fail closed unless every Drive revision of `doc_id` was edited by this calling account."""
         caller_email = str(self.whoami().get("email") or "").strip().lower()
         if not caller_email:
-            raise SoleEditorRefusedError(
-                f"Refusing replace_all on {doc_id}: could not determine calling account email."
-            )
+            raise SoleEditorRefusedError(f"Refusing replace_all on {doc_id}: could not determine calling account email.")
         revisions: list[dict[str, Any]] = []
         page_token: str | None = None
         while True:
@@ -2091,9 +2012,7 @@ class GoogleDocsClient:
                 break
 
         if not revisions:
-            raise SoleEditorRefusedError(
-                f"Refusing replace_all on {doc_id}: Drive returned no revision history (fail closed)."
-            )
+            raise SoleEditorRefusedError(f"Refusing replace_all on {doc_id}: Drive returned no revision history (fail closed).")
         other_editors: list[str] = []
         seen: set[str] = set()
         for rev in revisions:
@@ -2136,8 +2055,7 @@ class GoogleDocsClient:
         current_rev = raw.get("revisionId")
         if expected_revision_id is not None and current_rev != expected_revision_id:
             raise RevisionConflictError(
-                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, "
-                f"current is {current_rev!r}. Re-read the document before overwriting."
+                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, current is {current_rev!r}. Re-read the document before overwriting."
             )
         start_idx = _body_start_after_first_hr(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
         end_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
@@ -2247,9 +2165,7 @@ class GoogleDocsClient:
         """Create a native text-anchored inline comment on ``quote``."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        anchor = find_text_range(
-            raw, quote, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only
-        )
+        anchor = find_text_range(raw, quote, occurrence=occurrence, tab_id=effective_tab, tab_id_only=tab_id_only)
         payload = build_insert_comment_requests(
             anchor,
             text,
@@ -2316,8 +2232,7 @@ class GoogleDocsClient:
         revision_id = raw.get("revisionId")
         if expected_revision_id is not None and revision_id != expected_revision_id:
             raise RevisionConflictError(
-                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, "
-                f"current is {revision_id!r}. Re-run dry-run before applying."
+                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, current is {revision_id!r}. Re-run dry-run before applying."
             )
 
         doc_tab, _ = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
@@ -2331,9 +2246,7 @@ class GoogleDocsClient:
             pageless=pageless,
         )
         requests: list[dict[str, Any]] = []
-        current_mode = (
-            (doc_tab.get("documentStyle") or {}).get("documentFormat") or {}
-        ).get("documentMode")
+        current_mode = ((doc_tab.get("documentStyle") or {}).get("documentFormat") or {}).get("documentMode")
         if pageless and current_mode != "PAGELESS":
             doc_style_req: dict[str, Any] = {
                 "documentStyle": {"documentFormat": {"documentMode": "PAGELESS"}},
@@ -2363,9 +2276,7 @@ class GoogleDocsClient:
 
         if not dry_run and requests:
             if not isinstance(revision_id, str) or not revision_id.strip():
-                raise ValueError(
-                    f"Refusing format_tables on {doc_id}: document response missing revisionId."
-                )
+                raise ValueError(f"Refusing format_tables on {doc_id}: document response missing revisionId.")
             write_control: dict[str, Any] = {"requiredRevisionId": revision_id}
             if stamp_reqs:
                 write_control["writeMode"] = "EDIT"

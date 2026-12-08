@@ -56,11 +56,7 @@ def _two_tab_doc() -> dict:
                             {
                                 "startIndex": 1,
                                 "endIndex": 12,
-                                "paragraph": {
-                                    "elements": [
-                                        {"startIndex": 1, "endIndex": 12, "textRun": {"content": "hello item\n"}}
-                                    ]
-                                },
+                                "paragraph": {"elements": [{"startIndex": 1, "endIndex": 12, "textRun": {"content": "hello item\n"}}]},
                             }
                         ]
                     }
@@ -74,11 +70,7 @@ def _two_tab_doc() -> dict:
                                     {
                                         "startIndex": 1,
                                         "endIndex": 12,
-                                        "paragraph": {
-                                            "elements": [
-                                                {"startIndex": 1, "endIndex": 12, "textRun": {"content": "hello item\n"}}
-                                            ]
-                                        },
+                                        "paragraph": {"elements": [{"startIndex": 1, "endIndex": 12, "textRun": {"content": "hello item\n"}}]},
                                     }
                                 ]
                             }
@@ -91,14 +83,9 @@ def _two_tab_doc() -> dict:
 
 
 def test_url_and_folder_extraction_and_validation() -> None:
-    assert extract_doc_and_tab(
-        "https://docs.google.com/document/d/doc_example_12345/edit?tab=t.nested#heading=h.1"
-    ) == ("doc_example_12345", "t.nested")
+    assert extract_doc_and_tab("https://docs.google.com/document/d/doc_example_12345/edit?tab=t.nested#heading=h.1") == ("doc_example_12345", "t.nested")
     assert extract_doc_id("bare_id_123") == "bare_id_123"
-    assert (
-        extract_folder_id("https://drive.google.com/drive/u/0/folders/folder_example_67890")
-        == "folder_example_67890"
-    )
+    assert extract_folder_id("https://drive.google.com/drive/u/0/folders/folder_example_67890") == "folder_example_67890"
     with pytest.raises(ValueError, match="Invalid Google Drive folder ID"):
         extract_folder_id("abc' or '1'='1")
     for bad_doc in (
@@ -138,9 +125,7 @@ def test_append_comment_reply_and_link_payloads() -> None:
     }
 
     rng = TextRange(start_index=10, end_index=25, tab_id="t.0")
-    assert build_insert_comment_requests(
-        rng, "Clarify this.", assignee_email="reviewer@example.com", required_revision_id="rev42"
-    ) == {
+    assert build_insert_comment_requests(rng, "Clarify this.", assignee_email="reviewer@example.com", required_revision_id="rev42") == {
         "requests": [
             {
                 "insertComment": {
@@ -177,9 +162,7 @@ def test_append_comment_reply_and_link_payloads() -> None:
     with pytest.raises(ValueError, match="exactly one"):
         build_reply_comment_requests(comment_id="c1", suggestion_id="s1", content="bad")
     with pytest.raises(ValueError, match="combining assignee"):
-        build_reply_comment_requests(
-            comment_id="c1", content="bad", action="RESOLVE", assignee_email="a@example.com"
-        )
+        build_reply_comment_requests(comment_id="c1", content="bad", action="RESOLVE", assignee_email="a@example.com")
     with pytest.raises(ValueError, match="suggestion-thread replies"):
         build_reply_comment_requests(suggestion_id="s1", content="bad", action="RESOLVE")
     with pytest.raises(ValueError, match="suggestion-thread replies"):
@@ -229,14 +212,14 @@ def test_url_tab_targeting_revision_control_and_zero_posts_on_rejected_match() -
     doc_with_matching_title = _two_tab_doc()
     doc_with_matching_title["tabs"][0]["tabProperties"]["title"] = "t.deleted"
     stale_client = _make_mock_client(
-        lambda r: httpx.Response(200, json=doc_with_matching_title)
-        if r.method == "GET"
-        else (_ for _ in ()).throw(AssertionError("Should not POST for stale URL tab ID"))
+        lambda r: (
+            httpx.Response(200, json=doc_with_matching_title)
+            if r.method == "GET"
+            else (_ for _ in ()).throw(AssertionError("Should not POST for stale URL tab ID"))
+        )
     )
     with pytest.raises(ValueError, match="not found"):
-        stale_client.append_text(
-            "https://docs.google.com/document/d/doc_tabs/edit?tab=t.deleted", text="nope"
-        )
+        stale_client.append_text("https://docs.google.com/document/d/doc_tabs/edit?tab=t.deleted", text="nope")
 
     # Explicitly empty --tab "" must fail with zero POSTs even when URL has ?tab=t.nested
     with pytest.raises(ValueError, match="Tab selector must not be empty"):
@@ -271,9 +254,11 @@ def test_url_tab_targeting_revision_control_and_zero_posts_on_rejected_match() -
     }
     edit_posts: list[dict] = []
     edit_client = _make_mock_client(
-        lambda r: httpx.Response(200, json=ins_doc)
-        if r.method == "GET"
-        else (edit_posts.append(json.loads(r.content)) or httpx.Response(200, json={"writeControl": None}))
+        lambda r: (
+            httpx.Response(200, json=ins_doc)
+            if r.method == "GET"
+            else (edit_posts.append(json.loads(r.content)) or httpx.Response(200, json={"writeControl": None}))
+        )
     )
     edit_client.replace_text("doc_ins_edit", find="Budget", replace="Plan", write_mode="EDIT")
     assert edit_posts[-1]["requests"][1]["deleteContentRange"]["range"] == {"startIndex": 8, "endIndex": 14}
@@ -336,13 +321,10 @@ def test_list_folder_pagination_and_create_doc_multipart() -> None:
 
 
 @pytest.mark.skipif(
-    not hasattr(__import__("os"), "supports_dir_fd")
-    or __import__("os").name != "posix",
+    not hasattr(__import__("os"), "supports_dir_fd") or __import__("os").name != "posix",
     reason="POSIX dir_fd containment test",
 )
-def test_export_markdown_cli_and_mcp_containment_boundary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_export_markdown_cli_and_mcp_containment_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert request.url.path == "/drive/v3/files/doc_abc/export"
@@ -513,9 +495,7 @@ def test_export_markdown_unescape_option(tmp_path: Path) -> None:
     assert dest.read_text(encoding="utf-8") == expected
 
 
-def test_cli_and_mcp_export_wire_unescape_flag(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_and_mcp_export_wire_unescape_flag(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from nn_gdocs import nn_gdocs__cli as cli
 
     class _FakeExportClient:
@@ -574,9 +554,7 @@ def test_drive_error_reasons_are_surfaced_without_raw_message_leak() -> None:
     assert "PRIVATE_FILENAME_SHOULD_NOT_LEAK" not in msg
 
 
-def test_mcp_export_unsupported_platform_fails_before_fetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_mcp_export_unsupported_platform_fails_before_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     export_root = tmp_path / "exports"
     export_root.mkdir()
     monkeypatch.setenv("NN_GDOCS_EXPORT_DIR", str(export_root))
@@ -615,10 +593,9 @@ def test_client_context_manager_closes_only_owned_http_client() -> None:
 
 # Inline clickable links, link preservation, suggestion reject/delete, and auto-Pageless.
 
+
 def test_parse_inline_links_handles_multiple_links_and_utf16_emoji() -> None:
-    plain, spans = parse_inline_links(
-        "See 🚀 [NN Glossary](https://docs.google.com/document/d/abc/edit) and [Home](https://example.com)."
-    )
+    plain, spans = parse_inline_links("See 🚀 [NN Glossary](https://docs.google.com/document/d/abc/edit) and [Home](https://example.com).")
     assert plain == "See 🚀 NN Glossary and Home."
     assert len(spans) == 2
     # "See " (4) + "🚀" (2 UTF-16 units) + " " (1) = 7
@@ -635,9 +612,7 @@ def test_parse_inline_links_ignores_non_http_and_plain_brackets() -> None:
 
 
 def test_parse_inline_links_handles_balanced_parens_and_crlf_with_emoji() -> None:
-    plain, spans = parse_inline_links(
-        "Line 1\r\n🚀 [Mercury](https://en.wikipedia.org/wiki/Mercury_(planet)) ok"
-    )
+    plain, spans = parse_inline_links("Line 1\r\n🚀 [Mercury](https://en.wikipedia.org/wiki/Mercury_(planet)) ok")
     assert plain == "Line 1\n🚀 Mercury ok"
     assert len(spans) == 1
     # "Line 1\n" (7) + "🚀" (2 UTF-16) + " " (1) = 10
@@ -789,9 +764,7 @@ def test_replace_preserves_internal_bookmark_link_by_default() -> None:
     assert target.ends_in_link is True
 
     preserved = build_replace_requests(target, "Section 2b", write_mode="EDIT", preserve_link=True)
-    assert preserved["requests"][1]["updateTextStyle"]["textStyle"] == {
-        "link": {"bookmarkId": "kix.bm42"}
-    }
+    assert preserved["requests"][1]["updateTextStyle"]["textStyle"] == {"link": {"bookmarkId": "kix.bm42"}}
 
     cleared = build_replace_requests(target, "Section 2b", write_mode="EDIT", preserve_link=False)
     assert cleared["requests"][1]["updateTextStyle"]["textStyle"] == {}
@@ -817,21 +790,15 @@ def test_render_document_markdown_marks_style_only_suggested_link_removal() -> N
                                             "endIndex": 12,
                                             "textRun": {
                                                 "content": "NN Glossary\n",
-                                                "textStyle": {
-                                                    "link": {"url": "https://old.example.com"}
-                                                },
+                                                "textStyle": {"link": {"url": "https://old.example.com"}},
                                                 "suggestedTextStyleChanges": {
                                                     "suggest.rm1": {
                                                         "textStyle": {},
-                                                        "textStyleSuggestionState": {
-                                                            "linkSuggested": True
-                                                        },
+                                                        "textStyleSuggestionState": {"linkSuggested": True},
                                                     },
                                                     "suggest.rm2": {
                                                         "textStyle": {},
-                                                        "textStyleSuggestionState": {
-                                                            "linkSuggested": True
-                                                        },
+                                                        "textStyleSuggestionState": {"linkSuggested": True},
                                                     },
                                                 },
                                             },
@@ -849,10 +816,7 @@ def test_render_document_markdown_marks_style_only_suggested_link_removal() -> N
     assert rendered["links"] == []
     assert "[-SUGGESTED_LINK:NN Glossary]" in rendered["text"]
     assert "(https://old.example.com)" not in rendered["text"]
-    assert any(
-        s["type"] == "style" and s["ids"] == ["suggest.rm1", "suggest.rm2"] and s["url"] is None
-        for s in rendered["suggestions"]
-    )
+    assert any(s["type"] == "style" and s["ids"] == ["suggest.rm1", "suggest.rm2"] and s["url"] is None for s in rendered["suggestions"])
 
 
 def test_render_document_markdown_marks_style_only_suggested_internal_link_as_addition() -> None:
@@ -877,12 +841,8 @@ def test_render_document_markdown_marks_style_only_suggested_internal_link_as_ad
                                                 "content": "Section 2\n",
                                                 "suggestedTextStyleChanges": {
                                                     "suggest.bm1": {
-                                                        "textStyle": {
-                                                            "link": {"bookmarkId": "kix.bm42"}
-                                                        },
-                                                        "textStyleSuggestionState": {
-                                                            "linkSuggested": True
-                                                        },
+                                                        "textStyle": {"link": {"bookmarkId": "kix.bm42"}},
+                                                        "textStyleSuggestionState": {"linkSuggested": True},
                                                     }
                                                 },
                                             },
@@ -1008,12 +968,8 @@ def test_render_document_markdown_surfaces_style_only_suggested_link() -> None:
                                                 "textStyle": {"link": {"url": "https://old.example.com"}},
                                                 "suggestedTextStyleChanges": {
                                                     "suggest.link1": {
-                                                        "textStyle": {
-                                                            "link": {"url": "https://new.example.com"}
-                                                        },
-                                                        "textStyleSuggestionState": {
-                                                            "linkSuggested": True
-                                                        },
+                                                        "textStyle": {"link": {"url": "https://new.example.com"}},
+                                                        "textStyleSuggestionState": {"linkSuggested": True},
                                                     }
                                                 },
                                             },
@@ -1030,10 +986,7 @@ def test_render_document_markdown_surfaces_style_only_suggested_link() -> None:
     rendered = render_document_markdown(raw_doc)
     assert "[+SUGGESTED_LINK:[NN Glossary](https://new.example.com)]" in rendered["text"]
     assert rendered["links"] == [{"text": "NN Glossary", "url": "https://new.example.com"}]
-    assert any(
-        s["type"] == "style" and s["ids"] == ["suggest.link1"] and s["url"] == "https://new.example.com"
-        for s in rendered["suggestions"]
-    )
+    assert any(s["type"] == "style" and s["ids"] == ["suggest.link1"] and s["url"] == "https://new.example.com" for s in rendered["suggestions"])
 
 
 def test_find_text_range_captures_uniform_link_url_only() -> None:
@@ -1133,12 +1086,8 @@ def test_build_insert_after_and_append_inline_links() -> None:
 
 
 def test_reject_and_delete_suggestion_builders_and_validation() -> None:
-    assert build_reject_suggestion_requests("suggest.abc") == {
-        "requests": [{"rejectSuggestion": {"suggestionId": "suggest.abc"}}]
-    }
-    assert build_delete_suggestion_requests("suggest.abc") == {
-        "requests": [{"deleteSuggestion": {"suggestionId": "suggest.abc"}}]
-    }
+    assert build_reject_suggestion_requests("suggest.abc") == {"requests": [{"rejectSuggestion": {"suggestionId": "suggest.abc"}}]}
+    assert build_delete_suggestion_requests("suggest.abc") == {"requests": [{"deleteSuggestion": {"suggestionId": "suggest.abc"}}]}
     with pytest.raises(ValueError, match="suggestion_id"):
         build_reject_suggestion_requests("   ")
     with pytest.raises(ValueError, match="suggestion_id"):
@@ -1264,12 +1213,8 @@ def test_render_document_markdown_surfaces_suggested_inline_links() -> None:
                                                 "textStyle": {},
                                                 "suggestedTextStyleChanges": {
                                                     "suggest.1": {
-                                                        "textStyle": {
-                                                            "link": {"url": "https://example.com/new"}
-                                                        },
-                                                        "textStyleSuggestionState": {
-                                                            "linkSuggested": True
-                                                        },
+                                                        "textStyle": {"link": {"url": "https://example.com/new"}},
+                                                        "textStyleSuggestionState": {"linkSuggested": True},
                                                     }
                                                 },
                                             },
@@ -1403,19 +1348,10 @@ def _make_table_element(start_index: int, rows: list[list[str]]) -> dict[str, An
         "startIndex": start_index,
         "table": {
             "tableRows": [
-                {
-                    "tableCells": [
-                        {"content": [{"paragraph": {"elements": [{"textRun": {"content": text + "\n"}}]}}]}
-                        for text in row
-                    ]
-                }
-                for row in rows
+                {"tableCells": [{"content": [{"paragraph": {"elements": [{"textRun": {"content": text + "\n"}}]}}]} for text in row]} for row in rows
             ],
             "tableStyle": {
-                "tableColumnProperties": [
-                    {"widthType": "FIXED_WIDTH", "width": {"magnitude": 200.0, "unit": "PT"}}
-                    for _ in range(max(len(r) for r in rows))
-                ]
+                "tableColumnProperties": [{"widthType": "FIXED_WIDTH", "width": {"magnitude": 200.0, "unit": "PT"}} for _ in range(max(len(r) for r in rows))]
             },
         },
     }
@@ -1513,26 +1449,9 @@ def test_plan_table_widths_small_group_outlier_nested_table_multiline_bullets_cj
         ],
     )
     # 2. Multi-paragraph short-bullet cell: measured by longest paragraph, stays compact label!
-    bullet_cell = {
-        "content": [
-            {"paragraph": {"elements": [{"textRun": {"content": f"Item {i}\n"}}]}}
-            for i in range(1, 6)
-        ]
-    }
+    bullet_cell = {"content": [{"paragraph": {"elements": [{"textRun": {"content": f"Item {i}\n"}}]}} for i in range(1, 6)]}
     prose_cell = {
-        "content": [
-            {
-                "paragraph": {
-                    "elements": [
-                        {
-                            "textRun": {
-                                "content": "Long prose explanation covering all five short bullet items cleanly.\n"
-                            }
-                        }
-                    ]
-                }
-            }
-        ]
+        "content": [{"paragraph": {"elements": [{"textRun": {"content": "Long prose explanation covering all five short bullet items cleanly.\n"}}]}}]
     }
     bullet_tbl = {
         "startIndex": 300,
@@ -1606,9 +1525,7 @@ def test_plan_table_widths_small_group_outlier_nested_table_multiline_bullets_cj
     assert plan["tables"][1]["widths_pt"][1] > 800.0
     # Nested table was skipped with warning and emitted zero requests for startIndex=500.
     assert any("nested table" in w.lower() for w in plan["warnings"])
-    assert all(
-        r["updateTableColumnProperties"]["tableStartLocation"]["index"] != 500 for r in plan["requests"]
-    )
+    assert all(r["updateTableColumnProperties"]["tableStartLocation"]["index"] != 500 for r in plan["requests"])
     # CJK label column wider than same-char-count ASCII label column.
     assert plan["tables"][2]["widths_pt"][0] > plan["tables"][3]["widths_pt"][0]
 
@@ -1733,9 +1650,7 @@ def test_plan_table_widths_pins_37_to_72_char_label_column_boundary() -> None:
     assert plan_table_column_widths(make_boundary_doc(72))["tables"][0]["widths_pt"] == [75.0, 865.0]
 
 
-def test_format_tables_dry_run_live_apply_cli_and_mcp(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_format_tables_dry_run_live_apply_cli_and_mcp(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     sent_payloads: list[dict[str, Any]] = []
     raw_doc = {
         "documentId": "DOC_FMT_1",
@@ -1794,18 +1709,12 @@ def test_format_tables_dry_run_live_apply_cli_and_mcp(
     reqs = sent_payloads[0]["requests"]
     assert reqs[0]["updateDocumentStyle"]["documentStyle"]["documentFormat"]["documentMode"] == "PAGELESS"
     assert [r["updateTableColumnProperties"]["columnIndices"] for r in reqs[1:]] == [[0], [1]]
-    assert all(
-        r["updateTableColumnProperties"]["tableStartLocation"]["tabId"] == "t.0" for r in reqs[1:]
-    )
+    assert all(r["updateTableColumnProperties"]["tableStartLocation"]["tabId"] == "t.0" for r in reqs[1:])
 
     # Re-running when Pageless and widths already match skips batchUpdate and reports changed=False.
     planned_widths = applied["tables"][0]["widths_pt"]
-    raw_doc["tabs"][0]["documentTab"]["documentStyle"] = {
-        "documentFormat": {"documentMode": "PAGELESS"}
-    }
-    raw_doc["tabs"][0]["documentTab"]["body"]["content"][0]["table"]["tableStyle"][
-        "tableColumnProperties"
-    ] = [
+    raw_doc["tabs"][0]["documentTab"]["documentStyle"] = {"documentFormat": {"documentMode": "PAGELESS"}}
+    raw_doc["tabs"][0]["documentTab"]["body"]["content"][0]["table"]["tableStyle"]["tableColumnProperties"] = [
         {"widthType": "FIXED_WIDTH", "width": {"magnitude": w, "unit": "PT"}} for w in planned_widths
     ]
     noop = client.format_tables("DOC_FMT_1")
@@ -2053,14 +1962,54 @@ def _build_header_doc(
                     "tableRows": [
                         {
                             "tableCells": [
-                                {"content": [{"startIndex": c00_s, "endIndex": c00_e, "paragraph": {"elements": [{"startIndex": c00_s, "endIndex": c00_e, "textRun": {"content": "Name\n"}}]}}]},
-                                {"content": [{"startIndex": c01_s, "endIndex": c01_e, "paragraph": {"elements": [{"startIndex": c01_s, "endIndex": c01_e, "textRun": {"content": "Summary\n"}}]}}]},
+                                {
+                                    "content": [
+                                        {
+                                            "startIndex": c00_s,
+                                            "endIndex": c00_e,
+                                            "paragraph": {"elements": [{"startIndex": c00_s, "endIndex": c00_e, "textRun": {"content": "Name\n"}}]},
+                                        }
+                                    ]
+                                },
+                                {
+                                    "content": [
+                                        {
+                                            "startIndex": c01_s,
+                                            "endIndex": c01_e,
+                                            "paragraph": {"elements": [{"startIndex": c01_s, "endIndex": c01_e, "textRun": {"content": "Summary\n"}}]},
+                                        }
+                                    ]
+                                },
                             ]
                         },
                         {
                             "tableCells": [
-                                {"content": [{"startIndex": c10_s, "endIndex": c10_e, "paragraph": {"elements": [{"startIndex": c10_s, "endIndex": c10_e, "textRun": {"content": "Alpha\n"}}]}}]},
-                                {"content": [{"startIndex": c11_s, "endIndex": c11_e, "paragraph": {"elements": [{"startIndex": c11_s, "endIndex": c11_e, "textRun": {"content": "A longer prose summary for testing widths.\n"}}]}}]},
+                                {
+                                    "content": [
+                                        {
+                                            "startIndex": c10_s,
+                                            "endIndex": c10_e,
+                                            "paragraph": {"elements": [{"startIndex": c10_s, "endIndex": c10_e, "textRun": {"content": "Alpha\n"}}]},
+                                        }
+                                    ]
+                                },
+                                {
+                                    "content": [
+                                        {
+                                            "startIndex": c11_s,
+                                            "endIndex": c11_e,
+                                            "paragraph": {
+                                                "elements": [
+                                                    {
+                                                        "startIndex": c11_s,
+                                                        "endIndex": c11_e,
+                                                        "textRun": {"content": "A longer prose summary for testing widths.\n"},
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    ]
+                                },
                             ]
                         },
                     ],
@@ -2126,9 +2075,7 @@ def test_direct_edit_replace_stamps_last_edit_and_orders_requests_safely(
 
     # 3. Direct edit overlapping #last-edit value -> skipped_overlap, only caller's edit sent
     current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
-    res_overlap = client.replace_text(
-        "DOC12345678901234567", find="#last-edit: 2026-12-04", replace="#last-edit: 2026-12-07", write_mode="EDIT"
-    )
+    res_overlap = client.replace_text("DOC12345678901234567", find="#last-edit: 2026-12-04", replace="#last-edit: 2026-12-07", write_mode="EDIT")
     assert res_overlap.last_edit is not None
     assert res_overlap.last_edit.action == "skipped_overlap"
     assert res_overlap.last_edit.stamped is False
@@ -2154,9 +2101,7 @@ def test_direct_edit_replace_stamps_last_edit_and_orders_requests_safely(
     # 6. Dry-run previews would_stamp and sends zero batchUpdate requests
     current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
     before_count = len(sent)
-    res_dry = client.replace_text(
-        "DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT", dry_run=True
-    )
+    res_dry = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT", dry_run=True)
     assert len(sent) == before_count
     assert res_dry.dry_run is True
     assert res_dry.last_edit is not None
@@ -2226,9 +2171,7 @@ def test_direct_edit_insert_append_link_replace_all_stamp_last_edit(
     current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_hr=False)
     res_ra_no_hr = client.replace_all("DOC12345678901234567", text="Fresh full doc")
     assert res_ra_no_hr.last_edit is not None and res_ra_no_hr.last_edit.action == "missing"
-    assert not any(
-        r.get("insertText", {}).get("text") == "2026-12-08" for r in sent[-1]["requests"]
-    )
+    assert not any(r.get("insertText", {}).get("text") == "2026-12-08" for r in sent[-1]["requests"])
 
 
 def test_format_tables_stamps_last_edit_only_when_changed_and_previews_in_dry_run(
@@ -2236,9 +2179,7 @@ def test_format_tables_stamps_last_edit_only_when_changed_and_previews_in_dry_ru
 ) -> None:
     monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
     sent: list[dict[str, Any]] = []
-    current_doc = _build_header_doc(
-        "Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_table=True, table_widths=(250.0, 250.0)
-    )
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_table=True, table_widths=(250.0, 250.0))
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -2276,9 +2217,7 @@ def test_format_tables_stamps_last_edit_only_when_changed_and_previews_in_dry_ru
 
     # 3. Already-formatted tables (no changes) -> skipped_no_changes, zero writes
     fitted = tuple(live["tables"][0]["widths_pt"])
-    current_doc = _build_header_doc(
-        "Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_table=True, table_widths=fitted
-    )
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_table=True, table_widths=fitted)
     noop = client.format_tables("DOC12345678901234567", dry_run=False)
     assert len(sent) == 1
     assert noop["changed"] is False
@@ -2317,9 +2256,7 @@ def test_suggestions_and_comments_never_stamp_last_edit(monkeypatch: pytest.Monk
     for res in results:
         assert res.last_edit is None
     for payload in sent:
-        assert not any(
-            r.get("insertText", {}).get("text") == "2026-12-08" for r in payload.get("requests", [])
-        )
+        assert not any(r.get("insertText", {}).get("text") == "2026-12-08" for r in payload.get("requests", []))
 
 
 def _apply_utf16_text_requests(initial_text: str, requests: list[dict[str, Any]]) -> str:
@@ -2374,27 +2311,19 @@ def test_last_edit_simulated_result_text_non_default_tab_and_insert_start_overla
     res1 = client.replace_text("DOC12345678901234567", find="alice", replace="alicia", write_mode="EDIT")
     assert res1.last_edit is not None and res1.last_edit.action == "stamp"
     initial0 = "Owner: alice · #last-edit: pending · #edit\n\x01\nBody alpha\n"
-    assert _apply_utf16_text_requests(initial0, sent[-1]["requests"]) == (
-        "Owner: alicia · #last-edit: 2026-12-08 · #edit\n\x01\nBody alpha\n"
-    )
+    assert _apply_utf16_text_requests(initial0, sent[-1]["requests"]) == ("Owner: alicia · #last-edit: 2026-12-08 · #edit\n\x01\nBody alpha\n")
 
     # 2. Replace AFTER #last-edit on non-default tab t.1 stamps with tabId="t.1" and exact text
-    res2 = client.replace_text(
-        "DOC12345678901234567", find="alpha", replace="omega", write_mode="EDIT", tab_id="t.1"
-    )
+    res2 = client.replace_text("DOC12345678901234567", find="alpha", replace="omega", write_mode="EDIT", tab_id="t.1")
     assert res2.last_edit is not None and res2.last_edit.action == "stamp"
     reqs2 = sent[-1]["requests"]
     assert reqs2[2]["insertText"]["location"]["tabId"] == "t.1"
     assert reqs2[3]["deleteContentRange"]["range"]["tabId"] == "t.1"
     initial1 = "Owner: bob · #last-edit: 2026-12-01 · #edit\n\x01\nTab1 alpha\n"
-    assert _apply_utf16_text_requests(initial1, reqs2) == (
-        "Owner: bob · #last-edit: 2026-12-08 · #edit\n\x01\nTab1 omega\n"
-    )
+    assert _apply_utf16_text_requests(initial1, reqs2) == ("Owner: bob · #last-edit: 2026-12-08 · #edit\n\x01\nTab1 omega\n")
 
     # 3. insert_after at exact start of #last-edit value -> skipped_overlap
-    res3 = client.insert_after(
-        "DOC12345678901234567", after="#last-edit: ", text="X", write_mode="EDIT"
-    )
+    res3 = client.insert_after("DOC12345678901234567", after="#last-edit: ", text="X", write_mode="EDIT")
     assert res3.last_edit is not None and res3.last_edit.action == "skipped_overlap"
     assert res3.last_edit.stamped is False
     assert len(sent[-1]["requests"]) == 1
