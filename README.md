@@ -135,6 +135,10 @@ approval_mode = "approve"
 
 ---
 
+### MCP reads are trimmed to save agent context
+
+Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_list_folder` returns `id`, `name` and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
+
 ## 4. CLI Quick Reference
 
 ```bash
