@@ -21,6 +21,7 @@ from nn_gdocs.google_docs_client import (
     build_link_requests,
     build_pageless_and_table_width_requests,
     build_reject_suggestion_requests,
+    build_replace_all_requests,
     build_replace_requests,
     build_reply_comment_requests,
     extract_doc_and_tab,
@@ -1185,3 +1186,113 @@ def test_render_document_markdown_surfaces_suggested_inline_links() -> None:
     rendered = render_document_markdown(raw_doc)
     assert "[+SUGGESTED_INS:[Clickable Target](https://example.com/new)]" in rendered["text"]
     assert rendered["links"] == [{"text": "Clickable Target", "url": "https://example.com/new"}]
+
+
+def test_build_replace_all_requests_handles_headings_fences_links_and_empty_body() -> None:
+    md = "## 1. Status\nSee [NN Home](https://example.com/home) 🚀.\n```\n# not a heading\n```\n### Details\nDone.\n"
+    payload = build_replace_all_requests(md, body_end=42, tab_id="t.0", required_revision_id="rev-9")
+    reqs = payload["requests"]
+    assert payload["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev-9"}
+    # First op deletes [1, 42); second inserts plain text at index 1
+    assert reqs[0] == {"deleteContentRange": {"range": {"startIndex": 1, "endIndex": 42, "tabId": "t.0"}}}
+    inserted = reqs[1]["insertText"]["text"]
+    assert inserted.startswith("1. Status\nSee NN Home 🚀.\n```\n# not a heading\n```\nDetails\nDone.")
+    # Third resets paragraph style to NORMAL_TEXT; fourth clears stale links with textStyle={}
+    assert reqs[2]["updateParagraphStyle"]["paragraphStyle"] == {"namedStyleType": "NORMAL_TEXT"}
+    assert reqs[3]["updateTextStyle"]["textStyle"] == {}
+    assert reqs[3]["updateTextStyle"]["fields"] == "link"
+
+    # Headings: only "## 1. Status" (HEADING_2) and "### Details" (HEADING_3); "# not a heading" inside fence ignored!
+    heading_ops = [r["updateParagraphStyle"] for r in reqs[4:] if "updateParagraphStyle" in r]
+    assert [h["paragraphStyle"]["namedStyleType"] for h in heading_ops] == ["HEADING_2", "HEADING_3"]
+    assert heading_ops[0]["range"] == {"startIndex": 1, "endIndex": 1 + len("1. Status") + 1, "tabId": "t.0"}
+
+    # Link span for "NN Home" starts after "1. Status\nSee "
+    link_ops = [r["updateTextStyle"] for r in reqs[4:] if "updateTextStyle" in r]
+    assert len(link_ops) == 1
+    expected_start = 1 + len("1. Status\nSee ")
+    assert link_ops[0]["range"] == {"startIndex": expected_start, "endIndex": expected_start + len("NN Home"), "tabId": "t.0"}
+    assert link_ops[0]["textStyle"] == {"link": {"url": "https://example.com/home"}}
+
+    # Empty body (body_end == 1) skips deleteContentRange
+    empty_payload = build_replace_all_requests("Hello", body_end=1, tab_id="t.0")
+    assert "deleteContentRange" not in empty_payload["requests"][0]
+    assert "insertText" in empty_payload["requests"][0]
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        build_replace_all_requests("   \n\n ", body_end=10)
+
+
+def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revision() -> None:
+    sent_payloads: list[dict[str, Any]] = []
+    rev_editors = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and "userinfo" in url:
+            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Lerner"})
+        if request.method == "GET" and "/revisions" in url:
+            return httpx.Response(200, json={"revisions": rev_editors})
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "DOC12345678901234567",
+                    "revisionId": "rev-current",
+                    "tabs": [
+                        {
+                            "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        {"startIndex": 1, "endIndex": 15, "paragraph": {"elements": [{"textRun": {"content": "Header block\n"}}]}},
+                                        {"startIndex": 15, "endIndex": 17, "paragraph": {"elements": [{"horizontalRule": {}}, {"textRun": {"content": "\n"}}]}},
+                                        {"startIndex": 17, "endIndex": 40, "paragraph": {"elements": [{"textRun": {"content": "Old body text below HR\n"}}]}},
+                                    ]
+                                }
+                            },
+                        }
+                    ],
+                },
+            )
+        if request.method == "POST" and ":batchUpdate" in url:
+            body = json.loads(request.content.decode("utf-8"))
+            sent_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={"writeControl": {"requiredRevisionId": "rev-next"}, "replies": [{}]},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # 1. Fail closed when another account edited any revision
+    rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "Ned Lerner", "emailAddress": "ned@example.com"}})
+    with pytest.raises(PermissionError, match="Ned Lerner <ned@example.com>"):
+        client.replace_all("DOC12345678901234567", text="Wipe attempt")
+    assert sent_payloads == []
+
+    # 2. Fail closed when lastModifyingUser is missing
+    rev_editors[:] = [{"id": "1"}]
+    with pytest.raises(PermissionError, match="unknown editor"):
+        client.replace_all("DOC12345678901234567", text="Wipe attempt")
+    assert sent_payloads == []
+
+    # 3. Restore sole-editor history -> revision mismatch still rejected cleanly
+    rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
+    with pytest.raises(ValueError, match="Revision mismatch"):
+        client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
+    assert sent_payloads == []
+
+    # 4. Valid call preserves everything up to and including the first horizontalRule (start=17, end=39)
+    res = client.replace_all("DOC12345678901234567", text="## New\nBody", expected_revision_id="rev-current")
+    assert res.revision_id == "rev-next"
+    assert res.write_mode == "EDIT"
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev-current"}
+    assert sent_payloads[0]["requests"][0]["deleteContentRange"]["range"] == {
+        "startIndex": 17,
+        "endIndex": 39,
+        "tabId": "t.0",
+    }
+    assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}

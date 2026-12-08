@@ -462,6 +462,156 @@ def build_append_requests(
     }
 
 
+_HEADING_MD_RE = re.compile(r"^(?P<marks>#{1,6})\s+(?P<title>.*\S)\s*$")
+
+
+def _body_start_after_first_hr(
+    raw_doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> int:
+    """Return index right after the first horizontalRule paragraph (or 1 if none)."""
+    doc_tab, _ = select_tab(raw_doc, tab_id=tab_id, id_only=tab_id_only)
+    for el in doc_tab.get("body", {}).get("content", []):
+        para = el.get("paragraph")
+        if not isinstance(para, dict):
+            continue
+        if any("horizontalRule" in pe for pe in para.get("elements", [])):
+            end = el.get("endIndex")
+            if isinstance(end, int) and end >= 1:
+                return end
+    return 1
+
+
+def build_replace_all_requests(
+    text: str,
+    *,
+    body_end: int,
+    body_start: int = 1,
+    tab_id: str | None = None,
+    required_revision_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a writeMode=EDIT batchUpdate payload replacing body content from ``body_start`` to ``body_end``.
+
+    Strips Markdown heading prefixes (``#``..``######`` outside code fences) into
+    native ``HEADING_1``..``HEADING_6`` paragraph styles and converts inline
+    ``[label](https://...)`` spans into clickable hyperlinks. Intended for agent
+    working docs (such as ``NN Agent State``) that are rewritten at checkpoints.
+    Note: ``- `` list items stay literal text (no native bullets), Markdown tables
+    are not converted, and comments anchored in the replaced body become orphaned.
+    """
+    if body_start < 1:
+        raise ValueError(f"body_start must be >= 1, got {body_start}")
+    normalized = _normalize_docs_text(text).rstrip("\n")
+    if not normalized.strip():
+        raise ValueError("Replacement text must not be empty.")
+
+    plain_lines: list[str] = []
+    heading_ranges: list[tuple[int, int, str]] = []
+    link_spans: list[InlineLinkSpan] = []
+    fence: str | None = None
+    cursor = body_start
+
+    for raw_line in normalized.split("\n"):
+        stripped = raw_line.lstrip()
+        if fence is None and stripped[:3] in ("```", "~~~"):
+            fence = stripped[:3]
+            style = "NORMAL_TEXT"
+            content_line = raw_line
+        elif fence is not None and stripped.startswith(fence):
+            fence = None
+            style = "NORMAL_TEXT"
+            content_line = raw_line
+        elif fence is None:
+            match = _HEADING_MD_RE.match(raw_line)
+            if match:
+                style = f"HEADING_{len(match.group('marks'))}"
+                content_line = match.group("title")
+            else:
+                style = "NORMAL_TEXT"
+                content_line = raw_line
+        else:
+            style = "NORMAL_TEXT"
+            content_line = raw_line
+
+        plain_line, line_links = parse_inline_links(content_line)
+        plain_lines.append(plain_line)
+        line_u16 = utf16_len(plain_line)
+        for span in line_links:
+            link_spans.append(
+                InlineLinkSpan(cursor + span.utf16_start, cursor + span.utf16_end, span.url)
+            )
+        if style != "NORMAL_TEXT":
+            heading_ranges.append((cursor, cursor + line_u16 + 1, style))
+        cursor += line_u16 + 1
+
+    full_plain = "\n".join(plain_lines)
+    if not full_plain.strip():
+        raise ValueError("Replacement text must not be empty after normalizing control characters.")
+    full_u16 = utf16_len(full_plain)
+
+    def _range(start: int, end: int) -> dict[str, Any]:
+        rng: dict[str, Any] = {"startIndex": start, "endIndex": end}
+        if tab_id:
+            rng["tabId"] = tab_id
+        return rng
+
+    requests: list[dict[str, Any]] = []
+    if body_end > body_start:
+        requests.append({"deleteContentRange": {"range": _range(body_start, body_end)}})
+
+    loc: dict[str, Any] = {"index": body_start}
+    if tab_id:
+        loc["tabId"] = tab_id
+    requests.append({"insertText": {"location": loc, "text": full_plain}})
+
+    # Reset stale paragraph headings and link styling from the previous body before applying new ones.
+    requests.append(
+        {
+            "updateParagraphStyle": {
+                "range": _range(body_start, body_start + full_u16 + 1),
+                "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                "fields": "namedStyleType",
+            }
+        }
+    )
+    requests.append(
+        {
+            "updateTextStyle": {
+                "range": _range(body_start, body_start + full_u16),
+                "textStyle": {},
+                "fields": "link",
+            }
+        }
+    )
+    for h_start, h_end, style in heading_ranges:
+        requests.append(
+            {
+                "updateParagraphStyle": {
+                    "range": _range(h_start, h_end),
+                    "paragraphStyle": {"namedStyleType": style},
+                    "fields": "namedStyleType",
+                }
+            }
+        )
+    for span in link_spans:
+        requests.append(
+            {
+                "updateTextStyle": {
+                    "range": _range(span.utf16_start, span.utf16_end),
+                    "textStyle": {"link": {"url": span.url}},
+                    "fields": "link",
+                }
+            }
+        )
+
+    write_control: dict[str, Any] = {"writeMode": "EDIT"}
+    if required_revision_id:
+        write_control["requiredRevisionId"] = required_revision_id
+    return {"requests": requests, "writeControl": write_control}
+
+
 def build_insert_comment_requests(
     anchor: TextRange,
     content: str,
@@ -1125,6 +1275,92 @@ class GoogleDocsClient:
         else:
             _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
             payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
+        return self.batch_update(doc_id, payload)
+
+    def _verify_sole_editor(self, doc_id: str) -> None:
+        """Fail closed unless every Drive revision of `doc_id` was edited by this calling account."""
+        caller_email = str(self.whoami().get("email") or "").strip().lower()
+        if not caller_email:
+            raise PermissionError(
+                f"Refusing replace_all on {doc_id}: could not determine calling account email."
+            )
+        revisions: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "fields": "nextPageToken,revisions(id,lastModifyingUser(displayName,emailAddress))",
+                "pageSize": 200,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            data = self._request(
+                "GET",
+                f"{DRIVE_API}/{doc_id}/revisions",
+                params=params,
+                operation=f"Drive revisions.list on {doc_id}",
+            )
+            revisions.extend(data.get("revisions") or [])
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        if not revisions:
+            raise PermissionError(
+                f"Refusing replace_all on {doc_id}: Drive returned no revision history (fail closed)."
+            )
+        other_editors: list[str] = []
+        seen: set[str] = set()
+        for rev in revisions:
+            user = rev.get("lastModifyingUser") if isinstance(rev, dict) else None
+            email = str((user or {}).get("emailAddress") or "").strip().lower()
+            name = str((user or {}).get("displayName") or "").strip()
+            if not email or email != caller_email:
+                label = f"{name} <{email}>".strip() if (name and email) else (email or name or "unknown editor")
+                if label not in seen:
+                    seen.add(label)
+                    other_editors.append(label)
+        if other_editors:
+            raise PermissionError(
+                f"Refusing replace_all on {doc_id}: document was edited by other account(s) "
+                f"({', '.join(other_editors)}) rather than solely by {caller_email}. "
+                "Use Suggested Edits or targeted edits instead."
+            )
+
+    def replace_all(
+        self,
+        doc_id_or_url: str,
+        *,
+        text: str,
+        expected_revision_id: str | None = None,
+        tab_id: str | None = None,
+    ) -> WriteResult:
+        """Replace a working doc/tab body in one live edit (writeMode=EDIT).
+
+        Fails closed unless every Drive revision of the doc was edited solely by
+        the calling account (preventing accidental wipes of human-edited or shared
+        docs). Preserves everything up to and including the first horizontal rule
+        (keeping the header block intact) and replaces only the body below it.
+        Note: ``- `` list items stay literal text (no native bullets), tables are
+        not supported, and comments anchored in the old body become orphaned.
+        """
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        self._verify_sole_editor(doc_id)
+        raw = self.get_raw_doc(doc_id, include_comments=False)
+        current_rev = raw.get("revisionId")
+        if expected_revision_id is not None and current_rev != expected_revision_id:
+            raise ValueError(
+                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, "
+                f"current is {current_rev!r}. Re-read the document before overwriting."
+            )
+        start_idx = _body_start_after_first_hr(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+        end_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
+        payload = build_replace_all_requests(
+            text,
+            body_end=end_idx,
+            body_start=start_idx,
+            tab_id=resolved_tab,
+            required_revision_id=current_rev,
+        )
         return self.batch_update(doc_id, payload)
 
     def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:

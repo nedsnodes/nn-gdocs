@@ -235,6 +235,23 @@ def gdocs_edit_append(
 
 
 @mcp.tool()
+def gdocs_replace_all(
+    doc_id_or_url: str,
+    text: str,
+    expected_revision_id: str | None = None,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan). Fails closed if any Drive revision was edited by another account."""
+    with _client() as client:
+        return client.replace_all(
+            doc_id_or_url,
+            text=text,
+            expected_revision_id=expected_revision_id,
+            tab_id=tab_id,
+        ).model_dump()
+
+
+@mcp.tool()
 def gdocs_edit_link(
     doc_id_or_url: str,
     text: str,
