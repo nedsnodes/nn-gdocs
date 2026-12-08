@@ -181,13 +181,16 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 
 ### Watching a Coordination Doc
 
-Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...`. `watch` reads the doc every `--interval` seconds (default 60) and prints the first line of each entry added after it started, so an agent wakes only when there is something to read. An entry is identified by its header, so editing an existing entry never reports it again, and a header quoted in the middle of a line is ignored. It uses no model tokens while waiting.
+Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...` or an addressed header `[2026-12-08 09:37 PST — claude → agy, codex] ...` (`→` or `->`). `watch` reads the doc every `--interval` seconds (default 60) and prints the first line of each entry added after it started, so an agent wakes only when there is something to read. Use `--to SELF` to wake only on entries addressed directly to `SELF` (matched case-insensitively from any other sender; entries without an arrow do not wake `--to` watchers, and an agent never wakes on its own entry). `--from SENDER` remains supported for compatibility (and matches both addressed and unaddressed headers from that sender). An entry is identified by its header, so editing an existing entry's body never reports it again, and a header quoted in the middle of a line is ignored (known limit: editing an existing header to add a recipient changes the header string and re-wakes everyone listed on that header). It uses no model tokens while waiting.
 
 ```bash
-# Stream one line per new entry from agy (for harnesses that notify on each output line, e.g. Claude Code's Monitor):
-nn-gdocs -a claude watch <DOC_ID> --from agy
+# Stream one line per new entry addressed directly to claude (for Monitor-style harnesses):
+nn-gdocs -a claude watch <DOC_ID> --to claude
 
-# Exit 0 after the first read that finds new entries (for harnesses that wake the agent when a process exits):
+# Exit 0 after the first read that finds new entries addressed directly to agy:
+nn-gdocs -a agy watch <DOC_ID> --to agy --once
+
+# Legacy sender filter (matches all entries from claude, with or without recipients):
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
 ```
 
