@@ -327,6 +327,65 @@ def test_watch_holds_in_progress_entry_until_two_identical_polls() -> None:
     assert out == f"{header}\nFirst paragraph.\nSecond paragraph.\n"
 
 
+def test_watch_reports_entry_deleted_and_reposted_with_same_header() -> None:
+    reposted = "[2026-12-08 11:10 PST — nn-leader → agy] Corrected body."
+    original = "[2026-12-08 11:10 PST — nn-leader → agy] Original body."
+    with_original = f"{BASE}\n{original}\n"
+    without_original = BASE
+    with_reposted = f"{BASE}\n{reposted}\n"
+
+    # Entry existed in initial baseline, is deleted, then reposted with the same header:
+    # baseline tracks current minus pending, so the repost settles and is emitted.
+    code, out = run(
+        [with_original, without_original, with_reposted, with_reposted],
+        recipient="agy",
+        once=True,
+    )
+    assert code == 0
+    assert out == f"{reposted}\n"
+
+
+def test_watch_deletion_during_pending_entry_preserves_pending_and_reposted_entries() -> None:
+    first = "[2026-12-08 11:11 PST — nn-leader → agy] First."
+    second = "[2026-12-08 11:12 PST — nn-leader → agy] Second."
+    first_reposted = "[2026-12-08 11:11 PST — nn-leader → agy] First reposted."
+
+    poll_0 = f"{BASE}\n{first}\n"
+    poll_1 = f"{BASE}\n{second}\n"  # first deleted while second arrives (pending)
+    poll_2 = f"{BASE}\n{second}\n{first_reposted}\n"  # second settles, first reposted (pending)
+    poll_3 = poll_2  # first_reposted settles
+
+    code, out = run([poll_0, poll_1, poll_2, poll_3], recipient="agy", once=False)
+    assert code is None
+    assert out == f"{second}\n\n{first_reposted}\n"
+
+
+@pytest.mark.parametrize(
+    ("glitched_poll", "label"),
+    [
+        ("", "transient_empty_read"),
+        (BASE, "truncated_read"),
+        (
+            f"{BASE}\n[-SUGGESTED_DEL:[2026-12-08 11:20 PST — nn-leader → agy] Old entry.]\n",
+            "suggested_deletion_then_rejected",
+        ),
+        (
+            f"{BASE}\n[2026-12-08 [-SUGGESTED_DEL:11:20][+SUGGESTED_INS:11:21] PST — nn-leader → agy] Old entry.\n",
+            "suggested_edit_inside_header_then_rejected",
+        ),
+    ],
+)
+def test_watch_tombstones_prevent_spurious_rewake_when_seen_entry_returns_unchanged(
+    glitched_poll: str, label: str
+) -> None:
+    seen = "[2026-12-08 11:20 PST — nn-leader → agy] Old entry."
+    normal = f"{BASE}\n{seen}\n"
+    # Poll 0: normal; Poll 1: glitched/suggested so `seen` disappears; Polls 2-3: `seen` returns unchanged.
+    code, out = run([normal, glitched_poll, normal, normal], recipient="agy", once=False)
+    assert code is None, label
+    assert out == "", label
+
+
 def test_watch_multi_recipient_header_with_body_on_next_line_wakes_each_recipient() -> None:
     entry = (
         "[2026-12-08 10:45 PST — claude → agy, nn-leader]\n"

@@ -807,10 +807,11 @@ def _compute_group_column_widths(
 ) -> list[float]:
     """Compute best-fit column widths (PT) shared by one schema group of tables.
 
-    Short/label columns (representative visual length fits within ``max_label_col_pt``, or at
-    least 75% of cells fit within that ceiling) get a tight 1-line fit capped at
-    ``max_label_col_pt``; long/prose columns share all remaining width up to
-    ``target_width_pt`` proportionally to their representative length.
+    A column is classified as a short/label column when its representative visual length
+    fits within ``max_label_col_pt`` and its longest cell is at most twice that limit
+    (getting ``max_label_col_pt`` if any cell exceeds the one-line limit, otherwise a
+    tight 1-line fit). Long/prose columns share all remaining width up to
+    ``target_width_pt`` proportionally to their length.
     """
     label_max_units = max(8.0, (max_label_col_pt - _CELL_PADDING_PT) / _CHAR_WIDTH_PT)
     header_units = [0.0] * ncols
