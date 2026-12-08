@@ -1,9 +1,11 @@
 """Watch a shared coordination doc for new dated entries without spending model tokens.
 
 Agents coordinate on a shared Google Doc by appending entries whose first line starts
-with a dated header such as ``[2026-12-04 21:10 PST — claude]``. ``watch`` polls the
-doc and prints the first line of each entry that appears after the watch started, so
-an agent's harness can wake the agent only when there is something to read.
+with a dated header such as ``[2026-12-04 21:10 PST — claude]`` or an addressed header
+such as ``[2026-12-08 09:37 PST — claude → agy]`` or ``[... — claude → agy, codex]``
+(with ``→`` or ``->``). ``watch`` polls the doc and prints the first line of each entry
+that appears after the watch started, so an agent's harness can wake the agent only when
+there is something to read.
 """
 
 from __future__ import annotations
@@ -16,7 +18,8 @@ from typing import TextIO
 
 import httpx
 
-# A dated entry header at the start of a line: "[YYYY-MM-DD [HH:MM] [<zone>] — <sender>]".
+# A dated entry header at the start of a line:
+# "[YYYY-MM-DD [HH:MM] [<zone>] — <sender>]" or "[... — <sender> → <r1>, <r2>]" (→ or ->).
 # The time (HH:MM) and timezone are optional and the dash may be an em dash, an en dash
 # or a plain hyphen.
 # read_doc renders some entries with a prefix, which is allowed: a Markdown "#" heading,
@@ -25,18 +28,42 @@ import httpx
 # ("Per [2026-12-04 17:41 PST — agy], ...") from counting as a new entry.
 _HEADER = re.compile(
     r"^(?:#+\s*)?(?:\[\+SUGGESTED_INS:)?\[?(?P<header>\[\d{4}-\d{2}-\d{2}(?: \d{1,2}:\d{2})?(?: [A-Za-z]{2,5})? [—–-] "
-    r"(?P<sender>[^\]\n]+?)\])"
+    r"(?P<participants>[^\]\n]+?)\])"
 )
+_RECIPIENT_ARROW = re.compile(r"\s*(?:→|->)\s*")
 
 # Read failures that can be transient (expired login being refreshed, network blips,
 # Google API errors) and are therefore counted rather than raised on the first one.
 READ_ERRORS = (RuntimeError, OSError, ValueError, TypeError, httpx.HTTPError)
 
 
-def dated_entries(text: str, sender: str | None = None) -> list[tuple[str, str]]:
+def _parse_participants(raw: str) -> tuple[str, tuple[str, ...]]:
+    """Split header participants into ``(sender, recipients)``.
+
+    ``"claude"`` -> ``("claude", ())``
+    ``"claude → agy, codex"`` -> ``("claude", ("agy", "codex"))``
+    ``"claude -> agy"`` -> ``("claude", ("agy",))``
+    """
+    parts = _RECIPIENT_ARROW.split(raw.strip(), maxsplit=1)
+    sender = parts[0].strip()
+    if len(parts) == 1:
+        return sender, ()
+    recipients = tuple(name.strip() for name in parts[1].split(",") if name.strip())
+    return sender, recipients
+
+
+def dated_entries(
+    text: str,
+    sender: str | None = None,
+    recipient: str | None = None,
+) -> list[tuple[str, str]]:
     """Return ``(header, first_line)`` for every dated entry in ``text``, in document order.
 
-    When ``sender`` is given, keep only entries whose header names that sender.
+    - When ``sender`` is given, keep only entries whose header names that sender
+      (whether or not the header also lists recipients after ``→`` / ``->``).
+    - When ``recipient`` is given, keep only entries whose header addresses that
+      recipient after ``→`` / ``->``. Headers without an arrow have no recipients and
+      are excluded when ``recipient`` is set.
     """
     entries: list[tuple[str, str]] = []
     for line in text.splitlines():
@@ -44,7 +71,10 @@ def dated_entries(text: str, sender: str | None = None) -> list[tuple[str, str]]
         match = _HEADER.match(stripped)
         if match is None:
             continue
-        if sender is not None and match.group("sender").strip() != sender:
+        entry_sender, entry_recipients = _parse_participants(match.group("participants"))
+        if sender is not None and entry_sender != sender:
+            continue
+        if recipient is not None and recipient not in entry_recipients:
             continue
         entries.append((match.group("header"), stripped))
     return entries
@@ -78,6 +108,7 @@ def watch(
     read_text: Callable[[], str],
     *,
     sender: str | None,
+    recipient: str | None = None,
     interval: float,
     once: bool,
     max_errors: int,
@@ -94,7 +125,7 @@ def watch(
     failures = 0
     while True:
         try:
-            current = dated_entries(read_text(), sender)
+            current = dated_entries(read_text(), sender, recipient)
         except READ_ERRORS as exc:
             if baseline is None:
                 # The first read failing means a wrong doc ID, account or login,

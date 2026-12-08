@@ -128,6 +128,10 @@ def _run_watch(args: argparse.Namespace) -> int:
         raise ValueError("--interval must be a finite number of seconds, 0 or more.")
     if args.max_errors < 1:
         raise ValueError("--max-errors must be 1 or more.")
+    if args.recipient is not None and not args.recipient.strip():
+        raise ValueError("--to must not be empty.")
+    if args.sender is not None and not args.sender.strip():
+        raise ValueError("--from must not be empty.")
 
     def read_text() -> str:
         with GoogleDocsClient(account=args.account) as client:
@@ -136,7 +140,8 @@ def _run_watch(args: argparse.Namespace) -> int:
     try:
         return watch(
             read_text,
-            sender=args.sender,
+            sender=args.sender.strip() if args.sender is not None else None,
+            recipient=args.recipient.strip() if args.recipient is not None else None,
             interval=args.interval,
             once=args.once,
             max_errors=args.max_errors,
@@ -192,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     # watch
     wt = sub.add_parser(
         "watch",
-        help="Print each new dated entry ([YYYY-MM-DD HH:MM ... — sender]) added to a doc.",
+        help="Print each new dated entry ([YYYY-MM-DD HH:MM ... — sender] or [... — sender → recipient]) added to a doc.",
     )
     wt.add_argument("doc", help="Document ID or URL.")
     wt.add_argument("--tab", help="Optional tab ID or title.")
@@ -200,6 +205,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--from",
         dest="sender",
         help="Only report entries whose header names this sender, e.g. agy.",
+    )
+    wt.add_argument(
+        "--to",
+        dest="recipient",
+        help="Only report entries addressed to this recipient (after → or ->), e.g. agy.",
     )
     wt.add_argument(
         "--interval", type=float, default=60.0, help="Seconds between reads (default: 60)."

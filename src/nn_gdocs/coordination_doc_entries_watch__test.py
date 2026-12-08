@@ -61,8 +61,10 @@ def run(reads: list[str | Exception], **kwargs: object) -> tuple[int | None, str
     return code, out.getvalue()
 
 
-def first_lines(text: str, sender: str | None = None) -> list[str]:
-    return [line for _header, line in dated_entries(text, sender)]
+def first_lines(
+    text: str, sender: str | None = None, recipient: str | None = None
+) -> list[str]:
+    return [line for _header, line in dated_entries(text, sender, recipient)]
 
 
 def test_dated_entries_finds_headers_and_filters_by_sender() -> None:
@@ -229,3 +231,79 @@ def test_cli_watch_returns_130_on_ctrl_c(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(cli, "watch", interrupted)
     assert cli.run_nn_gdocs_cli(["watch", "DOC"]) == 130
+
+
+def test_addressed_headers_unicode_and_ascii_arrows_and_multiple_recipients() -> None:
+    to_agy = "[2026-12-08 09:37 PST — claude → agy] Direct to agy."
+    to_both_unicode = "[2026-12-08 09:38 PST — claude → agy, codex] For both peers."
+    to_both_ascii = "[2026-12-08 09:39 PST — codex -> agy, claude] ASCII arrow to two."
+    to_codex_only = "[2026-12-08 09:40 PST — claude -> codex] Only codex."
+    no_arrow = "[2026-12-08 09:41 PST — claude] Legacy unaddressed entry."
+    quoted_mid_line = "Per [2026-12-08 09:42 PST — claude → agy], already handled."
+
+    text = (
+        f"{BASE}\n{to_agy}\n{to_both_unicode}\n{to_both_ascii}\n"
+        f"{to_codex_only}\n{no_arrow}\n{quoted_mid_line}\n"
+    )
+
+    # --to agy matches entries addressed to agy (single or multi-recipient, → or ->),
+    # ignores unaddressed entries, entries for other recipients, and mid-line quoted headers.
+    assert first_lines(text, recipient="agy") == [to_agy, to_both_unicode, to_both_ascii]
+    assert first_lines(text, recipient="codex") == [to_both_unicode, to_codex_only]
+    assert first_lines(text, recipient="claude") == [to_both_ascii]
+    # Exact recipient match only (no substring false positives).
+    assert first_lines(text, recipient="ag") == []
+
+    # --from keeps working across both addressed and unaddressed headers.
+    assert first_lines(text, sender="claude") == [
+        CLAUDE_1,
+        to_agy,
+        to_both_unicode,
+        to_codex_only,
+        no_arrow,
+    ]
+    # Combining --from and --to applies both filters.
+    assert first_lines(text, sender="claude", recipient="agy") == [to_agy, to_both_unicode]
+    assert first_lines(text, sender="codex", recipient="agy") == [to_both_ascii]
+
+
+def test_watch_with_recipient_wakes_only_on_directly_addressed_entries() -> None:
+    unaddressed = "[2026-12-08 09:45 PST — claude] Broadcast without arrow."
+    for_codex = "[2026-12-08 09:46 PST — claude → codex] For codex only."
+    for_agy_and_codex = "[2026-12-08 09:47 PST — codex -> agy, claude] Wake agy."
+
+    step1 = BASE + unaddressed + "\n" + for_codex + "\n"
+    step2 = step1 + for_agy_and_codex + "\n"
+
+    code, out = run([BASE, step1, step2], recipient="agy", once=True)
+    assert code == 0
+    assert out.splitlines() == [for_agy_and_codex]
+
+
+def test_cli_watch_to_flag_filters_by_recipient_and_rejects_empty(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.run_nn_gdocs_cli(["watch", "DOC", "--to", "   "]) == 1
+    assert "--to must not be empty" in capsys.readouterr().err
+
+    to_agy = "[2026-12-08 09:50 PST — claude → agy] Ping agy."
+    to_codex = "[2026-12-08 09:49 PST — claude → codex] Ping codex."
+    texts = iter([BASE, BASE + to_codex + "\n", BASE + to_codex + "\n" + to_agy + "\n"])
+
+    class FakeClient:
+        def __init__(self, account: str | None = None) -> None:
+            self.account = account
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def read_doc(self, _doc: str, *, tab_id: str | None = None) -> dict[str, str]:
+            return {"text": next(texts)}
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", FakeClient)
+    code = cli.run_nn_gdocs_cli(["-a", "agy", "watch", "DOC", "--to", "agy", "--once", "--interval", "0"])
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [to_agy]
