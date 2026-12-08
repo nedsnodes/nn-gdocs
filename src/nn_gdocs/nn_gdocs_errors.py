@@ -27,6 +27,10 @@ class SoleEditorRefusedError(PermissionError):
     """A destructive full-body overwrite was refused because another account edited the doc (exit 1)."""
 
 
+class ExportTargetExistsError(FileExistsError):
+    """Export target already exists and overwrite=False was requested (exit 1)."""
+
+
 if __name__ == "__main__":
     sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
     sys.exit(2)

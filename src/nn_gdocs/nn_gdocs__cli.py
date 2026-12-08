@@ -30,6 +30,7 @@ from nn_gdocs.coordination_doc_entry_post import (
 from nn_gdocs.google_docs_client import GoogleDocsClient
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
+    ExportTargetExistsError,
     RevisionConflictError,
     SoleEditorRefusedError,
     TargetNotFoundError,
@@ -749,7 +750,7 @@ def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "conflict", "reasons": [msg]}, compact=compact)
         return 1
-    except (SoleEditorRefusedError, FileExistsError) as exc:
+    except (SoleEditorRefusedError, ExportTargetExistsError) as exc:
         msg = _one_line(exc)
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "refused", "reasons": [msg]}, compact=compact)

@@ -12,9 +12,10 @@ import pytest
 
 from nn_gdocs import nn_gdocs__cli as cli
 from nn_gdocs import nn_gdocs_mcp_server as mcp_server
-from nn_gdocs.google_docs_client import WriteResult
+from nn_gdocs.google_docs_client import GoogleDocsClient, WriteResult
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
+    ExportTargetExistsError,
     RevisionConflictError,
     SoleEditorRefusedError,
     TargetNotFoundError,
@@ -194,7 +195,8 @@ def test_list_folder_cli_and_mcp_return_dict_with_output_state_and_files(
         (ApiNotFoundError("HTTP 404 NOT_FOUND"), 1, "not_found"),
         (RevisionConflictError("Revision mismatch on DOC_1"), 1, "conflict"),
         (SoleEditorRefusedError("Edited by another account"), 1, "refused"),
-        (FileExistsError("Export target exists"), 1, "refused"),
+        (ExportTargetExistsError("Export target exists"), 1, "refused"),
+        (FileExistsError("Cannot mkdir parent: file exists"), 2, "error"),
         (RuntimeError("HTTP 503 UNAVAILABLE"), 2, "error"),
         (KeyError("unexpected internal bug"), 2, "error"),
     ],
@@ -266,3 +268,68 @@ def test_inner_modules_refuse_direct_execution_with_exit_2(module: str) -> None:
     assert done.returncode == 2
     assert done.stdout == ""
     assert done.stderr.startswith("nn-gdocs: Run the CLI instead:")
+
+
+def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+
+    def make_404_client(account: str | None = None) -> GoogleDocsClient:
+        transport = httpx.MockTransport(
+            lambda _req: httpx.Response(404, json={"error": {"status": "NOT_FOUND", "message": "not found"}})
+        )
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
+
+    # 1. Direct client checks on both _request (read_doc) and _request_text (export_markdown).
+    with make_404_client("agy") as client:
+        with pytest.raises(ApiNotFoundError, match=r"wrong -a / --account"):
+            client.read_doc("DOC_MISSING")
+        with pytest.raises(ApiNotFoundError, match=r"wrong -a / --account"):
+            client.export_markdown("DOC_MISSING")
+
+    # 2. Through CLI: exit 1, output_state="not_found", wrong -a hint in reasons + stderr.
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_404_client)
+    rc_read = cli.run_nn_gdocs_cli(["-a", "agy", "read", "DOC_MISSING"])
+    assert rc_read == 1
+    cap_read = capsys.readouterr()
+    out_read = json.loads(cap_read.out)
+    assert out_read["output_state"] == "not_found"
+    assert "wrong -a / --account" in out_read["reasons"][0]
+    assert cap_read.err.startswith("nn-gdocs: ")
+
+    rc_exp = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MISSING"])
+    assert rc_exp == 1
+    out_exp = json.loads(capsys.readouterr().out)
+    assert out_exp["output_state"] == "not_found"
+    assert "wrong -a / --account" in out_exp["reasons"][0]
+
+
+def test_export_parent_path_is_existing_file_exits_2_not_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+
+    def make_export_client(account: str | None = None) -> GoogleDocsClient:
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, text="# Title\n"))
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_export_client)
+    blocker = tmp_path / "a"
+    blocker.write_text("i am a file, not a dir", encoding="utf-8")
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_1", "-o", str(blocker / "b.md")])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["output_state"] == "error"

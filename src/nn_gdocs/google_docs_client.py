@@ -30,6 +30,7 @@ from nn_gdocs.doc_text_index import (
 )
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
+    ExportTargetExistsError,
     RevisionConflictError,
     SoleEditorRefusedError,
 )
@@ -1348,7 +1349,7 @@ def _write_contained_file(
                 try:
                     os.link(tmp_name, filename, src_dir_fd=current_fd, dst_dir_fd=current_fd)
                 except FileExistsError as exc:
-                    raise FileExistsError(
+                    raise ExportTargetExistsError(
                         f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
                         "Pass overwrite=True to replace it."
                     ) from exc
@@ -1360,7 +1361,7 @@ def _write_contained_file(
                     try:
                         direct_fd = os.open(filename, tmp_flags, 0o600, dir_fd=current_fd)
                     except FileExistsError as exists_exc:
-                        raise FileExistsError(
+                        raise ExportTargetExistsError(
                             f"Refusing to overwrite existing file at {root.joinpath(*rel_parts)}. "
                             "Pass overwrite=True to replace it."
                         ) from exists_exc
@@ -1434,7 +1435,10 @@ class GoogleDocsClient:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
         if resp.status_code == 404:
-            raise ApiNotFoundError(_safe_api_error_message(operation, resp))
+            raise ApiNotFoundError(
+                f"{_safe_api_error_message(operation, resp)} "
+                "(Note: Google also returns 404 when the signed-in account has no access, e.g. wrong -a / --account.)"
+            )
         if resp.status_code >= 400:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.json() if resp.content else {}
@@ -1443,7 +1447,10 @@ class GoogleDocsClient:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
         if resp.status_code == 404:
-            raise ApiNotFoundError(_safe_api_error_message(operation, resp))
+            raise ApiNotFoundError(
+                f"{_safe_api_error_message(operation, resp)} "
+                "(Note: Google also returns 404 when the signed-in account has no access, e.g. wrong -a / --account.)"
+            )
         if resp.status_code >= 400:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.text
@@ -1501,7 +1508,12 @@ class GoogleDocsClient:
                     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
                     if hasattr(os, "O_NOFOLLOW"):
                         flags |= os.O_NOFOLLOW
-                    fd = os.open(dest, flags, 0o600)
+                    try:
+                        fd = os.open(dest, flags, 0o600)
+                    except FileExistsError as exc:
+                        raise ExportTargetExistsError(
+                            f"Refusing to overwrite existing file at {dest}. Pass overwrite=True to replace it."
+                        ) from exc
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
                         fh.flush()
