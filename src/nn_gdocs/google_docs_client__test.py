@@ -1223,10 +1223,16 @@ def test_build_replace_all_requests_handles_headings_fences_links_and_empty_body
         build_replace_all_requests("   \n\n ", body_end=10)
 
 
-def test_client_replace_all_enforces_expected_revision_id_and_submits_batch_update() -> None:
+def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revision() -> None:
     sent_payloads: list[dict[str, Any]] = []
+    rev_editors = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
 
     def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and "userinfo" in url:
+            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Lerner"})
+        if request.method == "GET" and "/revisions" in url:
+            return httpx.Response(200, json={"revisions": rev_editors})
         if request.method == "GET":
             return httpx.Response(
                 200,
@@ -1236,12 +1242,20 @@ def test_client_replace_all_enforces_expected_revision_id_and_submits_batch_upda
                     "tabs": [
                         {
                             "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
-                            "documentTab": {"body": {"content": [{"startIndex": 1, "endIndex": 25}]}},
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        {"startIndex": 1, "endIndex": 15, "paragraph": {"elements": [{"textRun": {"content": "Header block\n"}}]}},
+                                        {"startIndex": 15, "endIndex": 17, "paragraph": {"elements": [{"horizontalRule": {}}, {"textRun": {"content": "\n"}}]}},
+                                        {"startIndex": 17, "endIndex": 40, "paragraph": {"elements": [{"textRun": {"content": "Old body text below HR\n"}}]}},
+                                    ]
+                                }
+                            },
                         }
                     ],
                 },
             )
-        if request.method == "POST" and ":batchUpdate" in str(request.url):
+        if request.method == "POST" and ":batchUpdate" in url:
             body = json.loads(request.content.decode("utf-8"))
             sent_payloads.append(body)
             return httpx.Response(
@@ -1251,13 +1265,34 @@ def test_client_replace_all_enforces_expected_revision_id_and_submits_batch_upda
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     client = _make_mock_client(handler)
+
+    # 1. Fail closed when another account edited any revision
+    rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "Ned Lerner", "emailAddress": "ned@example.com"}})
+    with pytest.raises(PermissionError, match="Ned Lerner <ned@example.com>"):
+        client.replace_all("DOC12345678901234567", text="Wipe attempt")
+    assert sent_payloads == []
+
+    # 2. Fail closed when lastModifyingUser is missing
+    rev_editors[:] = [{"id": "1"}]
+    with pytest.raises(PermissionError, match="unknown editor"):
+        client.replace_all("DOC12345678901234567", text="Wipe attempt")
+    assert sent_payloads == []
+
+    # 3. Restore sole-editor history -> revision mismatch still rejected cleanly
+    rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
     with pytest.raises(ValueError, match="Revision mismatch"):
         client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
     assert sent_payloads == []
 
+    # 4. Valid call preserves everything up to and including the first horizontalRule (start=17, end=39)
     res = client.replace_all("DOC12345678901234567", text="## New\nBody", expected_revision_id="rev-current")
     assert res.revision_id == "rev-next"
     assert res.write_mode == "EDIT"
     assert len(sent_payloads) == 1
     assert sent_payloads[0]["writeControl"] == {"writeMode": "EDIT", "requiredRevisionId": "rev-current"}
-    assert sent_payloads[0]["requests"][0]["deleteContentRange"]["range"]["endIndex"] == 24
+    assert sent_payloads[0]["requests"][0]["deleteContentRange"]["range"] == {
+        "startIndex": 17,
+        "endIndex": 39,
+        "tabId": "t.0",
+    }
+    assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}

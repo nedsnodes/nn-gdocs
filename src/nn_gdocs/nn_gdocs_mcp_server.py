@@ -241,7 +241,7 @@ def gdocs_replace_all(
     expected_revision_id: str | None = None,
     tab_id: str | None = None,
 ) -> dict[str, Any]:
-    """Replace an entire doc/tab body in one live edit (Markdown headings + inline links). For agent working docs like NN Agent State; never use on #live or #aspirational docs."""
+    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan). Fails closed if any Drive revision was edited by another account."""
     with _client() as client:
         return client.replace_all(
             doc_id_or_url,
