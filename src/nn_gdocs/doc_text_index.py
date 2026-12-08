@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -677,6 +678,7 @@ _HEADING_PREFIX_MAP = {
     "HEADING_6": "###### ",
 }
 _MD_ESCAPE_RE = re.compile(r"([\\`*_[\]<>~|])")
+_HTML_ENTITY_RE = re.compile(r"&(?=[A-Za-z][A-Za-z0-9]{1,31};|#\d{1,7};|#[xX][0-9A-Fa-f]{1,6};)")
 _LINE_START_PUNCT_RE = re.compile(r"^([ \t]*)([#\-+])(?=\s|#|-|$)")
 _LINE_START_ORDERED_RE = re.compile(r"^([ \t]*)(\d+)([.)])(?=\s|$)")
 _MONOSPACE_FONTS = frozenset(
@@ -725,7 +727,12 @@ def _is_monospace_font(font_family: str | None) -> bool:
 
 
 def _escape_markdown_text(text: str) -> str:
-    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+    escaped = _MD_ESCAPE_RE.sub(r"\\\1", text)
+    return _HTML_ENTITY_RE.sub(r"\\&", escaped)
+
+
+def _is_md_punct(ch: str) -> bool:
+    return bool(ch) and unicodedata.category(ch)[0] in ("P", "S")
 
 
 def _escape_line_start(line: str) -> str:
@@ -755,10 +762,13 @@ def _render_styled_text(
     is_italic: bool,
     line_break: str,
     in_table: bool,
+    prev_char: str = "",
+    next_char: str = "",
 ) -> str:
     pieces = text.split("\x0b")
     rendered_pieces: list[str] = []
-    for piece in pieces:
+    last_idx = len(pieces) - 1
+    for p_idx, piece in enumerate(pieces):
         lead_len = len(piece) - len(piece.lstrip(" \t\n"))
         trail_len = len(piece) - len(piece.rstrip(" \t\n"))
         core = piece[lead_len : len(piece) - trail_len if trail_len else len(piece)]
@@ -768,14 +778,54 @@ def _render_styled_text(
             rendered_pieces.append(piece)
             continue
         formatted = _format_code_span(core, in_table=in_table) if is_code else _escape_markdown_text(core)
-        if is_bold and is_italic:
-            formatted = f"***{formatted}***"
-        elif is_bold:
-            formatted = f"**{formatted}**"
-        elif is_italic:
-            formatted = f"*{formatted}*"
+        if is_bold or is_italic:
+            left_adj = lead[-1] if lead else (prev_char if p_idx == 0 else "")
+            right_adj = trail[0] if trail else (next_char if p_idx == last_idx else "")
+            # CommonMark cannot open/close * emphasis when punctuation inside meets an alphanumeric char outside.
+            left_blocks = bool(left_adj) and not left_adj.isspace() and not _is_md_punct(left_adj) and _is_md_punct(core[0])
+            right_blocks = bool(right_adj) and not right_adj.isspace() and not _is_md_punct(right_adj) and _is_md_punct(core[-1])
+            if left_blocks or right_blocks:
+                if is_bold and is_italic:
+                    formatted = f"<strong><em>{formatted}</em></strong>"
+                elif is_bold:
+                    formatted = f"<strong>{formatted}</strong>"
+                else:
+                    formatted = f"<em>{formatted}</em>"
+            elif is_bold and is_italic:
+                formatted = f"***{formatted}***"
+            elif is_bold:
+                formatted = f"**{formatted}**"
+            else:
+                formatted = f"*{formatted}*"
         rendered_pieces.append(f"{lead}{formatted}{trail}")
     return line_break.join(rendered_pieces)
+
+
+def _render_styled_runs(
+    runs: list[tuple[str, bool, bool, bool]],
+    *,
+    line_break: str,
+    in_table: bool,
+) -> list[str]:
+    merged = _merge_styled_runs(runs)
+    rendered: list[str] = []
+    count = len(merged)
+    for idx, (txt, is_code, is_bold, is_italic) in enumerate(merged):
+        prev_char = merged[idx - 1][0][-1] if idx > 0 and merged[idx - 1][0] else ""
+        next_char = merged[idx + 1][0][0] if idx + 1 < count and merged[idx + 1][0] else ""
+        rendered.append(
+            _render_styled_text(
+                txt,
+                is_code=is_code,
+                is_bold=is_bold,
+                is_italic=is_italic,
+                line_break=line_break,
+                in_table=in_table,
+                prev_char=prev_char,
+                next_char=next_char,
+            )
+        )
+    return rendered
 
 
 def _merge_styled_runs(runs: list[tuple[str, bool, bool, bool]]) -> list[tuple[str, bool, bool, bool]]:
@@ -907,34 +957,14 @@ def _render_accepted_paragraph_runs(
     parts: list[str] = []
     for link_url, raw_runs in groups:
         if not link_url:
-            for txt, is_code, is_bold, is_italic in _merge_styled_runs(raw_runs):
-                parts.append(
-                    _render_styled_text(
-                        txt,
-                        is_code=is_code,
-                        is_bold=is_bold,
-                        is_italic=is_italic,
-                        line_break=line_break,
-                        in_table=in_table,
-                    )
-                )
+            parts.extend(_render_styled_runs(raw_runs, line_break=line_break, in_table=in_table))
             continue
 
         lead, core_runs, trail = _split_runs_whitespace(raw_runs)
         if not core_runs:
             parts.append(f"{lead}{trail}".replace("\x0b", line_break))
             continue
-        label_parts = [
-            _render_styled_text(
-                txt,
-                is_code=is_code,
-                is_bold=is_bold,
-                is_italic=is_italic,
-                line_break=line_break,
-                in_table=in_table,
-            )
-            for txt, is_code, is_bold, is_italic in _merge_styled_runs(core_runs)
-        ]
+        label_parts = _render_styled_runs(core_runs, line_break=line_break, in_table=in_table)
         encoded_url = _encode_markdown_url(link_url)
         parts.append(f"{lead.replace(chr(0x0B), line_break)}[{''.join(label_parts)}]({encoded_url}){trail.replace(chr(0x0B), line_break)}")
 
@@ -1078,7 +1108,12 @@ def collect_tab_suggestion_ids(
     tab_id: str | None = None,
     tab_id_only: bool = False,
 ) -> list[str]:
-    """Return sorted unique suggestion IDs present in the selected tab of a ``SUGGESTIONS_INLINE`` doc."""
+    """Return sorted unique suggestion IDs present in rendered structures of the selected tab.
+
+    Walks only ``body``, ``lists``, and ``inlineObjects`` (skipping unrendered ``footnotes``,
+    ``headers``, and ``footers``) and accepts list fields (``suggestedInsertionIds``), dict maps
+    (``suggestedTextStyleChanges``), and singular string IDs (``suggestedInsertionId``).
+    """
     doc_tab, _ = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     found: set[str] = set()
 
@@ -1086,7 +1121,9 @@ def collect_tab_suggestion_ids(
         if isinstance(node, dict):
             for key, value in node.items():
                 if key.startswith("suggested"):
-                    if isinstance(value, list):
+                    if isinstance(value, str) and value:
+                        found.add(value)
+                    elif isinstance(value, list):
                         for item in value:
                             if isinstance(item, str) and item:
                                 found.add(item)
@@ -1099,7 +1136,9 @@ def collect_tab_suggestion_ids(
             for item in node:
                 _walk(item)
 
-    _walk(doc_tab)
+    for rendered_key in ("body", "lists", "inlineObjects"):
+        if rendered_key in doc_tab:
+            _walk(doc_tab[rendered_key])
     return sorted(found)
 
 

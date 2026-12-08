@@ -1245,3 +1245,63 @@ def test_render_accepted_markdown_nested_list_indentation_counter_reset_and_rich
         "| --- | --- |\n"
         "| Line1<br>Line2 | Intro `a\\|b`<br>- Bullet one<br>1. Num one |\n"
     )
+
+
+def test_render_accepted_markdown_entities_intraword_punct_and_scoped_suggestion_ids() -> None:
+    from nn_gdocs.doc_text_index import collect_tab_suggestion_ids, render_accepted_markdown
+
+    doc = {
+        "documentId": "DOC_D",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "body": {
+                        "content": [
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Literal &lt; &#60; &#x3C; and A & B\n"}},
+                                    ]
+                                }
+                            },
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "foo.", "textStyle": {"bold": True}}},
+                                        {"textRun": {"content": "bar and "}},
+                                        {"textRun": {"content": "foo"}},
+                                        {"textRun": {"content": ".bar", "textStyle": {"italic": True}}},
+                                        {"textRun": {"content": " and "}},
+                                        {"textRun": {"content": "ok.", "textStyle": {"bold": True}}},
+                                        {"textRun": {"content": " normal\n"}},
+                                    ]
+                                }
+                            },
+                        ]
+                    },
+                    "lists": {
+                        "kix.list1": {"suggestedInsertionId": "suggest.list_singular"},
+                    },
+                    "inlineObjects": {
+                        "kix.img1": {"suggestedDeletionId": "suggest.img_singular"},
+                    },
+                    "footnotes": {
+                        "kix.fn1": {
+                            "content": [{"paragraph": {"elements": [{"textRun": {"content": "fn", "suggestedInsertionIds": ["suggest.in_footnote"]}}]}}]
+                        },
+                    },
+                    "headers": {
+                        "kix.hd1": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "hd", "suggestedInsertionIds": ["suggest.in_header"]}}]}}]},
+                    },
+                    "footers": {
+                        "kix.ft1": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "ft", "suggestedInsertionIds": ["suggest.in_footer"]}}]}}]},
+                    },
+                },
+            }
+        ],
+    }
+
+    md = render_accepted_markdown(doc).markdown
+    assert md == ("Literal \\&lt; \\&#60; \\&#x3C; and A & B\n\n<strong>foo.</strong>bar and foo<em>.bar</em> and **ok.** normal\n")
+    assert collect_tab_suggestion_ids(doc) == ["suggest.img_singular", "suggest.list_singular"]
