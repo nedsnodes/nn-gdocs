@@ -62,9 +62,12 @@ def dated_entries(
     - When ``sender`` is given, keep only entries whose header names that sender
       (whether or not the header also lists recipients after ``→`` / ``->``).
     - When ``recipient`` is given, keep only entries whose header addresses that
-      recipient after ``→`` / ``->``. Headers without an arrow have no recipients and
-      are excluded when ``recipient`` is set.
+      recipient after ``→`` / ``->`` (matched case-insensitively), and skip entries
+      whose sender is the recipient itself so an agent never wakes on its own message.
+      Headers without an arrow have no recipients and are excluded when ``recipient``
+      is set.
     """
+    target_recipient = recipient.strip().lower() if recipient is not None else None
     entries: list[tuple[str, str]] = []
     for line in text.splitlines():
         stripped = line.strip()
@@ -74,8 +77,11 @@ def dated_entries(
         entry_sender, entry_recipients = _parse_participants(match.group("participants"))
         if sender is not None and entry_sender != sender:
             continue
-        if recipient is not None and recipient not in entry_recipients:
-            continue
+        if target_recipient is not None:
+            if entry_sender.lower() == target_recipient:
+                continue
+            if target_recipient not in {r.lower() for r in entry_recipients}:
+                continue
         entries.append((match.group("header"), stripped))
     return entries
 

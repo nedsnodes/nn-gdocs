@@ -267,6 +267,17 @@ def test_addressed_headers_unicode_and_ascii_arrows_and_multiple_recipients() ->
     assert first_lines(text, sender="codex", recipient="agy") == [to_both_ascii]
 
 
+def test_recipient_matching_is_case_insensitive_and_ignores_self_sent_entries() -> None:
+    mixed_case = "[2026-12-08 09:51 PST — claude → Codex, AGY] Case-insensitive match."
+    self_sent = "[2026-12-08 09:52 PST — agy → agy, claude] Self-addressed should not wake agy."
+    self_sent_mixed = "[2026-12-08 09:53 PST — Codex -> codex, agy] Mixed-case self-send."
+    text = f"{BASE}\n{mixed_case}\n{self_sent}\n{self_sent_mixed}\n"
+
+    assert first_lines(text, recipient="codex") == [mixed_case]
+    assert first_lines(text, recipient="agy") == [mixed_case, self_sent_mixed]
+    assert first_lines(text, recipient="claude") == [self_sent]
+
+
 def test_watch_with_recipient_wakes_only_on_directly_addressed_entries() -> None:
     unaddressed = "[2026-12-08 09:45 PST — claude] Broadcast without arrow."
     for_codex = "[2026-12-08 09:46 PST — claude → codex] For codex only."
