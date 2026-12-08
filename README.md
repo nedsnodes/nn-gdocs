@@ -208,6 +208,10 @@ printf "Multi-line body.\nLine 2.\n" | nn-gdocs -a claude entry-post <DOC_ID> --
 
 # Legacy sender filter (matches all entries from claude, with or without recipients):
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
+
+# Real-time human-edit monitor (one JSON line per settled answer, comment, reply, suggestion, or text edit;
+# silent when quiet; ignores configured local agent accounts by default):
+nn-gdocs -a claude watch-human-edits <DOC_ID> --ignore-accounts agy,claude,codex --interval 10 --quiet-seconds 60 --settle-seconds 180
 ```
 
 Each read uses a fresh client, so the one-hour OAuth access token refreshes during long watches. If the first read fails (wrong doc ID, account or login), `watch` prints an error line and exits 1 at once; after that, it exits 1 with an error line once `--max-errors` reads in a row fail (default 5), so a dead watcher never looks like a quiet doc. Error lines go to stdout so watch-line harnesses see them.

@@ -27,7 +27,8 @@ from nn_gdocs.coordination_doc_entry_post import (
     post_entry,
     validate_sender,
 )
-from nn_gdocs.google_docs_client import GoogleDocsClient
+from nn_gdocs.google_docs_client import GoogleDocsClient, extract_doc_and_tab
+from nn_gdocs.human_edits_watch import resolve_ignored_accounts, watch_human_edits
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
@@ -196,6 +197,65 @@ def _run_watch(args: argparse.Namespace) -> int:
         return 130
 
 
+def _run_watch_human_edits(args: argparse.Namespace) -> int:
+    """Run ``watch-human-edits`` with fresh clients per probe/read so OAuth tokens auto-refresh."""
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise ValueError("--interval must be a finite number of seconds > 0.")
+    if not math.isfinite(args.quiet_seconds) or args.quiet_seconds < 0:
+        raise ValueError("--quiet-seconds must be a finite number of seconds >= 0.")
+    if not math.isfinite(args.settle_seconds) or args.settle_seconds < 0:
+        raise ValueError("--settle-seconds must be a finite number of seconds >= 0.")
+    if args.max_errors < 1:
+        raise ValueError("--max-errors must be 1 or more.")
+    if args.tab is not None and not args.tab.strip():
+        raise ValueError("--tab must not be empty.")
+
+    doc_id, url_tab = extract_doc_and_tab(args.doc)
+    effective_tab = args.tab.strip() if args.tab is not None else url_tab
+    tab_id_only = args.tab is None and url_tab is not None
+
+    def _resolve_identity(acct: str) -> dict[str, Any]:
+        with GoogleDocsClient(account=acct) as c:
+            return c.drive_user_identity()
+
+    ignored = resolve_ignored_accounts(
+        args.ignore_accounts,
+        config_path=args.ignore_accounts_file,
+        resolve_identity=_resolve_identity,
+    )
+
+    def _probe_version() -> dict[str, Any]:
+        with GoogleDocsClient(account=args.account) as c:
+            return c.probe_file_version(doc_id)
+
+    def _list_comments(since: str | None) -> list[dict[str, Any]]:
+        with GoogleDocsClient(account=args.account) as c:
+            return c.list_comments_since(doc_id, start_modified_time=since)
+
+    def _read_raw_doc() -> dict[str, Any]:
+        with GoogleDocsClient(account=args.account) as c:
+            return c.get_raw_doc(doc_id, include_comments=True, suggestions_view_mode="SUGGESTIONS_INLINE")
+
+    try:
+        return watch_human_edits(
+            probe_version=_probe_version,
+            list_comments=_list_comments,
+            read_raw_doc=_read_raw_doc,
+            ignored_accounts=ignored,
+            interval=args.interval,
+            quiet_seconds=args.quiet_seconds,
+            settle_seconds=args.settle_seconds,
+            max_errors=args.max_errors,
+            once=args.once,
+            include_unsettled=args.include_unsettled,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            out=sys.stdout,
+        )
+    except KeyboardInterrupt:
+        return 130
+
+
 def _run_entry_post(args: argparse.Namespace) -> int:
     """Append a dated addressed coordination entry and print one JSON line."""
     recipients = normalize_recipients(args.recipients)
@@ -326,6 +386,59 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=5,
         help="Exit 1 after this many failed reads in a row (default: 5).",
+    )
+
+    # watch-human-edits
+    wh = sub.add_parser(
+        "watch-human-edits",
+        help="Monitor a Google Doc for human answers, comments, replies, suggestions, and prose edits (one JSON line per event).",
+        description=(
+            "Poll lightweight Drive version metadata + comments delta without spending model tokens, "
+            "print nothing when quiet, and emit one JSON line per settled human event "
+            "(kind: answer, comment, reply, suggestion, or text). "
+            "Exit 0 after emitting with --once, 1 after read failure(s), 2 on invalid arguments, 130 on Ctrl-C."
+        ),
+    )
+    wh.add_argument("doc", help="Document ID or URL.")
+    wh.add_argument("--tab", help="Optional tab ID or title.")
+    wh.add_argument(
+        "--ignore-accounts",
+        action="append",
+        help=(
+            "Comma-separated or repeated agent accounts to ignore (local nn-gdocs account names, "
+            "emails, display names, or users/<id>). Defaults to ~/.config/nedsnodes/watch-human-edits.json "
+            "if present, else all locally configured nn-gdocs accounts."
+        ),
+    )
+    wh.add_argument(
+        "--ignore-accounts-file",
+        type=Path,
+        help="Optional JSON config file listing ignore_accounts / ignore_emails / ignore_display_names.",
+    )
+    wh.add_argument("--interval", type=float, default=10.0, help="Seconds between lightweight probes (default: 10).")
+    wh.add_argument(
+        "--quiet-seconds",
+        type=float,
+        default=60.0,
+        help="Seconds of quiet after a human version bump before reading SUGGESTIONS_INLINE and diffing (default: 60).",
+    )
+    wh.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=180.0,
+        help="Seconds of doc-wide quiet after which an Answer: line without a later answer below it settles (default: 180).",
+    )
+    wh.add_argument(
+        "--max-errors",
+        type=int,
+        default=10,
+        help="Exit 1 with a JSON error line after this many consecutive probe/read failures (default: 10).",
+    )
+    wh.add_argument("--once", action="store_true", help="Exit 0 after the first poll tick that emits event(s).")
+    wh.add_argument(
+        "--include-unsettled",
+        action="store_true",
+        help="Also emit Answer: edits with settled=false before they settle (default: emit only once settled).",
     )
 
     # entry-post
@@ -640,6 +753,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "watch":
         return _run_watch(args)
+    if args.command == "watch-human-edits":
+        return _run_watch_human_edits(args)
     if args.command == "entry-post":
         return _run_entry_post(args)
 

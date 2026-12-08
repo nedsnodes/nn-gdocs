@@ -79,6 +79,16 @@ def gdocs_read(
 
 
 @mcp.tool()
+def gdocs_doc_probe(
+    doc_id_or_url: str,
+    since_modified_time: str | None = None,
+) -> dict[str, Any]:
+    """Lightweight Drive probe returning version, modified_time, last_modifying_user, and comments modified since ``since_modified_time``."""
+    with _client() as client:
+        return client.probe_doc_changes(doc_id_or_url, since_modified_time=since_modified_time)
+
+
+@mcp.tool()
 def gdocs_export_md(
     doc_id_or_url: str,
     output_path: str | None = None,
