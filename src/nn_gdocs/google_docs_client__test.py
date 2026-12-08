@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import pytest
@@ -28,6 +28,7 @@ from nn_gdocs.google_docs_client import (
     extract_doc_id,
     extract_folder_id,
     parse_inline_links,
+    unescape_google_markdown,
 )
 
 
@@ -454,6 +455,104 @@ def test_export_markdown_cli_and_mcp_containment_boundary(
             client.export_markdown("doc_abc", output_path=cli_dest, overwrite=True)
     assert replace_called is True
     assert cli_dest.read_text(encoding="utf-8") == "original bytes"
+
+
+def test_unescape_google_markdown_strips_safe_prose_escapes_and_preserves_rendering() -> None:
+    raw = (
+        r"Status: \#placeholder · run \~/.local/share/nn-gdocs-venv/bin/nn-gdocs \--account claude "
+        r"watch 1\_abc\_def \--to nn-leader \--interval 60\." + "\n"
+        r"Header: \[YYYY-MM-DD HH:MM PST — nn-leader → agy\] and pull\_request\_merge." + "\n"
+        r"Keep HTML \<agent\>, emphasis \*bold\*, newline \n, backslash \\-, and `code \_ stays`." + "\n"
+        r"Escaped backtick \` then \--still-unescaped." + "\n"
+        r"\# Not a heading" + "\n"
+        r"\- Not a bullet" + "\n"
+        r"1\. Not an ordered list" + "\n"
+        "| col1 | a \\| b \\--flag |\n"
+        "````markdown\n"
+        "```\n"
+        r"echo '\--still-inside-4-tick-fence' \#stay" + "\n"
+        "```\n"
+        "````\n"
+    )
+    cleaned = unescape_google_markdown(raw)
+    assert cleaned == (
+        "Status: #placeholder · run ~/.local/share/nn-gdocs-venv/bin/nn-gdocs --account claude "
+        "watch 1_abc_def --to nn-leader --interval 60.\n"
+        "Header: [YYYY-MM-DD HH:MM PST — nn-leader → agy] and pull_request_merge.\n"
+        r"Keep HTML \<agent\>, emphasis \*bold\*, newline \n, backslash \-, and `code \_ stays`." + "\n"
+        r"Escaped backtick \` then --still-unescaped." + "\n"
+        r"\# Not a heading" + "\n"
+        r"\- Not a bullet" + "\n"
+        r"1\. Not an ordered list" + "\n"
+        "| col1 | a \\| b --flag |\n"
+        "````markdown\n"
+        "```\n"
+        r"echo '\--still-inside-4-tick-fence' \#stay" + "\n"
+        "```\n"
+        "````\n"
+    )
+
+
+def test_export_markdown_unescape_option(tmp_path: Path) -> None:
+    raw = r"Run \~/.local/bin/nn-gdocs \--to nn-leader 1\_abc." + "\n"
+    expected = "Run ~/.local/bin/nn-gdocs --to nn-leader 1_abc.\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/drive/v3/files/doc_esc/export"
+        return httpx.Response(200, text=raw)
+
+    client = _make_mock_client(handler)
+    assert client.export_markdown("doc_esc")["markdown"] == raw
+    res_inline = client.export_markdown("doc_esc", unescape=True)
+    assert res_inline["markdown"] == expected
+    assert res_inline["bytes"] == len(expected.encode())
+    dest = tmp_path / "inst.md"
+    res_file = client.export_markdown("doc_esc", output_path=dest, unescape=True)
+    assert res_file["output_path"] == str(dest)
+    assert dest.read_text(encoding="utf-8") == expected
+
+
+def test_cli_and_mcp_export_wire_unescape_flag(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nn_gdocs import nn_gdocs__cli as cli
+
+    class _FakeExportClient:
+        def __init__(self, account: str | None = None) -> None:
+            self.account = account
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def export_markdown(
+            self,
+            doc: str,
+            *,
+            output_path: Path | str | None = None,
+            allowed_dir: str | None = None,
+            overwrite: bool = True,
+            unescape: bool = False,
+        ) -> dict[str, Any]:
+            return {
+                "doc": doc,
+                "output_path": str(output_path) if output_path else None,
+                "unescape": unescape,
+            }
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", _FakeExportClient)
+    monkeypatch.setattr(mcp_server, "_client", lambda: _FakeExportClient())
+
+    assert cli.run_nn_gdocs_cli(["export", "doc_esc", "--unescape"]) == 0
+    assert json.loads(capsys.readouterr().out)["unescape"] is True
+
+    assert cli.run_nn_gdocs_cli(["export", "doc_esc"]) == 0
+    assert json.loads(capsys.readouterr().out)["unescape"] is False
+
+    assert mcp_server.gdocs_export_md("doc_esc", unescape=True)["unescape"] is True
+    assert mcp_server.gdocs_export_md("doc_esc")["unescape"] is False
 
 
 def test_drive_error_reasons_are_surfaced_without_raw_message_leak() -> None:

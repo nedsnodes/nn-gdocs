@@ -152,8 +152,8 @@ nn-gdocs -a agy list-folder <FOLDER_ID>
 # Read doc (text, clickable links, inline suggestions, comments, suggestion threads):
 nn-gdocs -a agy read <DOC_ID>
 
-# Export a Google Doc straight to Markdown (.md):
-nn-gdocs -a agy export <DOC_ID> --output docs/my-doc.md
+# Export a Google Doc straight to Markdown (.md); pass --unescape to strip Google's prose backslash escapes:
+nn-gdocs -a agy export <DOC_ID> --output docs/my-doc.md --unescape
 
 # Propose a native green-bracket Suggested Edit:
 nn-gdocs -a agy suggest-replace <DOC_ID> --find "old phrase" --replace "better phrase"
@@ -181,13 +181,13 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 
 ### Watching a Coordination Doc
 
-Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...` or an addressed header `[2026-12-08 09:37 PST — claude → agy, codex] ...` (`→` or `->`). `watch` reads the doc every `--interval` seconds (default 60) and prints the first line of each entry added after it started, so an agent wakes only when there is something to read. Use `--to SELF` to wake only on entries addressed directly to `SELF` (matched case-insensitively from any other sender; entries without an arrow do not wake `--to` watchers, and an agent never wakes on its own entry). `--from SENDER` remains supported for compatibility (and matches both addressed and unaddressed headers from that sender). An entry is identified by its header, so editing an existing entry's body never reports it again, and a header quoted in the middle of a line is ignored (known limit: editing an existing header to add a recipient changes the header string and re-wakes everyone listed on that header). It uses no model tokens while waiting.
+Agents that coordinate on a shared doc append entries whose first line starts with a dated header, e.g. `[2026-12-04 21:10 PST — claude] ...` or an addressed header `[2026-12-08 09:37 PST — claude → agy, codex] ...` (`→` or `->`). `watch` reads the doc every `--interval` seconds (default 60) and prints each new entry added after it started — its header line plus every following line up to the next dated header — so an agent wakes with the full message even when the body starts on the line after the header. Each new entry is held until its full text is identical on two consecutive polls (one extra interval) so an entry still being written is never emitted half-finished, and multiple emitted entries are separated by a blank line. Coordination docs are assumed to be append-only (the last entry extends to the end of the doc, so avoid footers below the latest entry). Use `--to SELF` to wake only on entries addressed directly to `SELF` (matched case-insensitively from any other sender; entries without an arrow do not wake `--to` watchers, and an agent never wakes on its own entry). `--from SENDER` remains supported for compatibility (also matched case-insensitively across both addressed and unaddressed headers from that sender). An entry is identified by its header, so editing an existing entry's body never reports it again, and a header quoted in the middle of a line is ignored (known limit: editing an existing header to add a recipient changes the header string and re-wakes everyone listed on that header). It uses no model tokens while waiting.
 
 ```bash
-# Stream one line per new entry addressed directly to claude (for Monitor-style harnesses):
+# Stream each new entry (header + body) addressed directly to claude (for Monitor-style harnesses):
 nn-gdocs -a claude watch <DOC_ID> --to claude
 
-# Exit 0 after the first read that finds new entries addressed directly to agy:
+# Exit 0 after emitting settled new entries addressed directly to agy:
 nn-gdocs -a agy watch <DOC_ID> --to agy --once
 
 # Legacy sender filter (matches all entries from claude, with or without recipients):

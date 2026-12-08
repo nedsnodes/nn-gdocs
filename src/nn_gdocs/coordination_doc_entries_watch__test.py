@@ -61,23 +61,23 @@ def run(reads: list[str | Exception], **kwargs: object) -> tuple[int | None, str
     return code, out.getvalue()
 
 
-def first_lines(
+def entry_texts(
     text: str, sender: str | None = None, recipient: str | None = None
 ) -> list[str]:
-    return [line for _header, line in dated_entries(text, sender, recipient)]
+    return [entry for _header, entry in dated_entries(text, sender, recipient)]
 
 
 def test_dated_entries_finds_headers_and_filters_by_sender() -> None:
     text = BASE + "[2026-12-04 21:00 — codex] no zone\n### [2026-12-04 21:01 PST - agy] heading\n"
-    assert first_lines(text) == [
-        AGY_1,
-        CLAUDE_1,
+    assert entry_texts(text) == [
+        f"{AGY_1}\nbody line",
+        f"{CLAUDE_1}\nmore body",
         "[2026-12-04 21:00 — codex] no zone",
         "### [2026-12-04 21:01 PST - agy] heading",
     ]
-    assert first_lines(text, "agy") == [AGY_1, "### [2026-12-04 21:01 PST - agy] heading"]
+    assert entry_texts(text, "agy") == [f"{AGY_1}\nbody line", "### [2026-12-04 21:01 PST - agy] heading"]
     assert dated_entries(text, "agy")[1][0] == "[2026-12-04 21:01 PST - agy]"
-    assert first_lines("Post dated entries ([YYYY-MM-DD HH:MM PST — agy]).") == []
+    assert entry_texts("Post dated entries ([YYYY-MM-DD HH:MM PST — agy]).") == []
 
 
 def test_header_quoted_mid_line_is_not_an_entry() -> None:
@@ -86,7 +86,7 @@ def test_header_quoted_mid_line_is_not_an_entry() -> None:
         + "Per [2026-12-04 22:30 PST — agy], fixed.\n"
         + "Per [2026-12-08 PST — agy], also quoted.\n"
     )
-    assert first_lines(text, "agy") == [AGY_1]
+    assert entry_texts(text, "agy") == [f"{AGY_1}\nbody line"]
 
 
 def test_dated_entries_allows_optional_time_and_detects_repeated_same_day_headers() -> None:
@@ -95,13 +95,18 @@ def test_dated_entries_allows_optional_time_and_detects_repeated_same_day_header
     single_digit_hour = "[2026-12-08 6:00 PST — claude] Single-digit hour."
     second_same_day = "[2026-12-08 PST — claude] Follow-up in same day."
     text = f"{BASE}{no_time_tz}\n{no_time_bare}\n{single_digit_hour}\n"
-    assert first_lines(text, "claude") == [CLAUDE_1, no_time_tz, no_time_bare, single_digit_hour]
+    assert entry_texts(text, "claude") == [
+        f"{CLAUDE_1}\nmore body",
+        no_time_tz,
+        no_time_bare,
+        single_digit_hour,
+    ]
     assert dated_entries(text, "claude")[1][0] == "[2026-12-08 PST — claude]"
     assert dated_entries(text, "claude")[2][0] == "[2026-12-08 — claude]"
     assert dated_entries(text, "claude")[3][0] == "[2026-12-08 6:00 PST — claude]"
-    # Multiset diff catches a second same-day entry with the identical header.
+    # Multiset diff catches a second same-day entry with the identical header (once settled).
     later = text + second_same_day + "\n"
-    code, out = run([text, later], sender="claude", once=True)
+    code, out = run([text, later, later], sender="claude", once=True)
     assert code == 0
     assert out.splitlines() == [second_same_day]
 
@@ -117,11 +122,12 @@ def test_headers_rendered_with_link_or_suggestion_prefix_are_entries() -> None:
     ]
 
 
-def test_once_prints_every_entry_found_in_the_same_read() -> None:
-    later = BASE + AGY_2 + "\n[2026-12-04 20:30 PST — agy] second\n"
-    code, out = run([BASE, later], once=True)
+def test_once_prints_every_settled_entry_separated_by_blank_line() -> None:
+    second = "[2026-12-04 20:30 PST — agy] second"
+    later = BASE + AGY_2 + f"\n{second}\n"
+    code, out = run([BASE, later, later], once=True)
     assert code == 0
-    assert out.splitlines() == [AGY_2, "[2026-12-04 20:30 PST — agy] second"]
+    assert out == f"{AGY_2}\n\n{second}\n"
 
 
 def test_new_entries_ignores_edits_and_deletions_of_old_entries() -> None:
@@ -136,25 +142,28 @@ def test_new_entries_ignores_edits_and_deletions_of_old_entries() -> None:
 
 def test_editing_an_old_first_line_does_not_end_a_once_watch() -> None:
     edited = BASE.replace("Sharp catches.", "Sharp catches, all fixed.")
-    code, out = run([BASE, edited, edited + AGY_2 + "\n"], once=True)
+    with_new = edited + AGY_2 + "\n"
+    code, out = run([BASE, edited, with_new, with_new], once=True)
     assert code == 0
     assert out.splitlines() == [AGY_2]
 
 
 def test_existing_entries_are_not_reported_and_new_ones_stream() -> None:
-    code, out = run([BASE, BASE, BASE + AGY_2 + "\n"])
+    with_new = BASE + AGY_2 + "\n"
+    code, out = run([BASE, BASE, with_new, with_new])
     assert code is None
     assert out.splitlines() == [AGY_2]
 
 
 def test_sender_filter_skips_other_senders() -> None:
     later = BASE + "[2026-12-04 21:10 PST — claude] mine\n" + AGY_2 + "\n"
-    _code, out = run([BASE, later], sender="agy")
+    _code, out = run([BASE, later, later], sender="agy")
     assert out.splitlines() == [AGY_2]
 
 
-def test_once_exits_zero_after_first_new_entry() -> None:
-    code, out = run([BASE, BASE, BASE + AGY_2 + "\n", BASE + AGY_2 + "\nx\n"], once=True)
+def test_once_exits_zero_after_first_settled_entry() -> None:
+    with_new = BASE + AGY_2 + "\n"
+    code, out = run([BASE, BASE, with_new, with_new, with_new + "x\n"], once=True)
     assert code == 0
     assert out.splitlines() == [AGY_2]
 
@@ -204,7 +213,8 @@ def test_cli_watch_rejects_bad_interval_and_max_errors(
 
 def test_cli_watch_builds_a_fresh_client_per_read(monkeypatch: pytest.MonkeyPatch) -> None:
     created: list[str | None] = []
-    texts = iter([BASE, BASE + AGY_2 + "\n"])
+    with_new = BASE + AGY_2 + "\n"
+    texts = iter([BASE, with_new, with_new])
 
     class FakeClient:
         def __init__(self, account: str | None = None) -> None:
@@ -222,7 +232,7 @@ def test_cli_watch_builds_a_fresh_client_per_read(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(cli, "GoogleDocsClient", FakeClient)
     code = cli.run_nn_gdocs_cli(["-a", "claude", "watch", "DOC", "--from", "agy", "--once", "--interval", "0"])
     assert code == 0
-    assert created == ["claude", "claude"]
+    assert created == ["claude", "claude", "claude"]
 
 
 def test_cli_watch_returns_130_on_ctrl_c(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -248,34 +258,85 @@ def test_addressed_headers_unicode_and_ascii_arrows_and_multiple_recipients() ->
 
     # --to agy matches entries addressed to agy (single or multi-recipient, → or ->),
     # ignores unaddressed entries, entries for other recipients, and mid-line quoted headers.
-    assert first_lines(text, recipient="agy") == [to_agy, to_both_unicode, to_both_ascii]
-    assert first_lines(text, recipient="codex") == [to_both_unicode, to_codex_only]
-    assert first_lines(text, recipient="claude") == [to_both_ascii]
+    assert entry_texts(text, recipient="agy") == [to_agy, to_both_unicode, to_both_ascii]
+    assert entry_texts(text, recipient="codex") == [to_both_unicode, to_codex_only]
+    assert entry_texts(text, recipient="claude") == [to_both_ascii]
     # Exact recipient match only (no substring false positives).
-    assert first_lines(text, recipient="ag") == []
+    assert entry_texts(text, recipient="ag") == []
 
     # --from keeps working across both addressed and unaddressed headers.
-    assert first_lines(text, sender="claude") == [
-        CLAUDE_1,
+    assert entry_texts(text, sender="claude") == [
+        f"{CLAUDE_1}\nmore body",
         to_agy,
         to_both_unicode,
         to_codex_only,
-        no_arrow,
+        f"{no_arrow}\n{quoted_mid_line}",
     ]
     # Combining --from and --to applies both filters.
-    assert first_lines(text, sender="claude", recipient="agy") == [to_agy, to_both_unicode]
-    assert first_lines(text, sender="codex", recipient="agy") == [to_both_ascii]
+    assert entry_texts(text, sender="claude", recipient="agy") == [to_agy, to_both_unicode]
+    assert entry_texts(text, sender="codex", recipient="agy") == [to_both_ascii]
 
 
-def test_recipient_matching_is_case_insensitive_and_ignores_self_sent_entries() -> None:
-    mixed_case = "[2026-12-08 09:51 PST — claude → Codex, AGY] Case-insensitive match."
+def test_recipient_and_sender_matching_are_case_insensitive_and_skip_self_sent() -> None:
+    mixed_case = "[2026-12-08 09:51 PST — Claude → Codex, AGY] Case-insensitive match."
     self_sent = "[2026-12-08 09:52 PST — agy → agy, claude] Self-addressed should not wake agy."
     self_sent_mixed = "[2026-12-08 09:53 PST — Codex -> codex, agy] Mixed-case self-send."
     text = f"{BASE}\n{mixed_case}\n{self_sent}\n{self_sent_mixed}\n"
 
-    assert first_lines(text, recipient="codex") == [mixed_case]
-    assert first_lines(text, recipient="agy") == [mixed_case, self_sent_mixed]
-    assert first_lines(text, recipient="claude") == [self_sent]
+    assert entry_texts(text, recipient="codex") == [mixed_case]
+    assert entry_texts(text, recipient="agy") == [mixed_case, self_sent_mixed]
+    assert entry_texts(text, recipient="claude") == [self_sent]
+    # --from is also case-insensitive across addressed and unaddressed entries.
+    assert entry_texts(text, sender="CLAUDE") == [f"{CLAUDE_1}\nmore body", mixed_case]
+    assert entry_texts(text, sender="codex") == [self_sent_mixed]
+    assert entry_texts(text, sender="AGY") == [f"{AGY_1}\nbody line", self_sent]
+
+
+def test_watch_emits_full_multiline_body_starting_on_next_line_and_stops_at_next_header() -> None:
+    bare_header_entry = (
+        "[2026-12-08 10:40 PST — claude → nn-leader]\n"
+        "Closing note from the outgoing claude session.\n"
+        "\n"
+        "Second paragraph of closing note."
+    )
+    unrelated_below = (
+        "[2026-12-08 10:41 PST — codex → agy]\n"
+        "Unrelated message that must not bleed into nn-leader's entry."
+    )
+    later = f"{BASE}\n{bare_header_entry}\n\n{unrelated_below}\n"
+
+    code, out = run([BASE, later, later], recipient="nn-leader", once=True)
+    assert code == 0
+    assert out == bare_header_entry + "\n"
+
+    # Editing the body of an already-seen multi-line entry must not re-wake watch.
+    edited = later.replace("Second paragraph", "Edited second paragraph")
+    code2, out2 = run([later, edited, edited], recipient="nn-leader", once=True)
+    assert code2 is None
+    assert out2 == ""
+
+
+def test_watch_holds_in_progress_entry_until_two_identical_polls() -> None:
+    header = "[2026-12-08 10:44 PST — claude → agy]"
+    poll_1 = f"{BASE}\n{header}\n"
+    poll_2 = f"{BASE}\n{header}\nFirst paragraph.\n"
+    poll_3 = f"{BASE}\n{header}\nFirst paragraph.\nSecond paragraph.\n"
+    # Entry changes on polls 1 -> 2 -> 3, then settles on poll 4: emitted once, in full.
+    code, out = run([BASE, poll_1, poll_2, poll_3, poll_3], recipient="agy", once=True)
+    assert code == 0
+    assert out == f"{header}\nFirst paragraph.\nSecond paragraph.\n"
+
+
+def test_watch_multi_recipient_header_with_body_on_next_line_wakes_each_recipient() -> None:
+    entry = (
+        "[2026-12-08 10:45 PST — claude → agy, nn-leader]\n"
+        "Body starts on the line after a multi-recipient header."
+    )
+    later = f"{BASE}\n{entry}\n"
+    for target in ("agy", "nn-leader"):
+        code, out = run([BASE, later, later], recipient=target, once=True)
+        assert code == 0
+        assert out == entry + "\n"
 
 
 def test_watch_with_recipient_wakes_only_on_directly_addressed_entries() -> None:
@@ -286,7 +347,7 @@ def test_watch_with_recipient_wakes_only_on_directly_addressed_entries() -> None
     step1 = BASE + unaddressed + "\n" + for_codex + "\n"
     step2 = step1 + for_agy_and_codex + "\n"
 
-    code, out = run([BASE, step1, step2], recipient="agy", once=True)
+    code, out = run([BASE, step1, step2, step2], recipient="agy", once=True)
     assert code == 0
     assert out.splitlines() == [for_agy_and_codex]
 
@@ -299,7 +360,8 @@ def test_cli_watch_to_flag_filters_by_recipient_and_rejects_empty(
 
     to_agy = "[2026-12-08 09:50 PST — claude → agy] Ping agy."
     to_codex = "[2026-12-08 09:49 PST — claude → codex] Ping codex."
-    texts = iter([BASE, BASE + to_codex + "\n", BASE + to_codex + "\n" + to_agy + "\n"])
+    with_agy = BASE + to_codex + "\n" + to_agy + "\n"
+    texts = iter([BASE, BASE + to_codex + "\n", with_agy, with_agy])
 
     class FakeClient:
         def __init__(self, account: str | None = None) -> None:

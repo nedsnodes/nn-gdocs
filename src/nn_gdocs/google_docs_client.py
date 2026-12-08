@@ -788,6 +788,166 @@ def _supports_safe_dir_fd() -> bool:
     )
 
 
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# Rendering-safe CommonMark punctuation escapes emitted by Google Docs Markdown export.
+# Excludes `<`, `>` (would create hidden HTML), `*` (would create emphasis/bullets),
+# and `|` on table rows (would break table columns). Line-start block markers (`\#`, `\- `,
+# `\+ `, `1\. `) are also preserved so unescaping never turns prose into headings or lists.
+_SAFE_UNESCAPE_CHARS = frozenset(r"\#-.[]_~+!={}()")
+_SAFE_UNESCAPE_CHARS_NON_TABLE = _SAFE_UNESCAPE_CHARS | frozenset("|")
+_LINE_START_ORDERED_LIST_RE = re.compile(r"^ {0,3}\d+$")
+
+
+def _unescape_prose_segment(
+    segment: str,
+    *,
+    at_line_start: bool,
+    allowed_chars: frozenset[str],
+    prefix_so_far: str,
+) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch == "\\" and i + 1 < n and segment[i + 1] in allowed_chars:
+            nxt = segment[i + 1]
+            before = prefix_so_far + "".join(out)
+            is_line_lead = at_line_start and not before.strip()
+            # Keep line-start block syntax escaped so prose never renders as headings or lists.
+            if is_line_lead and nxt == "#":
+                out.append("\\#")
+                i += 2
+                continue
+            if is_line_lead and nxt in ("-", "+") and (i + 2 == n or segment[i + 2].isspace()):
+                out.append(f"\\{nxt}")
+                i += 2
+                continue
+            if (
+                at_line_start
+                and nxt == "."
+                and _LINE_START_ORDERED_LIST_RE.match(before)
+                and (i + 2 == n or segment[i + 2].isspace())
+            ):
+                out.append("\\.")
+                i += 2
+                continue
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _unescape_markdown_line(line: str, *, is_table_row: bool) -> str:
+    """Unescape prose on one line while skipping inline backtick code spans and escaped backticks."""
+    allowed = _SAFE_UNESCAPE_CHARS if is_table_row else _SAFE_UNESCAPE_CHARS_NON_TABLE
+    out: list[str] = []
+    prose_start = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        # Skip escaped backticks (`\` + `` ` ``) so they never open an inline code span.
+        if line[i] == "\\" and i + 1 < n and line[i + 1] == "`":
+            i += 2
+            continue
+        if line[i] == "`":
+            tick_end = i
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            delim = line[i:tick_end]
+            # Find matching closing run of the exact same length.
+            search = tick_end
+            close_start = -1
+            while search < n:
+                pos = line.find(delim, search)
+                if pos == -1:
+                    break
+                after = pos + len(delim)
+                before_is_tick = pos > tick_end and line[pos - 1] == "`"
+                after_is_tick = after < n and line[after] == "`"
+                if not before_is_tick and not after_is_tick:
+                    close_start = pos
+                    break
+                search = pos + 1
+            if close_start != -1:
+                if i > prose_start:
+                    out.append(
+                        _unescape_prose_segment(
+                            line[prose_start:i],
+                            at_line_start=(prose_start == 0),
+                            allowed_chars=allowed,
+                            prefix_so_far="".join(out),
+                        )
+                    )
+                code_end = close_start + len(delim)
+                out.append(line[i:code_end])
+                i = code_end
+                prose_start = code_end
+                continue
+            i = tick_end
+            continue
+        i += 1
+
+    if prose_start < n:
+        out.append(
+            _unescape_prose_segment(
+                line[prose_start:n],
+                at_line_start=(prose_start == 0),
+                allowed_chars=allowed,
+                prefix_so_far="".join(out),
+            )
+        )
+    return "".join(out)
+
+
+def unescape_google_markdown(markdown: str) -> str:
+    """Strip rendering-safe Google Docs Markdown export backslash escapes from prose.
+
+    Unescapes mid-line command/ID/tag punctuation (``\\--``, ``\\~/``, ``\\#``, ``\\_``,
+    ``\\.``, ``\\[``, ``\\]``, etc.) while preserving Markdown rendering: fenced code blocks
+    (respecting fence character and length), inline code spans (ignoring escaped ``\\```),
+    ``\\<``/``\\>`` (no hidden HTML), ``\\*`` (no accidental emphasis), line-start ``\\#`` /
+    ``\\- `` / ``1\\. `` (no accidental headings or lists), non-punctuation escapes like
+    ``\\n``, and escaped table pipes (``\\|``) on Markdown table rows.
+    """
+    out_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for raw_line in markdown.splitlines(keepends=True):
+        if fence_char is None:
+            m_open = _FENCE_OPEN_RE.match(raw_line)
+            if m_open:
+                marker = m_open.group(1)
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out_lines.append(raw_line)
+                continue
+        else:
+            stripped = raw_line.strip()
+            if (
+                len(stripped) >= fence_len
+                and set(stripped) == {fence_char}
+                and len(raw_line) - len(raw_line.lstrip(" ")) <= 3
+            ):
+                fence_char = None
+                fence_len = 0
+            out_lines.append(raw_line)
+            continue
+
+        line_stripped = raw_line.strip()
+        is_table_row = (
+            len(line_stripped) >= 3
+            and line_stripped.startswith("|")
+            and line_stripped.endswith("|")
+            and line_stripped.count("|") >= 2
+        )
+        out_lines.append(_unescape_markdown_line(raw_line, is_table_row=is_table_row))
+
+    return "".join(out_lines)
+
+
 def _validate_contained_relative_parts(output_path: str | Path, allowed_dir: str | Path) -> tuple[Path, tuple[str, ...]]:
     if not _supports_safe_dir_fd():
         raise RuntimeError(
@@ -970,6 +1130,7 @@ class GoogleDocsClient:
         output_path: str | Path | None = None,
         allowed_dir: str | Path | None = None,
         overwrite: bool = True,
+        unescape: bool = False,
     ) -> dict[str, Any]:
         """Export a native Google Doc directly to Markdown via Drive API v3."""
         doc_id = extract_doc_id(doc_id_or_url)
@@ -983,6 +1144,8 @@ class GoogleDocsClient:
             operation="drive.files.export",
             params={"mimeType": "text/markdown"},
         )
+        if unescape:
+            markdown = unescape_google_markdown(markdown)
         result: dict[str, Any] = {
             "document_id": doc_id,
             "url": doc_url(doc_id),

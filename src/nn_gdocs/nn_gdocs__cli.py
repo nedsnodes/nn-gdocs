@@ -230,6 +230,11 @@ def build_parser() -> argparse.ArgumentParser:
     ex = sub.add_parser("export", help="Export a Google Doc directly to Markdown (.md).")
     ex.add_argument("doc", help="Document ID or URL.")
     ex.add_argument("-o", "--output", type=Path, help="Optional destination .md file path.")
+    ex.add_argument(
+        "--unescape",
+        action="store_true",
+        help="Strip Google Markdown export backslash escapes (\\--, \\~/, \\_, \\#, etc.) in prose.",
+    )
 
     # create
     cr = sub.add_parser("create", help="Create a new Google Doc in a shared folder.")
@@ -379,7 +384,11 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         elif args.command == "read":
             _print_json(client.read_doc(args.doc, tab_id=args.tab))
         elif args.command == "export":
-            _print_json(client.export_markdown(args.doc, output_path=args.output))
+            _print_json(
+                client.export_markdown(
+                    args.doc, output_path=args.output, unescape=args.unescape
+                )
+            )
         elif args.command == "create":
             md = args.from_md.read_text(encoding="utf-8") if args.from_md else None
             _print_json(
