@@ -1305,3 +1305,73 @@ def test_render_accepted_markdown_entities_intraword_punct_and_scoped_suggestion
     md = render_accepted_markdown(doc).markdown
     assert md == ("Literal \\&lt; \\&#60; \\&#x3C; and A & B\n\n<strong>foo.</strong>bar and foo<em>.bar</em> and **ok.** normal\n")
     assert collect_tab_suggestion_ids(doc) == ["suggest.img_singular", "suggest.list_singular"]
+
+
+def test_render_accepted_markdown_merges_emphasis_around_code_and_avoids_double_bullets() -> None:
+    from nn_gdocs.doc_text_index import render_accepted_markdown
+
+    doc = {
+        "documentId": "DOC_EMPH",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Main"},
+                "documentTab": {
+                    "lists": {
+                        "kix.bul": {"listProperties": {"nestingLevels": [{"glyphSymbol": "•"}]}},
+                    },
+                    "body": {
+                        "content": [
+                            # Italic wrapping inline code span -> single outer *...* (no split * or **))
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "(this doc exports to ", "textStyle": {"italic": True}}},
+                                        {
+                                            "textRun": {
+                                                "content": "docs/tags__glossary.md",
+                                                "textStyle": {"italic": True, "weightedFontFamily": {"fontFamily": "Roboto Mono"}},
+                                            }
+                                        },
+                                        {"textRun": {"content": ")\n", "textStyle": {"italic": True}}},
+                                    ]
+                                }
+                            },
+                            # Bold wrapping inline code span + trailing colon -> single outer **...** (no ****)
+                            {
+                                "paragraph": {
+                                    "elements": [
+                                        {"textRun": {"content": "Requires ", "textStyle": {"bold": True}}},
+                                        {
+                                            "textRun": {
+                                                "content": "approval_mode",
+                                                "textStyle": {"bold": True, "weightedFontFamily": {"fontFamily": "Roboto Mono"}},
+                                            }
+                                        },
+                                        {"textRun": {"content": ":", "textStyle": {"bold": True}}},
+                                        {"textRun": {"content": " set in config.\n"}},
+                                    ]
+                                }
+                            },
+                            # Unordered bullet whose text starts with literal "- " -> single bullet (no "- \- ")
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "- Already dashed\n"}}],
+                                }
+                            },
+                            # Unordered bullet starting with a CLI flag "-o" must NOT be stripped
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "-o sets output\n"}}],
+                                }
+                            },
+                        ]
+                    },
+                },
+            }
+        ],
+    }
+
+    md = render_accepted_markdown(doc).markdown
+    assert md == ("*(this doc exports to `docs/tags__glossary.md`)*\n\n**Requires `approval_mode`:** set in config.\n\n- Already dashed\n- -o sets output\n")
