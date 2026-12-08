@@ -586,54 +586,51 @@ def _first_horizontal_rule_index(body_content: list[dict[str, Any]]) -> int | No
 
 
 _HEADER_LAST_EDIT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])#last-edit:[ \t]*(?P<value>\d{4}-\d{2}-\d{2}|pending)(?![A-Za-z0-9_-])"
+    r"(?:^|[\n·|])[ \t]*#last-edit:[ \t]*(?P<value>\d{4}-\d{2}-\d{2}|pending)(?![A-Za-z0-9_-])"
 )
-_FALLBACK_HEADER_STOP_STYLES = frozenset(
-    {"HEADING_2", "HEADING_3", "HEADING_4", "HEADING_5", "HEADING_6"}
-)
-_MAX_FALLBACK_HEADER_PARAGRAPHS = 5
+_MAX_HEADER_PARAGRAPHS = 5
 
 
 def _extract_header_elements(body_content: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return structural elements forming the doc's top metadata header block.
 
-    When the tab contains a ``horizontalRule``, everything strictly before the
-    first horizontal rule is the header block (matching ``header_before_first_hr``).
-    Otherwise, collect top-level paragraphs from the start of the document up to
-    the first ``HEADING_2``..``HEADING_6``, table, tableOfContents, non-leading
-    sectionBreak, or 5 non-empty paragraphs so body mentions of ``#last-edit:``
-    are never mistaken for the header tag.
+    Fails closed: a tab has a stampable header block ONLY when it contains a
+    ``horizontalRule`` within the first ``_MAX_HEADER_PARAGRAPHS`` non-empty
+    top-level paragraphs, with no live heading (``HEADING_*``), table,
+    tableOfContents, or mid-doc sectionBreak before that rule. When no
+    qualifying rule exists, returns ``[]`` so body mentions of ``#last-edit:``
+    can never be stamped.
     """
     hr_idx = _first_horizontal_rule_index(body_content)
-    if hr_idx is not None:
-        return body_content[:hr_idx]
+    if hr_idx is None:
+        return []
 
     header: list[dict[str, Any]] = []
     non_empty_paras = 0
-    for el in body_content:
+    for el in body_content[:hr_idx]:
         if "sectionBreak" in el:
             if not header:
                 continue
-            break
+            return []
         if "table" in el or "tableOfContents" in el:
-            break
+            return []
         para = el.get("paragraph")
         if not isinstance(para, dict):
-            break
-        style = (para.get("paragraphStyle") or {}).get("namedStyleType", "")
-        if style in _FALLBACK_HEADER_STOP_STYLES:
-            break
-        para_text = "".join(
+            return []
+        live_text = "".join(
             pe.get("textRun", {}).get("content", "")
             for pe in para.get("elements", [])
             if isinstance(pe.get("textRun"), dict)
             and not pe["textRun"].get("suggestedDeletionIds")
             and not pe["textRun"].get("suggestedInsertionIds")
         ).strip()
-        if para_text:
+        style = (para.get("paragraphStyle") or {}).get("namedStyleType", "")
+        if live_text and style.startswith("HEADING_"):
+            return []
+        if live_text:
             non_empty_paras += 1
-            if non_empty_paras > _MAX_FALLBACK_HEADER_PARAGRAPHS:
-                break
+            if non_empty_paras > _MAX_HEADER_PARAGRAPHS:
+                return []
         header.append(el)
     return header
 
@@ -647,9 +644,9 @@ def find_header_last_edit_range(
     """Locate the ``#last-edit: <YYYY-MM-DD|pending>`` value span in the tab's header block.
 
     Returns ``(value_text_range, current_value)`` when a live, contiguous header
-    ``#last-edit`` tag is present, or ``None`` when the header has no such tag
-    (or when the tag sits inside a pending suggestion). Never inspects body text
-    after the first horizontal rule or body headings/tables.
+    ``#last-edit`` metadata field is present before the first horizontal rule,
+    or ``None`` when the header has no such field (or when the doc lacks a
+    qualifying header rule, or when the field sits inside a pending suggestion).
     """
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
@@ -676,15 +673,13 @@ def find_header_last_edit_range(
             skip_suggested_insertions=True,
         )
     )
-    if not text:
-        return None
 
     for match in _HEADER_LAST_EDIT_RE.finditer(text):
-        full_start = match.start()
-        full_len = match.end() - full_start
+        tag_start = text.index("#last-edit:", match.start())
+        full_len = match.end() - tag_start
         val_start = match.start("value")
         val_end = match.end("value")
-        if not _is_contiguous_span(full_start, full_len, starts, ends, containers):
+        if not _is_contiguous_span(tag_start, full_len, starts, ends, containers):
             continue
         if protected_flags[val_end - 1]:
             continue

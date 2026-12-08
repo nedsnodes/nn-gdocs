@@ -779,21 +779,28 @@ def _para(text: str, start: int, *, style: str = "NORMAL_TEXT") -> tuple[dict[st
     )
 
 
+def _hr(start: int) -> tuple[dict[str, Any], int]:
+    return (
+        {
+            "startIndex": start,
+            "endIndex": start + 2,
+            "paragraph": {
+                "elements": [
+                    {"startIndex": start, "endIndex": start + 1, "horizontalRule": {}},
+                    {"startIndex": start + 1, "endIndex": start + 2, "textRun": {"content": "\n"}},
+                ]
+            },
+        },
+        start + 2,
+    )
+
+
 def test_find_header_last_edit_range_before_hr_ignores_body() -> None:
     from nn_gdocs.doc_text_index import find_header_last_edit_range
 
     p1, idx = _para("Index: NN Home · #last-edit: 2026-12-04 · #live\n", 1)
-    hr = {
-        "startIndex": idx,
-        "endIndex": idx + 2,
-        "paragraph": {
-            "elements": [
-                {"startIndex": idx, "endIndex": idx + 1, "horizontalRule": {}},
-                {"startIndex": idx + 1, "endIndex": idx + 2, "textRun": {"content": "\n"}},
-            ]
-        },
-    }
-    p2, _ = _para("Body mentions #last-edit: 2020-01-01 as example\n", idx + 2)
+    hr, idx = _hr(idx)
+    p2, _ = _para("Body mentions #last-edit: 2020-01-01 as example\n", idx)
     doc = _doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, hr, p2])
 
     found = find_header_last_edit_range(doc)
@@ -806,24 +813,35 @@ def test_find_header_last_edit_range_before_hr_ignores_body() -> None:
 
     # Doc with #last-edit ONLY in body after HR returns None
     p_no_tag, idx2 = _para("Index: NN Home · #live\n", 1)
-    hr2 = {
-        "startIndex": idx2,
-        "endIndex": idx2 + 2,
+    hr2, idx2 = _hr(idx2)
+    p_body, _ = _para("Body mentions #last-edit: 2026-12-04\n", idx2)
+    assert find_header_last_edit_range(_doc_from_elements([p_no_tag, hr2, p_body])) is None
+
+    # A pending suggested-deleted H1 title before the header line does not block stamping
+    del_h1 = {
+        "startIndex": 1,
+        "endIndex": 8,
         "paragraph": {
+            "paragraphStyle": {"namedStyleType": "HEADING_1"},
             "elements": [
-                {"startIndex": idx2, "endIndex": idx2 + 1, "horizontalRule": {}},
-                {"startIndex": idx2 + 1, "endIndex": idx2 + 2, "textRun": {"content": "\n"}},
-            ]
+                {
+                    "startIndex": 1,
+                    "endIndex": 8,
+                    "textRun": {"content": "Title\n", "suggestedDeletionIds": ["suggest.del1"]},
+                }
+            ],
         },
     }
-    p_body, _ = _para("Body mentions #last-edit: 2026-12-04\n", idx2 + 2)
-    assert find_header_last_edit_range(_doc_from_elements([p_no_tag, hr2, p_body])) is None
+    p_meta, idx3 = _para("Index: NN Home · #last-edit: 2026-12-04 · #edit\n", 8)
+    hr3, _ = _hr(idx3)
+    found_del_h1 = find_header_last_edit_range(_doc_from_elements([del_h1, p_meta, hr3]))
+    assert found_del_h1 is not None and found_del_h1[1] == "2026-12-04"
 
 
 def test_find_header_last_edit_range_split_runs_and_pending() -> None:
     from nn_gdocs.doc_text_index import find_header_last_edit_range
 
-    # Split across three runs: "#last-edit:" + " " + "pending\n"
+    # Split across three runs before a horizontal rule: "#last-edit:" + " " + "pending\n"
     p1 = {
         "startIndex": 1,
         "endIndex": 21,
@@ -836,7 +854,8 @@ def test_find_header_last_edit_range_split_runs_and_pending() -> None:
             ],
         },
     }
-    found = find_header_last_edit_range(_doc_from_elements([p1]))
+    hr, _ = _hr(21)
+    found = find_header_last_edit_range(_doc_from_elements([p1, hr]))
     assert found is not None
     rng, value = found
     assert value == "pending"
@@ -844,28 +863,49 @@ def test_find_header_last_edit_range_split_runs_and_pending() -> None:
     assert rng.end_index == 20
 
 
-def test_find_header_last_edit_range_without_hr_stops_at_heading_table_and_paragraph_limit() -> None:
+def test_find_header_last_edit_range_fails_closed_on_body_prose_and_missing_hr() -> None:
     from nn_gdocs.doc_text_index import find_header_last_edit_range
 
-    # Stops at HEADING_2 when no HR exists
-    p1, idx = _para("Title\n", 1, style="HEADING_1")
-    h2, idx = _para("Section\n", idx, style="HEADING_2")
-    p2, _ = _para("Example #last-edit: 2026-12-04\n", idx)
-    assert find_header_last_edit_range(_doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, h2, p2])) is None
+    # Reproduction 1: no HR at all, header has no tag, paragraph 3 explains #last-edit in prose
+    p1, idx = _para("Index: NN Home · Owner: alice · #edit\n", 1)
+    p2, idx = _para("Related: NN Glossary\n", idx)
+    p3, _ = _para("To mark freshness write #last-edit: pending in the header.\n", idx)
+    assert find_header_last_edit_range(_doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, p2, p3])) is None
 
-    # Stops after 5 non-empty paragraphs when no HR/H2 exists
+    # Reproduction 2: HR appears AFTER paragraph 3 prose mentioning #last-edit: pending
+    p1, idx = _para("Index: NN Home · Owner: alice · #edit\n", 1)
+    p2, idx = _para("Related: NN Glossary\n", idx)
+    p3, idx = _para("To mark freshness write #last-edit: pending in the header.\n", idx)
+    hr, _ = _hr(idx)
+    assert find_header_last_edit_range(_doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, p2, p3, hr])) is None
+
+    # Heading before HR fails closed (returns None)
+    p1, idx = _para("Title\n", 1, style="HEADING_1")
+    p2, idx = _para("Owner: alice · #last-edit: 2026-12-04\n", idx)
+    hr, _ = _hr(idx)
+    assert find_header_last_edit_range(_doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, p2, hr])) is None
+
+    # Table before HR fails closed (returns None)
+    p1, idx = _para("Owner: alice · #last-edit: 2026-12-04\n", 1)
+    tbl = {"startIndex": idx, "endIndex": idx + 5, "table": {"tableRows": []}}
+    hr, _ = _hr(idx + 5)
+    assert find_header_last_edit_range(_doc_from_elements([p1, tbl, hr])) is None
+
+    # More than 5 non-empty paragraphs before HR fails closed
     elems: list[dict[str, Any]] = [{"endIndex": 1, "sectionBreak": {}}]
     cur = 1
     for i in range(5):
         p, cur = _para(f"Line {i}\n", cur)
         elems.append(p)
-    p6, _ = _para("Later body #last-edit: 2026-12-04\n", cur)
-    elems.append(p6)
+    p6, cur = _para("Owner: alice · #last-edit: 2026-12-04\n", cur)
+    hr, _ = _hr(cur)
+    elems.extend([p6, hr])
     assert find_header_last_edit_range(_doc_from_elements(elems)) is None
 
-    # Literal placeholder YYYY-MM-DD in header is ignored
-    p_lit, _ = _para("Format: #last-edit: YYYY-MM-DD\n", 1)
-    assert find_header_last_edit_range(_doc_from_elements([p_lit])) is None
+    # Literal placeholder YYYY-MM-DD in header before HR is ignored
+    p_lit, idx = _para("Format · #last-edit: YYYY-MM-DD\n", 1)
+    hr, _ = _hr(idx)
+    assert find_header_last_edit_range(_doc_from_elements([p_lit, hr])) is None
 
 
 def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
@@ -886,7 +926,8 @@ def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
             ]
         },
     }
-    assert find_header_last_edit_range(_doc_from_elements([p_ins])) is None
+    hr_ins, _ = _hr(25)
+    assert find_header_last_edit_range(_doc_from_elements([p_ins, hr_ins])) is None
 
     # Suggested deletion in the middle of the date breaks contiguity and is skipped
     p_mid = {
@@ -904,4 +945,5 @@ def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
             ]
         },
     }
-    assert find_header_last_edit_range(_doc_from_elements([p_mid])) is None
+    hr_mid, _ = _hr(27)
+    assert find_header_last_edit_range(_doc_from_elements([p_mid, hr_mid])) is None

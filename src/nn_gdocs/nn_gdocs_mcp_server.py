@@ -258,7 +258,7 @@ def gdocs_replace_all(
     tab_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Replace body content below the first horizontal rule in one live edit (stamps header ``#last-edit`` when present). Fails closed if any Drive revision was edited by another account."""
+    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Fails closed if any Drive revision was edited by another account."""
     with _client() as client:
         return client.replace_all(
             doc_id_or_url,

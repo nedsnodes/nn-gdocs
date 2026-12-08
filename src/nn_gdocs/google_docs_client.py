@@ -1966,21 +1966,20 @@ class GoogleDocsClient:
         result = self.batch_update(doc_id, payload)
         return result.model_copy(update={"last_edit": stamp_info})
 
-    def append_text(
+    def _build_append_payload(
         self,
-        doc_id_or_url: str,
+        raw: dict[str, Any],
         *,
         text: str,
-        write_mode: WriteMode = "EDIT",
-        tab_id: str | None = None,
-        dry_run: bool = False,
-    ) -> WriteResult:
-        """Append text to the end of a doc/tab (supports inline ``[label](https://...)`` links)."""
-        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
-        raw = self.get_raw_doc(doc_id, include_comments=False)
+        write_mode: WriteMode,
+        effective_tab: str | None,
+        tab_id_only: bool,
+        dry_run: bool,
+    ) -> tuple[dict[str, Any], LastEditStamp | None, bool]:
         _, inline_links = parse_inline_links(text)
         trailing_link = body_ends_in_link(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
-        if inline_links or trailing_link:
+        base_pinned = bool(inline_links or trailing_link)
+        if base_pinned:
             insert_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
             payload = build_append_requests(
                 text,
@@ -1994,6 +1993,7 @@ class GoogleDocsClient:
             _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
             payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
         stamp_info: LastEditStamp | None = None
+        pinned_only_for_stamp = False
         if write_mode == "EDIT":
             stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
                 raw,
@@ -2011,6 +2011,29 @@ class GoogleDocsClient:
                 )
                 if raw.get("revisionId"):
                     payload.setdefault("writeControl", {})["requiredRevisionId"] = raw["revisionId"]
+                    pinned_only_for_stamp = not base_pinned
+        return payload, stamp_info, pinned_only_for_stamp
+
+    def append_text(
+        self,
+        doc_id_or_url: str,
+        *,
+        text: str,
+        write_mode: WriteMode = "EDIT",
+        tab_id: str | None = None,
+        dry_run: bool = False,
+    ) -> WriteResult:
+        """Append text to the end of a doc/tab (supports inline ``[label](https://...)`` links)."""
+        doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
+        raw = self.get_raw_doc(doc_id, include_comments=False)
+        payload, stamp_info, pinned_only_for_stamp = self._build_append_payload(
+            raw,
+            text=text,
+            write_mode=write_mode,
+            effective_tab=effective_tab,
+            tab_id_only=tab_id_only,
+            dry_run=dry_run,
+        )
         if dry_run:
             return WriteResult(
                 changed=True,
@@ -2021,7 +2044,23 @@ class GoogleDocsClient:
                 revision_id=raw.get("revisionId"),
                 last_edit=stamp_info,
             )
-        result = self.batch_update(doc_id, payload)
+        try:
+            result = self.batch_update(doc_id, payload)
+        except RuntimeError as exc:
+            if not (pinned_only_for_stamp and "FAILED_PRECONDITION" in str(exc)):
+                raise
+            # A plain append only pinned requiredRevisionId for the header #last-edit stamp;
+            # re-read and retry once if a concurrent writer bumped the revision.
+            raw = self.get_raw_doc(doc_id, include_comments=False)
+            payload, stamp_info, _ = self._build_append_payload(
+                raw,
+                text=text,
+                write_mode=write_mode,
+                effective_tab=effective_tab,
+                tab_id_only=tab_id_only,
+                dry_run=False,
+            )
+            result = self.batch_update(doc_id, payload)
         return result.model_copy(update={"last_edit": stamp_info})
 
     def _verify_sole_editor(self, doc_id: str) -> None:
