@@ -8,6 +8,7 @@ never drift across formatting runs, tables, or Unicode characters.
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 from typing import Any
@@ -581,6 +582,136 @@ def _first_horizontal_rule_index(body_content: list[dict[str, Any]]) -> int | No
             continue
         if any("horizontalRule" in pe for pe in para.get("elements", [])):
             return idx
+    return None
+
+
+_HEADER_LAST_EDIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])#last-edit:[ \t]*(?P<value>\d{4}-\d{2}-\d{2}|pending)(?![A-Za-z0-9_-])"
+)
+_FALLBACK_HEADER_STOP_STYLES = frozenset(
+    {"HEADING_2", "HEADING_3", "HEADING_4", "HEADING_5", "HEADING_6"}
+)
+_MAX_FALLBACK_HEADER_PARAGRAPHS = 5
+
+
+def _extract_header_elements(body_content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return structural elements forming the doc's top metadata header block.
+
+    When the tab contains a ``horizontalRule``, everything strictly before the
+    first horizontal rule is the header block (matching ``header_before_first_hr``).
+    Otherwise, collect top-level paragraphs from the start of the document up to
+    the first ``HEADING_2``..``HEADING_6``, table, tableOfContents, non-leading
+    sectionBreak, or 5 non-empty paragraphs so body mentions of ``#last-edit:``
+    are never mistaken for the header tag.
+    """
+    hr_idx = _first_horizontal_rule_index(body_content)
+    if hr_idx is not None:
+        return body_content[:hr_idx]
+
+    header: list[dict[str, Any]] = []
+    non_empty_paras = 0
+    for el in body_content:
+        if "sectionBreak" in el:
+            if not header:
+                continue
+            break
+        if "table" in el or "tableOfContents" in el:
+            break
+        para = el.get("paragraph")
+        if not isinstance(para, dict):
+            break
+        style = (para.get("paragraphStyle") or {}).get("namedStyleType", "")
+        if style in _FALLBACK_HEADER_STOP_STYLES:
+            break
+        para_text = "".join(
+            pe.get("textRun", {}).get("content", "")
+            for pe in para.get("elements", [])
+            if isinstance(pe.get("textRun"), dict)
+            and not pe["textRun"].get("suggestedDeletionIds")
+            and not pe["textRun"].get("suggestedInsertionIds")
+        ).strip()
+        if para_text:
+            non_empty_paras += 1
+            if non_empty_paras > _MAX_FALLBACK_HEADER_PARAGRAPHS:
+                break
+        header.append(el)
+    return header
+
+
+def find_header_last_edit_range(
+    doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+) -> tuple[TextRange, str] | None:
+    """Locate the ``#last-edit: <YYYY-MM-DD|pending>`` value span in the tab's header block.
+
+    Returns ``(value_text_range, current_value)`` when a live, contiguous header
+    ``#last-edit`` tag is present, or ``None`` when the header has no such tag
+    (or when the tag sits inside a pending suggestion). Never inspects body text
+    after the first horizontal rule or body headings/tables.
+    """
+    doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
+    body_content = doc_tab.get("body", {}).get("content", [])
+    header_content = _extract_header_elements(body_content)
+    if not header_content:
+        return None
+
+    # Fast-path: skip UTF-16 index mapping when the header block doesn't mention #last-edit.
+    raw_header = "".join(
+        pe.get("textRun", {}).get("content", "")
+        for el in header_content
+        if isinstance(el.get("paragraph"), dict)
+        for pe in el["paragraph"].get("elements", [])
+        if isinstance(pe.get("textRun"), dict)
+    )
+    if "#last-edit:" not in raw_header:
+        return None
+
+    true_body_end = _segment_end_of(body_content)
+    text, starts, ends, containers, _seg_ends, protected_flags, link_objs = (
+        _build_char_index_map_with_links(
+            header_content,
+            skip_suggested_deletions=True,
+            skip_suggested_insertions=True,
+        )
+    )
+    if not text:
+        return None
+
+    for match in _HEADER_LAST_EDIT_RE.finditer(text):
+        full_start = match.start()
+        full_len = match.end() - full_start
+        val_start = match.start("value")
+        val_end = match.end("value")
+        if not _is_contiguous_span(full_start, full_len, starts, ends, containers):
+            continue
+        if protected_flags[val_end - 1]:
+            continue
+        span_links = link_objs[val_start:val_end]
+        first_link = span_links[0] if span_links else None
+        uniform_link = (
+            dict(first_link)
+            if first_link is not None and all(lk == first_link for lk in span_links)
+            else None
+        )
+        uniform_url = (
+            str(uniform_link["url"])
+            if uniform_link is not None and isinstance(uniform_link.get("url"), str)
+            else None
+        )
+        value_range = TextRange(
+            start_index=starts[val_start],
+            end_index=ends[val_end - 1],
+            tab_id=resolved_tab_id,
+            segment_end_index=true_body_end,
+            ends_on_protected_boundary=False,
+            link=uniform_link,
+            link_url=uniform_url,
+            ends_in_link=bool(span_links and span_links[-1] is not None),
+        )
+        return value_range, match.group("value")
+
     return None
 
 

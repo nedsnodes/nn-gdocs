@@ -11,6 +11,7 @@ import sys
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, urlparse
@@ -23,6 +24,7 @@ from nn_gdocs.doc_text_index import (
     TextRange,
     body_end_index,
     body_ends_in_link,
+    find_header_last_edit_range,
     find_text_range,
     render_document_markdown,
     select_tab,
@@ -154,15 +156,137 @@ def _safe_api_error_message(operation: str, resp: httpx.Response) -> str:
     return "".join(parts)
 
 
+LastEditAction = Literal[
+    "stamp",
+    "would_stamp",
+    "unchanged",
+    "missing",
+    "skipped_overlap",
+    "skipped_no_changes",
+]
+
+
+class LastEditStamp(BaseModel):
+    action: LastEditAction
+    previous: str | None = None
+    date: str
+    stamped: bool = False
+
+
 class WriteResult(BaseModel):
     output_state: str = "ok"
     changed: bool = True
+    dry_run: bool = False
     document_id: str
     url: str
     write_mode: str
     revision_id: str | None = None
     comment_update_state: str | None = None
     replies: list[dict[str, Any]] = []
+    last_edit: LastEditStamp | None = None
+
+
+def _local_today_iso() -> str:
+    """Return today's local calendar date as ``YYYY-MM-DD``."""
+    return datetime.now().astimezone().date().isoformat()
+
+
+def plan_last_edit_stamp(
+    raw_doc: dict[str, Any],
+    *,
+    tab_id: str | None = None,
+    tab_id_only: bool = False,
+    today: str | None = None,
+    main_range: tuple[int, int] | None = None,
+    has_doc_changes: bool = True,
+    dry_run: bool = False,
+) -> tuple[LastEditStamp, TextRange | None, list[dict[str, Any]]]:
+    """Plan an atomic header ``#last-edit`` date stamp for a direct-edit write.
+
+    Never adds ``#last-edit`` when missing. Skips stamping when the header date
+    already equals ``today``, when ``has_doc_changes`` is False, or when
+    ``main_range`` overlaps the ``#last-edit`` value span.
+    """
+    target_date = _local_today_iso() if today is None else today
+    found = find_header_last_edit_range(raw_doc, tab_id=tab_id, tab_id_only=tab_id_only)
+    if found is None:
+        return LastEditStamp(action="missing", previous=None, date=target_date, stamped=False), None, []
+
+    stamp_range, previous = found
+    if previous == target_date:
+        return (
+            LastEditStamp(action="unchanged", previous=previous, date=target_date, stamped=False),
+            stamp_range,
+            [],
+        )
+    if not has_doc_changes:
+        return (
+            LastEditStamp(
+                action="skipped_no_changes", previous=previous, date=target_date, stamped=False
+            ),
+            stamp_range,
+            [],
+        )
+    if main_range is not None:
+        main_start, main_end = main_range
+        if main_start == main_end:
+            # Point insertion (insert_after): safe unless strictly inside or at the start of the value span.
+            overlaps = stamp_range.start_index <= main_start < stamp_range.end_index
+        else:
+            overlaps = not (main_start >= stamp_range.end_index or main_end <= stamp_range.start_index)
+        if overlaps:
+            return (
+                LastEditStamp(
+                    action="skipped_overlap", previous=previous, date=target_date, stamped=False
+                ),
+                stamp_range,
+                [],
+            )
+
+    if dry_run:
+        return (
+            LastEditStamp(action="would_stamp", previous=previous, date=target_date, stamped=False),
+            stamp_range,
+            [],
+        )
+
+    stamp_requests = build_replace_requests(
+        stamp_range,
+        target_date,
+        write_mode="EDIT",
+        preserve_link=False,
+    )["requests"]
+    return (
+        LastEditStamp(action="stamp", previous=previous, date=target_date, stamped=True),
+        stamp_range,
+        stamp_requests,
+    )
+
+
+def merge_last_edit_stamp_requests(
+    main_requests: list[dict[str, Any]],
+    stamp_requests: list[dict[str, Any]],
+    *,
+    stamp_range: TextRange | None,
+    main_range: tuple[int, int] | None,
+) -> list[dict[str, Any]]:
+    """Combine main-edit and header-stamp requests in an index-safe order.
+
+    Google Docs executes ``batchUpdate`` requests sequentially. Running the
+    higher-index mutation first ensures lower-index UTF-16 positions never shift
+    even when the replacement length differs (e.g. ``pending`` -> ``YYYY-MM-DD``).
+    """
+    if not stamp_requests or stamp_range is None:
+        return list(main_requests)
+    if main_range is not None:
+        main_start, main_end = main_range
+        # Main edit is strictly before the header stamp: stamp first (higher indices), then main.
+        if (main_start == main_end and main_start < stamp_range.start_index) or (
+            main_start != main_end and main_end <= stamp_range.start_index
+        ):
+            return [*stamp_requests, *main_requests]
+    # Main edit is at/after the header stamp (or non-shifting style/append): main first, then stamp.
+    return [*main_requests, *stamp_requests]
 
 
 def _validate_not_protected_boundary(target: TextRange, *, operation: str) -> None:
@@ -1736,6 +1860,7 @@ class GoogleDocsClient:
         occurrence: int = 1,
         tab_id: str | None = None,
         preserve_link: bool = True,
+        dry_run: bool = False,
     ) -> WriteResult:
         """Replace text either as a native Suggested Edit (default) or direct Edit."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
@@ -1755,7 +1880,34 @@ class GoogleDocsClient:
             required_revision_id=raw.get("revisionId"),
             preserve_link=preserve_link,
         )
-        return self.batch_update(doc_id, payload)
+        stamp_info: LastEditStamp | None = None
+        if write_mode == "EDIT":
+            main_range = (target.start_index, target.end_index)
+            stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
+                raw,
+                tab_id=effective_tab,
+                tab_id_only=tab_id_only,
+                main_range=main_range,
+                dry_run=dry_run,
+            )
+            payload["requests"] = merge_last_edit_stamp_requests(
+                payload["requests"],
+                stamp_reqs,
+                stamp_range=stamp_range,
+                main_range=main_range,
+            )
+        if dry_run:
+            return WriteResult(
+                changed=True,
+                dry_run=True,
+                document_id=doc_id,
+                url=doc_url(doc_id),
+                write_mode=write_mode,
+                revision_id=raw.get("revisionId"),
+                last_edit=stamp_info,
+            )
+        result = self.batch_update(doc_id, payload)
+        return result.model_copy(update={"last_edit": stamp_info})
 
     def insert_after(
         self,
@@ -1766,6 +1918,7 @@ class GoogleDocsClient:
         write_mode: WriteMode = "SUGGEST",
         occurrence: int = 1,
         tab_id: str | None = None,
+        dry_run: bool = False,
     ) -> WriteResult:
         """Insert text immediately after ``after`` as a Suggested Edit (default) or direct Edit."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
@@ -1784,7 +1937,34 @@ class GoogleDocsClient:
             write_mode=write_mode,
             required_revision_id=raw.get("revisionId"),
         )
-        return self.batch_update(doc_id, payload)
+        stamp_info: LastEditStamp | None = None
+        if write_mode == "EDIT":
+            main_range = (anchor.end_index, anchor.end_index)
+            stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
+                raw,
+                tab_id=effective_tab,
+                tab_id_only=tab_id_only,
+                main_range=main_range,
+                dry_run=dry_run,
+            )
+            payload["requests"] = merge_last_edit_stamp_requests(
+                payload["requests"],
+                stamp_reqs,
+                stamp_range=stamp_range,
+                main_range=main_range,
+            )
+        if dry_run:
+            return WriteResult(
+                changed=True,
+                dry_run=True,
+                document_id=doc_id,
+                url=doc_url(doc_id),
+                write_mode=write_mode,
+                revision_id=raw.get("revisionId"),
+                last_edit=stamp_info,
+            )
+        result = self.batch_update(doc_id, payload)
+        return result.model_copy(update={"last_edit": stamp_info})
 
     def append_text(
         self,
@@ -1793,6 +1973,7 @@ class GoogleDocsClient:
         text: str,
         write_mode: WriteMode = "EDIT",
         tab_id: str | None = None,
+        dry_run: bool = False,
     ) -> WriteResult:
         """Append text to the end of a doc/tab (supports inline ``[label](https://...)`` links)."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
@@ -1812,7 +1993,36 @@ class GoogleDocsClient:
         else:
             _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
             payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
-        return self.batch_update(doc_id, payload)
+        stamp_info: LastEditStamp | None = None
+        if write_mode == "EDIT":
+            stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
+                raw,
+                tab_id=effective_tab,
+                tab_id_only=tab_id_only,
+                main_range=None,
+                dry_run=dry_run,
+            )
+            if stamp_reqs:
+                payload["requests"] = merge_last_edit_stamp_requests(
+                    payload["requests"],
+                    stamp_reqs,
+                    stamp_range=stamp_range,
+                    main_range=None,
+                )
+                if raw.get("revisionId"):
+                    payload.setdefault("writeControl", {})["requiredRevisionId"] = raw["revisionId"]
+        if dry_run:
+            return WriteResult(
+                changed=True,
+                dry_run=True,
+                document_id=doc_id,
+                url=doc_url(doc_id),
+                write_mode=write_mode,
+                revision_id=raw.get("revisionId"),
+                last_edit=stamp_info,
+            )
+        result = self.batch_update(doc_id, payload)
+        return result.model_copy(update={"last_edit": stamp_info})
 
     def _verify_sole_editor(self, doc_id: str) -> None:
         """Fail closed unless every Drive revision of `doc_id` was edited by this calling account."""
@@ -1870,6 +2080,7 @@ class GoogleDocsClient:
         text: str,
         expected_revision_id: str | None = None,
         tab_id: str | None = None,
+        dry_run: bool = False,
     ) -> WriteResult:
         """Replace a working doc/tab body in one live edit (writeMode=EDIT).
 
@@ -1898,7 +2109,32 @@ class GoogleDocsClient:
             tab_id=resolved_tab,
             required_revision_id=current_rev,
         )
-        return self.batch_update(doc_id, payload)
+        main_range = (start_idx, end_idx)
+        stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
+            raw,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            main_range=main_range,
+            dry_run=dry_run,
+        )
+        payload["requests"] = merge_last_edit_stamp_requests(
+            payload["requests"],
+            stamp_reqs,
+            stamp_range=stamp_range,
+            main_range=main_range,
+        )
+        if dry_run:
+            return WriteResult(
+                changed=True,
+                dry_run=True,
+                document_id=doc_id,
+                url=doc_url(doc_id),
+                write_mode="EDIT",
+                revision_id=current_rev,
+                last_edit=stamp_info,
+            )
+        result = self.batch_update(doc_id, payload)
+        return result.model_copy(update={"last_edit": stamp_info})
 
     def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:
         """Reject a pending suggestion via Google Docs API v1 ``rejectSuggestion``."""
@@ -1918,6 +2154,7 @@ class GoogleDocsClient:
         url: str,
         occurrence: int = 1,
         tab_id: str | None = None,
+        dry_run: bool = False,
     ) -> WriteResult:
         """Turn an existing text span into a clickable hyperlink."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
@@ -1931,7 +2168,32 @@ class GoogleDocsClient:
             skip_suggested_insertions=True,
         )
         payload = build_link_requests(target, url, required_revision_id=raw.get("revisionId"))
-        return self.batch_update(doc_id, payload)
+        main_range = (target.start_index, target.end_index)
+        stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
+            raw,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            main_range=main_range,
+            dry_run=dry_run,
+        )
+        payload["requests"] = merge_last_edit_stamp_requests(
+            payload["requests"],
+            stamp_reqs,
+            stamp_range=stamp_range,
+            main_range=main_range,
+        )
+        if dry_run:
+            return WriteResult(
+                changed=True,
+                dry_run=True,
+                document_id=doc_id,
+                url=doc_url(doc_id),
+                write_mode="EDIT",
+                revision_id=raw.get("revisionId"),
+                last_edit=stamp_info,
+            )
+        result = self.batch_update(doc_id, payload)
+        return result.model_copy(update={"last_edit": stamp_info})
 
     def comment(
         self,
@@ -2044,14 +2306,33 @@ class GoogleDocsClient:
         requests.extend(plan["requests"])
 
         changed = bool(requests)
+        stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
+            raw,
+            tab_id=effective_tab,
+            tab_id_only=tab_id_only,
+            main_range=None,
+            has_doc_changes=changed,
+            dry_run=dry_run,
+        )
+        if stamp_reqs:
+            requests = merge_last_edit_stamp_requests(
+                requests,
+                stamp_reqs,
+                stamp_range=stamp_range,
+                main_range=None,
+            )
+
         if not dry_run and requests:
             if not isinstance(revision_id, str) or not revision_id.strip():
                 raise ValueError(
                     f"Refusing format_tables on {doc_id}: document response missing revisionId."
                 )
+            write_control: dict[str, Any] = {"requiredRevisionId": revision_id}
+            if stamp_reqs:
+                write_control["writeMode"] = "EDIT"
             payload: dict[str, Any] = {
                 "requests": requests,
-                "writeControl": {"requiredRevisionId": revision_id},
+                "writeControl": write_control,
             }
             res = self.batch_update(doc_id, payload)
             revision_id = res.revision_id or revision_id
@@ -2068,6 +2349,7 @@ class GoogleDocsClient:
             "tables_formatted": len(plan["tables"]),
             "tables": plan["tables"],
             "warnings": plan["warnings"],
+            "last_edit": stamp_info.model_dump(),
             "revision_id": revision_id,
         }
 

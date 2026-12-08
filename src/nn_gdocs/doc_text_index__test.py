@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from nn_gdocs.doc_text_index import (
@@ -747,3 +749,159 @@ def test_render_document_markdown_handles_doc_ending_at_hr() -> None:
     rendered = render_document_markdown(doc)
     assert rendered["text"] == "Index: Home"
     assert rendered["header_before_first_hr"] == "Index: Home"
+
+
+def _doc_from_elements(elements: list[dict[str, Any]], *, tab_id: str = "t.0") -> dict[str, Any]:
+    return {
+        "documentId": "DOC12345678901234567",
+        "revisionId": "rev-1",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": tab_id, "title": "Tab 1"},
+                "documentTab": {"body": {"content": elements}},
+            }
+        ],
+    }
+
+
+def _para(text: str, start: int, *, style: str = "NORMAL_TEXT") -> tuple[dict[str, Any], int]:
+    end = start + len(text.encode("utf-16-le")) // 2
+    return (
+        {
+            "startIndex": start,
+            "endIndex": end,
+            "paragraph": {
+                "paragraphStyle": {"namedStyleType": style},
+                "elements": [{"startIndex": start, "endIndex": end, "textRun": {"content": text}}],
+            },
+        },
+        end,
+    )
+
+
+def test_find_header_last_edit_range_before_hr_ignores_body() -> None:
+    from nn_gdocs.doc_text_index import find_header_last_edit_range
+
+    p1, idx = _para("Index: NN Home · #last-edit: 2026-12-04 · #live\n", 1)
+    hr = {
+        "startIndex": idx,
+        "endIndex": idx + 2,
+        "paragraph": {
+            "elements": [
+                {"startIndex": idx, "endIndex": idx + 1, "horizontalRule": {}},
+                {"startIndex": idx + 1, "endIndex": idx + 2, "textRun": {"content": "\n"}},
+            ]
+        },
+    }
+    p2, _ = _para("Body mentions #last-edit: 2020-01-01 as example\n", idx + 2)
+    doc = _doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, hr, p2])
+
+    found = find_header_last_edit_range(doc)
+    assert found is not None
+    rng, value = found
+    assert value == "2026-12-04"
+    assert rng.tab_id == "t.0"
+    assert rng.start_index == 1 + len("Index: NN Home · #last-edit: ")
+    assert rng.end_index == rng.start_index + len("2026-12-04")
+
+    # Doc with #last-edit ONLY in body after HR returns None
+    p_no_tag, idx2 = _para("Index: NN Home · #live\n", 1)
+    hr2 = {
+        "startIndex": idx2,
+        "endIndex": idx2 + 2,
+        "paragraph": {
+            "elements": [
+                {"startIndex": idx2, "endIndex": idx2 + 1, "horizontalRule": {}},
+                {"startIndex": idx2 + 1, "endIndex": idx2 + 2, "textRun": {"content": "\n"}},
+            ]
+        },
+    }
+    p_body, _ = _para("Body mentions #last-edit: 2026-12-04\n", idx2 + 2)
+    assert find_header_last_edit_range(_doc_from_elements([p_no_tag, hr2, p_body])) is None
+
+
+def test_find_header_last_edit_range_split_runs_and_pending() -> None:
+    from nn_gdocs.doc_text_index import find_header_last_edit_range
+
+    # Split across three runs: "#last-edit:" + " " + "pending\n"
+    p1 = {
+        "startIndex": 1,
+        "endIndex": 21,
+        "paragraph": {
+            "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+            "elements": [
+                {"startIndex": 1, "endIndex": 12, "textRun": {"content": "#last-edit:"}},
+                {"startIndex": 12, "endIndex": 13, "textRun": {"content": " "}},
+                {"startIndex": 13, "endIndex": 21, "textRun": {"content": "pending\n"}},
+            ],
+        },
+    }
+    found = find_header_last_edit_range(_doc_from_elements([p1]))
+    assert found is not None
+    rng, value = found
+    assert value == "pending"
+    assert rng.start_index == 13
+    assert rng.end_index == 20
+
+
+def test_find_header_last_edit_range_without_hr_stops_at_heading_table_and_paragraph_limit() -> None:
+    from nn_gdocs.doc_text_index import find_header_last_edit_range
+
+    # Stops at HEADING_2 when no HR exists
+    p1, idx = _para("Title\n", 1, style="HEADING_1")
+    h2, idx = _para("Section\n", idx, style="HEADING_2")
+    p2, _ = _para("Example #last-edit: 2026-12-04\n", idx)
+    assert find_header_last_edit_range(_doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, h2, p2])) is None
+
+    # Stops after 5 non-empty paragraphs when no HR/H2 exists
+    elems: list[dict[str, Any]] = [{"endIndex": 1, "sectionBreak": {}}]
+    cur = 1
+    for i in range(5):
+        p, cur = _para(f"Line {i}\n", cur)
+        elems.append(p)
+    p6, _ = _para("Later body #last-edit: 2026-12-04\n", cur)
+    elems.append(p6)
+    assert find_header_last_edit_range(_doc_from_elements(elems)) is None
+
+    # Literal placeholder YYYY-MM-DD in header is ignored
+    p_lit, _ = _para("Format: #last-edit: YYYY-MM-DD\n", 1)
+    assert find_header_last_edit_range(_doc_from_elements([p_lit])) is None
+
+
+def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
+    from nn_gdocs.doc_text_index import find_header_last_edit_range
+
+    # Suggested insertion of #last-edit should be ignored
+    p_ins = {
+        "startIndex": 1,
+        "endIndex": 25,
+        "paragraph": {
+            "elements": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 24,
+                    "textRun": {"content": "#last-edit: 2026-12-04", "suggestedInsertionIds": ["suggest.1"]},
+                },
+                {"startIndex": 24, "endIndex": 25, "textRun": {"content": "\n"}},
+            ]
+        },
+    }
+    assert find_header_last_edit_range(_doc_from_elements([p_ins])) is None
+
+    # Suggested deletion in the middle of the date breaks contiguity and is skipped
+    p_mid = {
+        "startIndex": 1,
+        "endIndex": 27,
+        "paragraph": {
+            "elements": [
+                {"startIndex": 1, "endIndex": 18, "textRun": {"content": "#last-edit: 2026-"}},
+                {
+                    "startIndex": 18,
+                    "endIndex": 20,
+                    "textRun": {"content": "11", "suggestedDeletionIds": ["suggest.2"]},
+                },
+                {"startIndex": 20, "endIndex": 26, "textRun": {"content": "12-04\n"}},
+            ]
+        },
+    }
+    assert find_header_last_edit_range(_doc_from_elements([p_mid])) is None

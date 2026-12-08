@@ -137,8 +137,9 @@ def gdocs_suggest_replace(
     occurrence: int = 1,
     tab_id: str | None = None,
     preserve_link: bool = True,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Submit a Suggested Edit replacing ``find`` with ``replace``.
+    """Submit a Suggested Edit replacing ``find`` with ``replace`` (leaves ``#last-edit`` untouched).
 
     Supports inline ``[Title](https://...)`` links. When ``preserve_link=True`` (default),
     replacing a uniformly linked span keeps its existing URL—pass ``preserve_link=False``
@@ -153,6 +154,7 @@ def gdocs_suggest_replace(
             occurrence=occurrence,
             tab_id=tab_id,
             preserve_link=preserve_link,
+            dry_run=dry_run,
         ).model_dump()
 
 
@@ -163,8 +165,9 @@ def gdocs_suggest_insert(
     text: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Submit a Suggested Insertion immediately after ``after`` (supports inline ``[Title](https://...)`` links)."""
+    """Submit a Suggested Insertion immediately after ``after`` (supports inline ``[Title](https://...)`` links; leaves ``#last-edit`` untouched)."""
     with _client() as client:
         return client.insert_after(
             doc_id_or_url,
@@ -173,6 +176,7 @@ def gdocs_suggest_insert(
             write_mode="SUGGEST",
             occurrence=occurrence,
             tab_id=tab_id,
+            dry_run=dry_run,
         ).model_dump()
 
 
@@ -184,8 +188,9 @@ def gdocs_edit_replace(
     occurrence: int = 1,
     tab_id: str | None = None,
     preserve_link: bool = True,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Directly replace live text (writeMode=EDIT).
+    """Directly replace live text (writeMode=EDIT) and stamp the header ``#last-edit`` date when present.
 
     Supports inline ``[Title](https://...)`` links. When ``preserve_link=True`` (default),
     replacing a uniformly linked span keeps its existing URL—pass ``preserve_link=False``
@@ -200,6 +205,7 @@ def gdocs_edit_replace(
             occurrence=occurrence,
             tab_id=tab_id,
             preserve_link=preserve_link,
+            dry_run=dry_run,
         ).model_dump()
 
 
@@ -210,8 +216,9 @@ def gdocs_edit_insert(
     text: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Directly insert live text after ``after`` (writeMode=EDIT; supports inline ``[Title](https://...)`` links)."""
+    """Directly insert live text after ``after`` (writeMode=EDIT; stamps header ``#last-edit`` when present)."""
     with _client() as client:
         return client.insert_after(
             doc_id_or_url,
@@ -220,6 +227,7 @@ def gdocs_edit_insert(
             write_mode="EDIT",
             occurrence=occurrence,
             tab_id=tab_id,
+            dry_run=dry_run,
         ).model_dump()
 
 
@@ -229,14 +237,16 @@ def gdocs_edit_append(
     text: str,
     as_suggestion: bool = False,
     tab_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Append text to the end of a doc/tab (supports inline ``[Title](https://...)`` links; live edit by default)."""
+    """Append text to the end of a doc/tab (live edit stamps header ``#last-edit`` when present; ``as_suggestion=True`` leaves it untouched)."""
     with _client() as client:
         return client.append_text(
             doc_id_or_url,
             text=text,
             write_mode="SUGGEST" if as_suggestion else "EDIT",
             tab_id=tab_id,
+            dry_run=dry_run,
         ).model_dump()
 
 
@@ -246,14 +256,16 @@ def gdocs_replace_all(
     text: str,
     expected_revision_id: str | None = None,
     tab_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan). Fails closed if any Drive revision was edited by another account."""
+    """Replace body content below the first horizontal rule in one live edit (stamps header ``#last-edit`` when present). Fails closed if any Drive revision was edited by another account."""
     with _client() as client:
         return client.replace_all(
             doc_id_or_url,
             text=text,
             expected_revision_id=expected_revision_id,
             tab_id=tab_id,
+            dry_run=dry_run,
         ).model_dump()
 
 
@@ -264,8 +276,9 @@ def gdocs_edit_link(
     url: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Make an existing text span in the doc a clickable hyperlink."""
+    """Make an existing text span in the doc a clickable hyperlink (stamps header ``#last-edit`` when present)."""
     with _client() as client:
         return client.link_text(
             doc_id_or_url,
@@ -273,6 +286,7 @@ def gdocs_edit_link(
             url=url,
             occurrence=occurrence,
             tab_id=tab_id,
+            dry_run=dry_run,
         ).model_dump()
 
 

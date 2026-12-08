@@ -333,3 +333,105 @@ def test_export_parent_path_is_existing_file_exits_2_not_refused(
     assert rc == 2
     payload = json.loads(capsys.readouterr().out)
     assert payload["output_state"] == "error"
+
+
+def test_cli_direct_edit_dry_run_flags_and_last_edit_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nn_gdocs.google_docs_client import LastEditStamp
+
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    class _DryRunStub(_StubClient):
+        def _stamp_result(self, name: str, kw: dict[str, Any], *, write_mode: str) -> WriteResult:
+            recorded.append((name, kw))
+            dry = bool(kw.get("dry_run", False))
+            stamp = (
+                LastEditStamp(
+                    action="would_stamp" if dry else "stamp",
+                    previous="2026-12-04",
+                    date="2026-12-08",
+                    stamped=not dry,
+                )
+                if write_mode == "EDIT"
+                else None
+            )
+            return WriteResult(
+                document_id="DOC_1",
+                url="https://docs.google.com/document/d/DOC_1/edit",
+                write_mode=write_mode,
+                dry_run=dry,
+                last_edit=stamp,
+            )
+
+        def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._stamp_result("replace_text", kw, write_mode=kw.get("write_mode", "EDIT"))
+
+        def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._stamp_result("insert_after", kw, write_mode=kw.get("write_mode", "EDIT"))
+
+        def append_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._stamp_result("append_text", kw, write_mode=kw.get("write_mode", "EDIT"))
+
+        def replace_all(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._stamp_result("replace_all", kw, write_mode="EDIT")
+
+        def link_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._stamp_result("link_text", kw, write_mode="EDIT")
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", _DryRunStub)
+
+    for argv, expect_stamp in [
+        (["-a", "agy", "edit-replace", "DOC_1", "--find", "a", "--replace", "b", "--dry-run"], True),
+        (["-a", "agy", "edit-insert", "DOC_1", "--after", "a", "--text", "b", "--dry-run"], True),
+        (["-a", "agy", "edit-append", "DOC_1", "--text", "b", "--dry-run"], True),
+        (["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body", "--dry-run"], True),
+        (["-a", "agy", "edit-link", "DOC_1", "--text", "a", "--url", "https://example.com", "--dry-run"], True),
+        (["-a", "agy", "suggest-replace", "DOC_1", "--find", "a", "--replace", "b", "--dry-run"], False),
+        (["-a", "agy", "edit-append", "DOC_1", "--text", "b", "--suggest", "--dry-run"], False),
+    ]:
+        rc = cli.run_nn_gdocs_cli(argv)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["output_state"] == "ok"
+        assert out["dry_run"] is True
+        if expect_stamp:
+            assert out["last_edit"] == {
+                "action": "would_stamp",
+                "previous": "2026-12-04",
+                "date": "2026-12-08",
+                "stamped": False,
+            }
+        else:
+            assert out["last_edit"] is None
+    assert all(kw.get("dry_run") is True for _, kw in recorded)
+
+
+def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
+    from nn_gdocs.google_docs_client import LastEditStamp
+
+    class _McpStub(_StubClient):
+        def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+            mode = kw.get("write_mode", "EDIT")
+            dry = bool(kw.get("dry_run", False))
+            return WriteResult(
+                document_id="DOC_1",
+                url="https://docs.google.com/document/d/DOC_1/edit",
+                write_mode=mode,
+                dry_run=dry,
+                last_edit=(
+                    LastEditStamp(action="would_stamp" if dry else "stamp", previous="2026-12-04", date="2026-12-08", stamped=not dry)
+                    if mode == "EDIT"
+                    else None
+                ),
+            )
+
+    monkeypatch.setattr(mcp_mod, "_client", lambda: _McpStub())
+    out_edit = mcp_mod.gdocs_edit_replace("DOC_1", find="a", replace="b", dry_run=True)
+    assert out_edit["dry_run"] is True
+    assert out_edit["last_edit"]["action"] == "would_stamp"
+
+    out_suggest = mcp_mod.gdocs_suggest_replace("DOC_1", find="a", replace="b", dry_run=True)
+    assert out_suggest["dry_run"] is True
+    assert out_suggest["last_edit"] is None
