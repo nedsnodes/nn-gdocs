@@ -360,6 +360,32 @@ def test_watch_deletion_during_pending_entry_preserves_pending_and_reposted_entr
     assert out == f"{second}\n\n{first_reposted}\n"
 
 
+@pytest.mark.parametrize(
+    ("glitched_poll", "label"),
+    [
+        ("", "transient_empty_read"),
+        (BASE, "truncated_read"),
+        (
+            f"{BASE}\n[-SUGGESTED_DEL:[2026-12-08 11:20 PST — nn-leader → agy] Old entry.]\n",
+            "suggested_deletion_then_rejected",
+        ),
+        (
+            f"{BASE}\n[2026-12-08 [-SUGGESTED_DEL:11:20][+SUGGESTED_INS:11:21] PST — nn-leader → agy] Old entry.\n",
+            "suggested_edit_inside_header_then_rejected",
+        ),
+    ],
+)
+def test_watch_tombstones_prevent_spurious_rewake_when_seen_entry_returns_unchanged(
+    glitched_poll: str, label: str
+) -> None:
+    seen = "[2026-12-08 11:20 PST — nn-leader → agy] Old entry."
+    normal = f"{BASE}\n{seen}\n"
+    # Poll 0: normal; Poll 1: glitched/suggested so `seen` disappears; Polls 2-3: `seen` returns unchanged.
+    code, out = run([normal, glitched_poll, normal, normal], recipient="agy", once=False)
+    assert code is None, label
+    assert out == "", label
+
+
 def test_watch_multi_recipient_header_with_body_on_next_line_wakes_each_recipient() -> None:
     entry = (
         "[2026-12-08 10:45 PST — claude → agy, nn-leader]\n"

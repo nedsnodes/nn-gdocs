@@ -107,7 +107,9 @@ def new_entries(
 
     Entries are identified by their dated header only, compared as a multiset, so
     editing an old entry's text, or deleting it, never reports it as new, and two
-    entries with the same header count twice.
+    entries with the same header count twice. (If an entry is deleted and reposted
+    with the same header between two polls so it is never absent on a poll, the
+    repost looks like an in-place edit and is not reported.)
     """
     remaining = Counter(header for header, _ in previous)
     fresh: list[tuple[str, str]] = []
@@ -139,11 +141,17 @@ def watch(
 
     Holds each newly seen entry until its full text is identical on two consecutive polls
     so an entry still being written is never emitted half-finished. Separates multiple
-    emitted entries with a blank line. Returns 0 after emitting when ``once`` is set.
+    emitted entries with a blank line. Keeps a tombstone of each seen entry that disappears
+    from a read (e.g. transient empty/truncated read or a pending suggestion touching the
+    header) so if the same header returns with identical text it is restored silently, while
+    a repost with different text is reported once settled. (If a delete and repost with the
+    same header both land between two polls, the repost is not reported.) Returns 0 after
+    emitting when ``once`` is set.
     Returns 1 with an error line on ``out`` if the first read fails, or once
     ``max_errors`` later reads in a row fail, so a dead watcher never looks like a quiet doc.
     """
     baseline: list[tuple[str, str]] | None = None
+    tombstones: Counter[tuple[str, str]] = Counter()
     pending: list[tuple[str, str]] = []
     emitted_any = False
     failures = 0
@@ -179,7 +187,13 @@ def watch(
                 ready: list[tuple[str, str]] = []
                 next_pending: list[tuple[str, str]] = []
                 for entry_pair in unemitted:
-                    if prev_pending[entry_pair] > 0:
+                    if tombstones[entry_pair] > 0:
+                        # Same header returned with identical text after a transient
+                        # disappearance or rejected suggestion: restore silently.
+                        tombstones[entry_pair] -= 1
+                        if tombstones[entry_pair] == 0:
+                            del tombstones[entry_pair]
+                    elif prev_pending[entry_pair] > 0:
                         prev_pending[entry_pair] -= 1
                         ready.append(entry_pair)
                     else:
@@ -190,8 +204,8 @@ def watch(
                         print(file=out, flush=True)
                     print(entry_text, file=out, flush=True)
                     emitted_any = True
-                # Rebuild baseline from current minus still-pending entries so a
-                # deleted-and-reposted entry with the same header is reported again.
+                # Rebuild baseline from current minus still-pending entries and
+                # tombstone any previously seen entries whose headers dropped out.
                 pending_remaining = Counter(next_pending)
                 next_baseline: list[tuple[str, str]] = []
                 for entry_pair in current:
@@ -199,6 +213,9 @@ def watch(
                         pending_remaining[entry_pair] -= 1
                     else:
                         next_baseline.append(entry_pair)
+                dropped = new_entries(next_baseline, baseline)
+                if dropped:
+                    tombstones.update(dropped)
                 baseline = next_baseline
                 pending = next_pending
                 if ready and once:
