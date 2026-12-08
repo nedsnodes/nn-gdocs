@@ -127,7 +127,7 @@ class _StubClient:
         ["-a", "agy", "suggest-insert", "DOC_1", "--after", "a", "--text", "b"],
         ["-a", "agy", "edit-insert", "DOC_1", "--after", "a", "--text", "b"],
         ["-a", "agy", "edit-append", "DOC_1", "--text", "b"],
-        ["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body"],
+        ["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body", "--expected-revision-id", "rev-1"],
         ["-a", "agy", "edit-link", "DOC_1", "--text", "Doc", "--url", "https://example.com"],
         ["-a", "agy", "format-tables", "DOC_1", "--dry-run"],
         ["-a", "agy", "comment", "DOC_1", "--quote", "a", "--text", "note"],
@@ -386,7 +386,7 @@ def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.
         (["-a", "agy", "edit-replace", "DOC_1", "--find", "a", "--replace", "b", "--dry-run"], True),
         (["-a", "agy", "edit-insert", "DOC_1", "--after", "a", "--text", "b", "--dry-run"], True),
         (["-a", "agy", "edit-append", "DOC_1", "--text", "b", "--dry-run"], True),
-        (["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body", "--dry-run"], True),
+        (["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body", "--expected-revision-id", "rev-1", "--dry-run"], True),
         (["-a", "agy", "edit-link", "DOC_1", "--text", "a", "--url", "https://example.com", "--dry-run"], True),
         (["-a", "agy", "suggest-replace", "DOC_1", "--find", "a", "--replace", "b", "--dry-run"], False),
         (["-a", "agy", "edit-append", "DOC_1", "--text", "b", "--suggest", "--dry-run"], False),
@@ -729,3 +729,69 @@ def test_export_apply_retries_once_on_revision_mismatch_and_fails_on_persistent_
     out_fail = json.loads(capsys.readouterr().out)
     assert out_fail["output_state"] == "conflict"
     assert "revision changed" in out_fail["reasons"][0]
+
+
+def test_edit_replace_all_requires_expected_revision_id_and_refuses_moved_revision_even_when_revisions_list_shows_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import httpx
+
+    from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
+
+    # 1. CLI omits --expected-revision-id -> argparse exits 2 with empty stdout
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_nn_gdocs_cli(["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body"])
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().out == ""
+
+    # 2. revisions.list shows ONLY the caller (merged Drive revision), but documents.get revisionId moved -> exit 1 conflict
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda _acct: "agy")
+    batch_called = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal batch_called
+        url = str(req.url)
+        if "oauth2/v2/userinfo" in url:
+            return httpx.Response(200, json={"email": "agy@example.com"})
+        if "/revisions" in url:
+            return httpx.Response(
+                200,
+                json={"revisions": [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]},
+            )
+        if "docs.googleapis.com/v1/documents/DOC_MOVED" in url and req.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "documentId": "DOC_MOVED",
+                    "revisionId": "rev-moved-after-ned-typed",
+                    "tabs": [{"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": []}}}],
+                },
+            )
+        if ":batchUpdate" in url:
+            batch_called = True
+            return httpx.Response(200, json={})
+        raise AssertionError(f"Unexpected request: {req.method} {url}")
+
+    def make_client(account: str | None = None) -> GoogleDocsClient:
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_client)
+    monkeypatch.setattr(mcp_mod, "_client", lambda: make_client("agy"))
+
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "edit-replace-all", "DOC_MOVED", "--text", "Overwrite", "--expected-revision-id", "rev-before-ned"])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["output_state"] == "conflict"
+    assert "Revision mismatch" in payload["reasons"][0]
+    assert batch_called is False
+
+    # 3. MCP blank expected_revision_id raises ValueError without hitting network
+    with pytest.raises(ValueError, match="expected_revision_id"):
+        mcp_mod.gdocs_replace_all("DOC_MOVED", text="Overwrite", expected_revision_id="  ")
+    assert batch_called is False

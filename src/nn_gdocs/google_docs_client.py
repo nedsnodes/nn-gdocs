@@ -2082,7 +2082,13 @@ class GoogleDocsClient:
         return result.model_copy(update={"last_edit": stamp_info})
 
     def _verify_sole_editor(self, doc_id: str) -> None:
-        """Fail closed unless every Drive revision of `doc_id` was edited by this calling account."""
+        """Extra check: refuse if Drive ``revisions.list`` names another account on ``doc_id``.
+
+        Note: Google Drive merges revisions for Google Docs, so recent edits by another
+        account can sit inside a merged revision credited to the caller. Do not treat
+        this check as a safety guarantee; ``replace_all`` always requires
+        ``expected_revision_id`` and pins ``writeControl.requiredRevisionId``.
+        """
         caller_email = str(self.whoami().get("email") or "").strip().lower()
         if not caller_email:
             raise SoleEditorRefusedError(f"Refusing replace_all on {doc_id}: could not determine calling account email.")
@@ -2131,26 +2137,33 @@ class GoogleDocsClient:
         doc_id_or_url: str,
         *,
         text: str,
-        expected_revision_id: str | None = None,
+        expected_revision_id: str,
         tab_id: str | None = None,
         dry_run: bool = False,
     ) -> WriteResult:
         """Replace a working doc/tab body in one live edit (writeMode=EDIT).
 
-        Fails closed unless every Drive revision of the doc was edited solely by
-        the calling account (preventing accidental wipes of human-edited or shared
-        docs). Preserves everything up to and including the first horizontal rule
-        (keeping the header block intact) and replaces only the body below it.
-        Note: ``- `` list items stay literal text (no native bullets), tables are
-        not supported, and comments anchored in the old body become orphaned.
+        Requires ``expected_revision_id`` from a recent read and pins the ``batchUpdate``
+        with ``writeControl.requiredRevisionId`` so any edit since that read causes a
+        clean refusal. Also runs Drive ``revisions.list`` as an extra sole-editor check,
+        but because Drive merges Google Docs revisions, that check can miss recent edits
+        by others and is not a safety guarantee on its own.
+
+        Preserves everything up to and including the first horizontal rule (keeping the
+        header block intact) and replaces only the body below it. Note: ``- `` list items
+        stay literal text (no native bullets), tables are not supported, and comments
+        anchored in the old body become orphaned.
         """
+        if not isinstance(expected_revision_id, str) or not expected_revision_id.strip():
+            raise ValueError("replace_all requires a non-empty expected_revision_id from a recent read.")
+        expected_rev = expected_revision_id.strip()
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         self._verify_sole_editor(doc_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         current_rev = raw.get("revisionId")
-        if expected_revision_id is not None and current_rev != expected_revision_id:
+        if current_rev != expected_rev:
             raise RevisionConflictError(
-                f"Revision mismatch on {doc_id}: expected {expected_revision_id!r}, current is {current_rev!r}. Re-read the document before overwriting."
+                f"Revision mismatch on {doc_id}: expected {expected_rev!r}, current is {current_rev!r}. Re-read the document before overwriting."
             )
         start_idx = _body_start_after_first_hr(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
         end_idx, resolved_tab = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
@@ -2159,7 +2172,7 @@ class GoogleDocsClient:
             body_end=end_idx,
             body_start=start_idx,
             tab_id=resolved_tab,
-            required_revision_id=current_rev,
+            required_revision_id=expected_rev,
         )
         main_range = (start_idx, end_idx)
         stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
