@@ -15,7 +15,10 @@ section, an outline of the headings, or the last N characters.
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any
+
+from nn_gdocs.nn_gdocs_errors import TargetNotFoundError
 
 HEADING = re.compile(r"^(?P<marks>#{1,6})\s+(?P<title>.*\S)\s*$")
 
@@ -49,7 +52,12 @@ def trim_doc_read(
     open_threads = [t for t in result.get("suggestion_threads", []) if _is_open(t)]
     inline = result.get("suggestions", [])
     trimmed: dict[str, Any] = {
-        key: result[key] for key in ("document_id", "title", "revision_id", "tab_id", "tabs", "url") if key in result
+        "output_state": str(result.get("output_state") or "ok"),
+        **{
+            key: result[key]
+            for key in ("document_id", "title", "revision_id", "tab_id", "tabs", "url")
+            if key in result
+        },
     }
     trimmed["counts"] = {
         "open_comments": len(open_comments),
@@ -96,7 +104,7 @@ def extract_section(text: str, section: str) -> str:
                     break
             return "\n".join(lines[start:end]).strip()
     titles = [HEADING.match(line).group("title") for line, is_heading in marked if is_heading]
-    raise ValueError(f"No heading contains {section!r}. Headings: {titles}")
+    raise TargetNotFoundError(f"No heading contains {section!r}. Headings: {titles}")
 
 
 def _lines_with_headings(text: str) -> list[tuple[str, bool]]:
@@ -118,3 +126,8 @@ def _lines_with_headings(text: str) -> list[tuple[str, bool]]:
 def _is_open(thread: dict[str, Any]) -> bool:
     # Docs API comments and suggestion threads carry status OPEN or RESOLVED.
     return thread.get("status", "OPEN") == "OPEN"
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
+    sys.exit(2)

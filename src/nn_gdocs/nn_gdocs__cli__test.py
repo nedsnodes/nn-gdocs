@@ -1,0 +1,335 @@
+"""Tests for NN How to Write a Tool §3 conformance across nn-gdocs CLI and MCP."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Self
+
+import pytest
+
+from nn_gdocs import nn_gdocs__cli as cli
+from nn_gdocs import nn_gdocs_mcp_server as mcp_server
+from nn_gdocs.google_docs_client import GoogleDocsClient, WriteResult
+from nn_gdocs.nn_gdocs_errors import (
+    ApiNotFoundError,
+    ExportTargetExistsError,
+    RevisionConflictError,
+    SoleEditorRefusedError,
+    TargetNotFoundError,
+)
+
+
+class _StubClient:
+    def __init__(self, account: str | None = None, *, raise_exc: Exception | None = None) -> None:
+        self.account = account or "agy"
+        self.raise_exc = raise_exc
+        self.append_calls: list[str] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+    def _maybe_raise(self) -> None:
+        if self.raise_exc is not None:
+            raise self.raise_exc
+
+    def whoami(self) -> dict[str, Any]:
+        self._maybe_raise()
+        return {"output_state": "ok", "account": self.account, "email": "agent@example.com", "name": "Agent"}
+
+    def list_folder(self, _folder: str) -> list[dict[str, Any]]:
+        self._maybe_raise()
+        return [
+            {
+                "id": "DOC_1",
+                "name": "Doc One",
+                "mimeType": "application/vnd.google-apps.document",
+                "modifiedTime": "2026-12-08T00:00:00Z",
+                "webViewLink": "https://example.com/doc1",
+            }
+        ]
+
+    def read_doc(self, _doc: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        self._maybe_raise()
+        return {
+            "output_state": "ok",
+            "document_id": "DOC_1",
+            "title": "Doc One",
+            "text": "Hello",
+            "comments": [],
+            "suggestions": [],
+            "suggestion_threads": [],
+            "links": [],
+        }
+
+    def export_markdown(self, _doc: str, **_kw: Any) -> dict[str, Any]:
+        self._maybe_raise()
+        return {"output_state": "ok", "document_id": "DOC_1", "markdown": "# Hello", "bytes": 7}
+
+    def create_doc(self, title: str, **_kw: Any) -> dict[str, Any]:
+        self._maybe_raise()
+        return {"output_state": "ok", "changed": True, "document_id": "DOC_NEW", "title": title}
+
+    def _write(self, mode: str = "EDIT") -> WriteResult:
+        self._maybe_raise()
+        return WriteResult(document_id="DOC_1", url="https://example.com/doc1", write_mode=mode, revision_id="r2")
+
+    def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+        return self._write(kw.get("write_mode", "EDIT"))
+
+    def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
+        return self._write(kw.get("write_mode", "EDIT"))
+
+    def append_text(self, _doc: str, **kw: Any) -> WriteResult:
+        self._maybe_raise()
+        self.append_calls.append(kw["text"])
+        return self._write(kw.get("write_mode", "EDIT"))
+
+    def replace_all(self, _doc: str, **_kw: Any) -> WriteResult:
+        return self._write("EDIT")
+
+    def link_text(self, _doc: str, **_kw: Any) -> WriteResult:
+        return self._write("EDIT")
+
+    def format_tables(self, _doc: str, **kw: Any) -> dict[str, Any]:
+        self._maybe_raise()
+        return {"output_state": "ok", "dry_run": kw.get("dry_run", False), "changed": False, "tables": []}
+
+    def comment(self, _doc: str, **_kw: Any) -> WriteResult:
+        return self._write("COMMENT")
+
+    def reply(self, _doc: str, **_kw: Any) -> WriteResult:
+        return self._write("COMMENT")
+
+    def reject_suggestion(self, _doc: str, **_kw: Any) -> WriteResult:
+        return self._write("EDIT")
+
+    def delete_suggestion(self, _doc: str, **_kw: Any) -> WriteResult:
+        return self._write("EDIT")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["auth", "list"],
+        ["-a", "agy", "auth", "whoami"],
+        ["-a", "agy", "list-folder", "FOLDER_1"],
+        ["-a", "agy", "read", "DOC_1"],
+        ["-a", "agy", "export", "DOC_1"],
+        ["-a", "agy", "create", "--title", "New Doc", "--folder", "FOLDER_1"],
+        ["-a", "agy", "suggest-replace", "DOC_1", "--find", "a", "--replace", "b"],
+        ["-a", "agy", "edit-replace", "DOC_1", "--find", "a", "--replace", "b"],
+        ["-a", "agy", "suggest-insert", "DOC_1", "--after", "a", "--text", "b"],
+        ["-a", "agy", "edit-insert", "DOC_1", "--after", "a", "--text", "b"],
+        ["-a", "agy", "edit-append", "DOC_1", "--text", "b"],
+        ["-a", "agy", "edit-replace-all", "DOC_1", "--text", "body"],
+        ["-a", "agy", "edit-link", "DOC_1", "--text", "Doc", "--url", "https://example.com"],
+        ["-a", "agy", "format-tables", "DOC_1", "--dry-run"],
+        ["-a", "agy", "comment", "DOC_1", "--quote", "a", "--text", "note"],
+        ["-a", "agy", "reply", "DOC_1", "--comment-id", "c1", "--text", "ok"],
+        ["-a", "agy", "reject-suggestion", "DOC_1", "--suggestion-id", "suggest.1"],
+        ["-a", "agy", "delete-suggestion", "DOC_1", "--suggestion-id", "suggest.1"],
+        ["-a", "agy", "entry-post", "DOC_1", "--to", "nn-leader", "hello"],
+        ["-a", "agy", "entry-post", "DOC_1", "--to", "nn-leader", "--dry-run", "hello"],
+    ],
+)
+def test_every_non_streaming_subcommand_outputs_json_object_with_output_state_ok(
+    argv: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(tmp_path / "cfg"))
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+
+    rc = cli.run_nn_gdocs_cli(argv)
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert isinstance(payload, dict)
+    assert payload["output_state"] == "ok"
+    if argv[-2:] == ["--dry-run", "hello"]:
+        assert payload["dry_run"] is True
+        assert payload["changed"] is True
+        assert stub.append_calls == []
+
+
+def test_list_folder_cli_and_mcp_return_dict_with_output_state_and_files(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "list-folder", "FOLDER_1"]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["output_state"] == "ok"
+    assert cli_payload["folder_id"] == "FOLDER_1"
+    assert cli_payload["files"][0]["id"] == "DOC_1"
+
+    mcp_trimmed = mcp_server.gdocs_list_folder("FOLDER_1")
+    assert mcp_trimmed["output_state"] == "ok"
+    assert mcp_trimmed["folder_id"] == "FOLDER_1"
+    assert mcp_trimmed["files"] == [{"id": "DOC_1", "name": "Doc One", "modifiedTime": "2026-12-08T00:00:00Z"}]
+
+    mcp_full = mcp_server.gdocs_list_folder("FOLDER_1", include_links=True)
+    assert mcp_full["output_state"] == "ok"
+    assert mcp_full["files"][0]["webViewLink"] == "https://example.com/doc1"
+
+    mcp_dry = mcp_server.gdocs_entry_post("DOC_1", to="nn-leader", text="preview", dry_run=True)
+    assert mcp_dry["output_state"] == "ok"
+    assert mcp_dry["dry_run"] is True
+    assert stub.append_calls == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_rc", "expected_state"),
+    [
+        (TargetNotFoundError("Text 'missing' not found"), 1, "not_found"),
+        (ApiNotFoundError("HTTP 404 NOT_FOUND"), 1, "not_found"),
+        (RevisionConflictError("Revision mismatch on DOC_1"), 1, "conflict"),
+        (SoleEditorRefusedError("Edited by another account"), 1, "refused"),
+        (ExportTargetExistsError("Export target exists"), 1, "refused"),
+        (FileExistsError("Cannot mkdir parent: file exists"), 2, "error"),
+        (RuntimeError("HTTP 503 UNAVAILABLE"), 2, "error"),
+        (KeyError("unexpected internal bug"), 2, "error"),
+    ],
+)
+def test_cli_exit_code_mapping_and_top_level_catch(
+    exc: Exception,
+    expected_rc: int,
+    expected_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: _StubClient(account="agy", raise_exc=exc))
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "read", "DOC_1"])
+    assert rc == expected_rc
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["output_state"] == expected_state
+    assert payload["reasons"]
+    assert captured.err.startswith("nn-gdocs: ")
+    assert "Traceback" not in captured.err
+
+
+def test_help_prints_stdout_exit_0_and_usage_error_prints_empty_stdout_exit_2(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_help:
+        cli.run_nn_gdocs_cli(["--help"])
+    assert exc_help.value.code == 0
+    help_out = capsys.readouterr()
+    assert "Exit 0" in " ".join(help_out.out.split())
+    assert help_out.err == ""
+
+    with pytest.raises(SystemExit) as exc_usage:
+        cli.run_nn_gdocs_cli(["read"])
+    assert exc_usage.value.code == 2
+    usage_out = capsys.readouterr()
+    assert usage_out.out == ""
+    assert "usage:" in usage_out.err
+
+
+def test_auth_status_config_error_exits_2_with_error_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken_cfg() -> Path:
+        raise OSError("unreadable config dir")
+
+    monkeypatch.setattr(cli, "config_dir", broken_cfg)
+    rc = cli.run_nn_gdocs_cli(["auth", "status"])
+    assert rc == 2
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["output_state"] == "error"
+    assert payload["ok"] is False
+    assert captured.err.startswith("nn-gdocs: ")
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["nn_gdocs.coordination_doc_entry_post", "nn_gdocs.coordination_doc_entries_watch"],
+)
+def test_inner_modules_refuse_direct_execution_with_exit_2(module: str) -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", module],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert done.stderr.startswith("nn-gdocs: Run the CLI instead:")
+
+
+def test_real_client_http_404_maps_to_api_not_found_exit_1_with_account_hint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+
+    def make_404_client(account: str | None = None) -> GoogleDocsClient:
+        transport = httpx.MockTransport(
+            lambda _req: httpx.Response(404, json={"error": {"status": "NOT_FOUND", "message": "not found"}})
+        )
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
+
+    # 1. Direct client checks on both _request (read_doc) and _request_text (export_markdown).
+    with make_404_client("agy") as client:
+        with pytest.raises(ApiNotFoundError, match=r"wrong -a / --account"):
+            client.read_doc("DOC_MISSING")
+        with pytest.raises(ApiNotFoundError, match=r"wrong -a / --account"):
+            client.export_markdown("DOC_MISSING")
+
+    # 2. Through CLI: exit 1, output_state="not_found", wrong -a hint in reasons + stderr.
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_404_client)
+    rc_read = cli.run_nn_gdocs_cli(["-a", "agy", "read", "DOC_MISSING"])
+    assert rc_read == 1
+    cap_read = capsys.readouterr()
+    out_read = json.loads(cap_read.out)
+    assert out_read["output_state"] == "not_found"
+    assert "wrong -a / --account" in out_read["reasons"][0]
+    assert cap_read.err.startswith("nn-gdocs: ")
+
+    rc_exp = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_MISSING"])
+    assert rc_exp == 1
+    out_exp = json.loads(capsys.readouterr().out)
+    assert out_exp["output_state"] == "not_found"
+    assert "wrong -a / --account" in out_exp["reasons"][0]
+
+
+def test_export_parent_path_is_existing_file_exits_2_not_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    class _DummyCreds:
+        valid = True
+        token = "fake-token"
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda _acct, **_kw: _DummyCreds())
+
+    def make_export_client(account: str | None = None) -> GoogleDocsClient:
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, text="# Title\n"))
+        return GoogleDocsClient(account=account or "agy", http_client=httpx.Client(transport=transport))
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", make_export_client)
+    blocker = tmp_path / "a"
+    blocker.write_text("i am a file, not a dir", encoding="utf-8")
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "export", "DOC_1", "-o", str(blocker / "b.md")])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["output_state"] == "error"

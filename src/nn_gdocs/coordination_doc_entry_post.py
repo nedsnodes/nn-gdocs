@@ -16,13 +16,14 @@ split an entry or spoof another sender).
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from nn_gdocs.agent_oauth_tokens import _validate_account_name
 from nn_gdocs.coordination_doc_entries_watch import _HEADER
-from nn_gdocs.google_docs_client import WriteResult
+from nn_gdocs.google_docs_client import WriteResult, doc_url, extract_doc_id
 
 _VALID_TZ_RE = re.compile(r"^[A-Za-z]{2,5}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -135,9 +136,10 @@ def post_entry(
     body: str,
     sender: str | None = None,
     tab_id: str | None = None,
+    dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build a dated addressed entry and append it to ``doc_id_or_url``."""
+    """Build a dated addressed entry and append it to ``doc_id_or_url`` (or preview if ``dry_run``)."""
     effective_sender = client.account if sender is None else sender
     header, timestamp, clean_sender, clean_recipients, entry_text = format_entry(
         sender=effective_sender,
@@ -145,6 +147,21 @@ def post_entry(
         body=body,
         now=now,
     )
+    if dry_run:
+        doc_id = extract_doc_id(doc_id_or_url)
+        return {
+            "output_state": "ok",
+            "dry_run": True,
+            "changed": True,
+            "header": header,
+            "account": client.account,
+            "sender": clean_sender,
+            "recipients": list(clean_recipients),
+            "timestamp": timestamp,
+            "document_id": doc_id,
+            "revision_id": None,
+            "url": doc_url(doc_id),
+        }
     res = client.append_text(
         doc_id_or_url,
         text=f"\n{entry_text}",
@@ -152,6 +169,9 @@ def post_entry(
         tab_id=tab_id,
     )
     return {
+        "output_state": "ok",
+        "dry_run": False,
+        "changed": True,
         "header": header,
         "account": client.account,
         "sender": clean_sender,
@@ -161,3 +181,8 @@ def post_entry(
         "revision_id": res.revision_id,
         "url": res.url,
     }
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs entry-post --help\n")
+    sys.exit(2)

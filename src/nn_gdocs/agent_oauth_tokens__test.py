@@ -286,12 +286,14 @@ def test_api_failure_body_secrets_never_leak_to_stdout_or_stderr(
     assert "SUPER_SECRET_API_BODY_VALUE" not in cap.out
     assert "SUPER_SECRET_API_BODY_VALUE" not in cap.err
     parsed = json.loads(cap.out)
+    assert parsed["output_state"] == "unhealthy"
     assert parsed["ok"] is False
     assert "UNAUTHENTICATED" in parsed["accounts"][0]["error"]
 
     # Explicit empty -a "" must fail instead of falling through to all accounts
     assert cli.run_nn_gdocs_cli(["-a", "", "auth", "status"]) == 1
     empty_flag = json.loads(capsys.readouterr().out)
+    assert empty_flag["output_state"] == "unhealthy"
     assert empty_flag["ok"] is False
     assert empty_flag["accounts"][0]["status"] == "error"
 
@@ -325,6 +327,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     # Empty accounts -> valid JSON + exit 1
     assert cli.run_nn_gdocs_cli(["auth", "status"]) == 1
     out_empty = json.loads(capsys.readouterr().out)
+    assert out_empty["output_state"] == "unhealthy"
     assert out_empty["ok"] is False
     assert out_empty["accounts"] == []
 
@@ -359,6 +362,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     assert cli.run_nn_gdocs_cli(["auth", "status"]) == 0
     captured = capsys.readouterr()
     parsed = json.loads(captured.out)
+    assert parsed["output_state"] == "ok"
     assert parsed["ok"] is True
     assert [a["account"] for a in parsed["accounts"]] == ["agy", "codex"]
     assert all(a["status"] == "ok" and a["has_refresh_token"] for a in parsed["accounts"])
@@ -381,6 +385,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
     assert cli.run_nn_gdocs_cli(["auth", "status"]) == 1
     mixed_cap = capsys.readouterr()
     mixed = json.loads(mixed_cap.out)
+    assert mixed["output_state"] == "unhealthy"
     assert mixed["ok"] is False
     by_name = {a["account"]: a for a in mixed["accounts"]}
     assert by_name["agy"]["status"] == "ok"
@@ -396,8 +401,10 @@ def test_cli_prints_clean_stderr_no_traceback_on_auth_error(
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
     rc = cli.run_nn_gdocs_cli(["-a", "missing", "auth", "whoami"])
-    assert rc == 1
+    assert rc == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.startswith("Error: ")
+    parsed = json.loads(captured.out)
+    assert parsed["output_state"] == "error"
+    assert parsed["reasons"]
+    assert captured.err.startswith("nn-gdocs: ")
     assert "Traceback" not in captured.err

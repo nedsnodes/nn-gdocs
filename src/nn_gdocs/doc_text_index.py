@@ -8,8 +8,11 @@ never drift across formatting runs, tables, or Unicode characters.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Any
+
+from nn_gdocs.nn_gdocs_errors import TargetNotFoundError
 
 
 @dataclass(frozen=True)
@@ -82,11 +85,11 @@ def select_tab(
                 f"{t.get('tabProperties', {}).get('tabId')} ({t.get('tabProperties', {}).get('title')})"
                 for t in flat_tabs
             ]
-            raise ValueError(f"Tab {tab_id!r} not found. Available tabs: {', '.join(available)}")
+            raise TargetNotFoundError(f"Tab {tab_id!r} not found. Available tabs: {', '.join(available)}")
         first = flat_tabs[0]
         return first["documentTab"], first.get("tabProperties", {}).get("tabId")
     if tab_id is not None:
-        raise ValueError(f"Tab {tab_id!r} not found; document has no tabs.")
+        raise TargetNotFoundError(f"Tab {tab_id!r} not found; document has no tabs.")
     return doc, None
 
 
@@ -344,7 +347,7 @@ def find_text_range(
 
     tab_note = f" tab {resolved_tab_id!r}" if resolved_tab_id else ""
     if found_pos == -1:
-        raise ValueError(
+        raise TargetNotFoundError(
             f"Text {needle!r} (occurrence {occurrence}) not found in document{tab_note}."
         )
 
@@ -637,3 +640,8 @@ def render_document_markdown(
         "suggestion_threads": doc.get("suggestions", []),
         "comments": doc.get("comments", []),
     }
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
+    sys.exit(2)

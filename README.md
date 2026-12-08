@@ -137,7 +137,7 @@ approval_mode = "approve"
 
 ### MCP reads are trimmed to save agent context
 
-Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_list_folder` returns `id`, `name` and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
+Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` where each item in `files` holds `id`, `name`, and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
 
 ## 4. CLI Quick Reference
 
@@ -204,3 +204,17 @@ nn-gdocs -a agy watch <DOC_ID> --from claude --once
 ```
 
 Each read uses a fresh client, so the one-hour OAuth access token refreshes during long watches. If the first read fails (wrong doc ID, account or login), `watch` prints an error line and exits 1 at once; after that, it exits 1 with an error line once `--max-errors` reads in a row fail (default 5), so a dead watcher never looks like a quiet doc. Error lines go to stdout so watch-line harnesses see them.
+
+### Output, Exit Codes, and Caller Migration (§3)
+
+Every non-streaming `nn-gdocs` subcommand (and every MCP tool) conforms to the NN tool output convention:
+
+- **Stdout is one JSON object with `output_state`:** `"ok"` on success; `"unhealthy"` (`auth status`), `"not_found"`, `"conflict"` (revision mismatch), or `"refused"` (sole-editor or `overwrite=False` target-exists refusal) on exit `1`; `"error"` on exit `2` (with `"reasons": [...]`). `--help` prints text on stdout (exit `0`). `argparse` syntax/usage errors print nothing on stdout (exit `2`), while post-parse input validation errors (e.g. invalid handle, empty body, bad `--interval`) emit `{"output_state": "error", "reasons": [...]}` on stdout and exit `2`. `entry-post` prints compact single-line JSON. `watch` keeps its streaming form (multi-line entries separated by blank lines, single-line errors on stdout, exit `1` on read failure, exit `130` on `Ctrl-C`).
+- **`--dry-run`:** currently supported on `entry-post` and `format-tables`; adding `--dry-run` to the remaining write commands is a separate follow-up.
+- **Exit codes:** `0` succeeded, `1` clean refusal / target not found / `auth status` unhealthy, `2` usage error, bad arguments, missing account/token, API failure, or unexpected error (caught by a top-level handler so raw Python tracebacks never leak).
+- **Stderr prefix:** every diagnostic line written by `nn-gdocs` starts with `nn-gdocs: `.
+- **MCP tools:** return the same `dict` with `output_state` and raise on error.
+
+**Migrating existing callers:**
+1. **`list-folder` / `gdocs_list_folder`:** previously returned a bare JSON array `[...]`; now returns `{"output_state": "ok", "folder_id": "...", "files": [...]}`. Read `result["files"]` (or accept both `dict["files"]` and `list` during transition).
+2. **CLI error exit codes & stdout:** errors such as missing account/token, invalid flags, and Google API errors now exit **`2`** (previously `1`) and print `{"output_state": "error", "reasons": [...]}` on stdout alongside `nn-gdocs: ...` on stderr. Callers checking `returncode != 0` keep working; callers distinguishing clean refusals (`1`) from errors (`2`) can branch on exit code and `output_state`.

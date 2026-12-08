@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 from collections.abc import Callable
 from typing import Self
 
@@ -207,8 +208,11 @@ def test_multi_line_errors_print_as_one_line() -> None:
 def test_cli_watch_rejects_bad_interval_and_max_errors(
     flags: list[str], message: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert cli.run_nn_gdocs_cli(["watch", "DOC", *flags]) == 1
-    assert message in capsys.readouterr().err
+    assert cli.run_nn_gdocs_cli(["watch", "DOC", *flags]) == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith("nn-gdocs: ")
+    assert message in captured.err
+    assert json.loads(captured.out)["output_state"] == "error"
 
 
 def test_cli_watch_builds_a_fresh_client_per_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -414,8 +418,10 @@ def test_watch_with_recipient_wakes_only_on_directly_addressed_entries() -> None
 def test_cli_watch_to_flag_filters_by_recipient_and_rejects_empty(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert cli.run_nn_gdocs_cli(["watch", "DOC", "--to", "   "]) == 1
-    assert "--to must not be empty" in capsys.readouterr().err
+    assert cli.run_nn_gdocs_cli(["watch", "DOC", "--to", "   "]) == 2
+    captured = capsys.readouterr()
+    assert "--to must not be empty" in captured.err
+    assert json.loads(captured.out)["output_state"] == "error"
 
     to_agy = "[2026-12-08 09:50 PST — claude → agy] Ping agy."
     to_codex = "[2026-12-08 09:49 PST — claude → codex] Ping codex."
