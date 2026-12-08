@@ -429,6 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Do not preserve an existing hyperlink when replacing uniformly linked text.",
         )
+        rp.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Validate inputs and preview the edit (including any #last-edit stamp) without modifying the doc.",
+        )
 
     # suggest-insert / edit-insert
     for name, mode_desc in [
@@ -447,6 +452,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--occurrence", type=int, default=1, help="1-based occurrence (default: 1)."
         )
         ins.add_argument("--tab", help="Optional tab ID or title.")
+        ins.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Validate inputs and preview the insertion (including any #last-edit stamp) without modifying the doc.",
+        )
 
     # edit-append
     ap = sub.add_parser(
@@ -460,6 +470,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--suggest", action="store_true", help="Append as a Suggested Edit instead of live edit."
     )
     ap.add_argument("--tab", help="Optional tab ID or title.")
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs and preview the append (including any #last-edit stamp) without modifying the doc.",
+    )
 
     # edit-replace-all
     ra = sub.add_parser(
@@ -479,6 +494,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail cleanly if the document revision changed since this revision ID.",
     )
     ra.add_argument("--tab", help="Optional tab ID or title.")
+    ra.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run sole-editor/revision checks and preview the replace-all (including any #last-edit stamp) without modifying the doc.",
+    )
 
     # edit-link
     lk = sub.add_parser(
@@ -491,6 +511,11 @@ def build_parser() -> argparse.ArgumentParser:
     lk.add_argument("--url", required=True, help="Target URL.")
     lk.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
     lk.add_argument("--tab", help="Optional tab ID or title.")
+    lk.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs and preview the hyperlink (including any #last-edit stamp) without modifying the doc.",
+    )
 
     # format-tables
     ft = sub.add_parser(
@@ -649,6 +674,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 occurrence=args.occurrence,
                 tab_id=args.tab,
                 preserve_link=not args.no_preserve_link,
+                dry_run=args.dry_run,
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command in ("suggest-insert", "edit-insert"):
@@ -660,6 +686,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 write_mode=mode,
                 occurrence=args.occurrence,
                 tab_id=args.tab,
+                dry_run=args.dry_run,
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "edit-append":
@@ -668,6 +695,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 text=args.text,
                 write_mode="SUGGEST" if args.suggest else "EDIT",
                 tab_id=args.tab,
+                dry_run=args.dry_run,
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "edit-replace-all":
@@ -677,6 +705,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 text=new_text,
                 expected_revision_id=args.expected_revision_id,
                 tab_id=args.tab,
+                dry_run=args.dry_run,
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "edit-link":
@@ -686,6 +715,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 url=args.url,
                 occurrence=args.occurrence,
                 tab_id=args.tab,
+                dry_run=args.dry_run,
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "format-tables":

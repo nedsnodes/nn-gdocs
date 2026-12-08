@@ -1980,3 +1980,481 @@ def test_format_tables_error_paths_revision_guards_tabs_and_empty_doc() -> None:
     assert res_empty["changed"] is False
     assert res_empty["tables_formatted"] == 0
     assert all(":batchUpdate" not in url for _, url in calls)
+
+
+def _build_header_doc(
+    header_line: str,
+    body_line: str = "Body line alpha\n",
+    *,
+    with_hr: bool = True,
+    with_table: bool = False,
+    table_widths: tuple[float, float] = (250.0, 250.0),
+    pageless: bool = True,
+) -> dict[str, Any]:
+    """Build a valid UTF-16-indexed Google Doc dict for #last-edit stamping tests."""
+    content: list[dict[str, Any]] = [{"endIndex": 1, "sectionBreak": {}}]
+    idx = 1
+
+    def add_para(text: str, style: str = "NORMAL_TEXT") -> None:
+        nonlocal idx
+        end = idx + len(text.encode("utf-16-le")) // 2
+        content.append(
+            {
+                "startIndex": idx,
+                "endIndex": end,
+                "paragraph": {
+                    "paragraphStyle": {"namedStyleType": style},
+                    "elements": [{"startIndex": idx, "endIndex": end, "textRun": {"content": text}}],
+                },
+            }
+        )
+        idx = end
+
+    add_para(header_line)
+    if with_hr:
+        content.append(
+            {
+                "startIndex": idx,
+                "endIndex": idx + 2,
+                "paragraph": {
+                    "elements": [
+                        {"startIndex": idx, "endIndex": idx + 1, "horizontalRule": {}},
+                        {"startIndex": idx + 1, "endIndex": idx + 2, "textRun": {"content": "\n"}},
+                    ]
+                },
+            }
+        )
+        idx += 2
+    add_para(body_line)
+    if with_table:
+        t_start = idx
+        c00_s = idx + 3
+        c00_e = c00_s + 5
+        c01_s = c00_e + 2
+        c01_e = c01_s + 8
+        c10_s = c01_e + 3
+        c10_e = c10_s + 6
+        c11_s = c10_e + 2
+        c11_e = c11_s + 45
+        t_end = c11_e + 2
+        content.append(
+            {
+                "startIndex": t_start,
+                "endIndex": t_end,
+                "table": {
+                    "rows": 2,
+                    "columns": 2,
+                    "tableStyle": {
+                        "tableColumnProperties": [
+                            {"widthType": "FIXED_WIDTH", "width": {"magnitude": table_widths[0], "unit": "PT"}},
+                            {"widthType": "FIXED_WIDTH", "width": {"magnitude": table_widths[1], "unit": "PT"}},
+                        ]
+                    },
+                    "tableRows": [
+                        {
+                            "tableCells": [
+                                {"content": [{"startIndex": c00_s, "endIndex": c00_e, "paragraph": {"elements": [{"startIndex": c00_s, "endIndex": c00_e, "textRun": {"content": "Name\n"}}]}}]},
+                                {"content": [{"startIndex": c01_s, "endIndex": c01_e, "paragraph": {"elements": [{"startIndex": c01_s, "endIndex": c01_e, "textRun": {"content": "Summary\n"}}]}}]},
+                            ]
+                        },
+                        {
+                            "tableCells": [
+                                {"content": [{"startIndex": c10_s, "endIndex": c10_e, "paragraph": {"elements": [{"startIndex": c10_s, "endIndex": c10_e, "textRun": {"content": "Alpha\n"}}]}}]},
+                                {"content": [{"startIndex": c11_s, "endIndex": c11_e, "paragraph": {"elements": [{"startIndex": c11_s, "endIndex": c11_e, "textRun": {"content": "A longer prose summary for testing widths.\n"}}]}}]},
+                            ]
+                        },
+                    ],
+                },
+            }
+        )
+        idx = t_end
+        add_para("\n")
+
+    doc_style = {"documentFormat": {"documentMode": "PAGELESS"}} if pageless else {}
+    return {
+        "documentId": "DOC12345678901234567",
+        "title": "Test Doc",
+        "revisionId": "rev-10",
+        "tabs": [
+            {
+                "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                "documentTab": {"documentStyle": doc_style, "body": {"content": content}},
+            }
+        ],
+    }
+
+
+def test_direct_edit_replace_stamps_last_edit_and_orders_requests_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=current_doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # 1. Body edit -> main edit first (higher indices), header stamp second (lower indices)
+    res = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT")
+    assert res.last_edit is not None
+    assert res.last_edit.model_dump() == {
+        "action": "stamp",
+        "previous": "2026-12-04",
+        "date": "2026-12-08",
+        "stamped": True,
+    }
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "beta"
+    assert reqs[2]["insertText"]["text"] == "2026-12-08"
+
+    # 2. Edit BEFORE #last-edit on Line 1 (Owner: alice -> bob) -> stamp first (higher indices), main edit second
+    current_doc = _build_header_doc("Owner: alice · #last-edit: pending · #edit\n")
+    res_before = client.replace_text("DOC12345678901234567", find="alice", replace="bob", write_mode="EDIT")
+    assert res_before.last_edit is not None
+    assert res_before.last_edit.action == "stamp"
+    assert res_before.last_edit.previous == "pending"
+    reqs_before = sent[-1]["requests"]
+    assert reqs_before[0]["insertText"]["text"] == "2026-12-08"
+    assert reqs_before[2]["insertText"]["text"] == "bob"
+
+    # 3. Direct edit overlapping #last-edit value -> skipped_overlap, only caller's edit sent
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
+    res_overlap = client.replace_text(
+        "DOC12345678901234567", find="#last-edit: 2026-12-04", replace="#last-edit: 2026-12-07", write_mode="EDIT"
+    )
+    assert res_overlap.last_edit is not None
+    assert res_overlap.last_edit.action == "skipped_overlap"
+    assert res_overlap.last_edit.stamped is False
+    assert len(sent[-1]["requests"]) == 2
+
+    # 4. Already today -> unchanged, no stamp requests added
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-08 · #edit\n")
+    res_same = client.replace_text("DOC12345678901234567", find="alpha", replace="gamma", write_mode="EDIT")
+    assert res_same.last_edit is not None
+    assert res_same.last_edit.action == "unchanged"
+    assert res_same.last_edit.stamped is False
+    assert len(sent[-1]["requests"]) == 2
+
+    # 5. Missing #last-edit in header -> missing, never added
+    current_doc = _build_header_doc("Owner: alice · #edit\n")
+    res_missing = client.replace_text("DOC12345678901234567", find="alpha", replace="delta", write_mode="EDIT")
+    assert res_missing.last_edit is not None
+    assert res_missing.last_edit.action == "missing"
+    assert res_missing.last_edit.previous is None
+    assert res_missing.last_edit.stamped is False
+    assert len(sent[-1]["requests"]) == 2
+
+    # 6. Dry-run previews would_stamp and sends zero batchUpdate requests
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
+    before_count = len(sent)
+    res_dry = client.replace_text(
+        "DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT", dry_run=True
+    )
+    assert len(sent) == before_count
+    assert res_dry.dry_run is True
+    assert res_dry.last_edit is not None
+    assert res_dry.last_edit.model_dump() == {
+        "action": "would_stamp",
+        "previous": "2026-12-04",
+        "date": "2026-12-08",
+        "stamped": False,
+    }
+
+
+def test_direct_edit_insert_append_link_replace_all_stamp_last_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and "userinfo" in url:
+            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy"})
+        if request.method == "GET" and "/revisions" in url:
+            return httpx.Response(
+                200,
+                json={"revisions": [{"id": "1", "lastModifyingUser": {"emailAddress": "agy@example.com"}}]},
+            )
+        if request.method == "GET":
+            return httpx.Response(200, json=current_doc)
+        if request.method == "POST" and ":batchUpdate" in url:
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # insert_after EDIT stamps
+    res_ins = client.insert_after("DOC12345678901234567", after="alpha", text=" more", write_mode="EDIT")
+    assert res_ins.last_edit is not None and res_ins.last_edit.action == "stamp"
+    assert sent[-1]["requests"][-2]["insertText"]["text"] == "2026-12-08"
+
+    # append_text EDIT stamps and pins requiredRevisionId
+    res_app = client.append_text("DOC12345678901234567", text="Appended line", write_mode="EDIT")
+    assert res_app.last_edit is not None and res_app.last_edit.action == "stamp"
+    assert sent[-1]["writeControl"]["requiredRevisionId"] == "rev-10"
+    assert sent[-1]["requests"][-2]["insertText"]["text"] == "2026-12-08"
+
+    # link_text stamps
+    res_lnk = client.link_text("DOC12345678901234567", text="alpha", url="https://example.com")
+    assert res_lnk.last_edit is not None and res_lnk.last_edit.action == "stamp"
+    assert sent[-1]["requests"][0]["updateTextStyle"]["textStyle"]["link"]["url"] == "https://example.com"
+    assert sent[-1]["requests"][1]["insertText"]["text"] == "2026-12-08"
+
+    # replace_all WITH HR stamps header atomically
+    res_ra = client.replace_all("DOC12345678901234567", text="## New Body\nUpdated")
+    assert res_ra.last_edit is not None and res_ra.last_edit.action == "stamp"
+    assert sent[-1]["requests"][-2]["insertText"]["text"] == "2026-12-08"
+
+    # replace_all dry_run previews would_stamp with zero writes
+    before = len(sent)
+    res_ra_dry = client.replace_all("DOC12345678901234567", text="## New Body\nUpdated", dry_run=True)
+    assert len(sent) == before
+    assert res_ra_dry.dry_run is True
+    assert res_ra_dry.last_edit is not None and res_ra_dry.last_edit.action == "would_stamp"
+
+    # replace_all WITHOUT HR has no header rule -> missing (never stamps over replaced body)
+    current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_hr=False)
+    res_ra_no_hr = client.replace_all("DOC12345678901234567", text="Fresh full doc")
+    assert res_ra_no_hr.last_edit is not None and res_ra_no_hr.last_edit.action == "missing"
+    assert not any(
+        r.get("insertText", {}).get("text") == "2026-12-08" for r in sent[-1]["requests"]
+    )
+
+
+def test_format_tables_stamps_last_edit_only_when_changed_and_previews_in_dry_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    current_doc = _build_header_doc(
+        "Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_table=True, table_widths=(250.0, 250.0)
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=current_doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # 1. Dry-run when tables would change -> would_stamp, zero writes
+    dry = client.format_tables("DOC12345678901234567", dry_run=True)
+    assert sent == []
+    assert dry["changed"] is True
+    assert dry["last_edit"] == {
+        "action": "would_stamp",
+        "previous": "2026-12-04",
+        "date": "2026-12-08",
+        "stamped": False,
+    }
+
+    # 2. Live run when tables change -> atomic batchUpdate includes #last-edit stamp
+    live = client.format_tables("DOC12345678901234567", dry_run=False)
+    assert live["changed"] is True
+    assert live["last_edit"] == {
+        "action": "stamp",
+        "previous": "2026-12-04",
+        "date": "2026-12-08",
+        "stamped": True,
+    }
+    assert len(sent) == 1
+    assert sent[0]["writeControl"]["writeMode"] == "EDIT"
+    assert sent[0]["requests"][-2]["insertText"]["text"] == "2026-12-08"
+
+    # 3. Already-formatted tables (no changes) -> skipped_no_changes, zero writes
+    fitted = tuple(live["tables"][0]["widths_pt"])
+    current_doc = _build_header_doc(
+        "Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_table=True, table_widths=fitted
+    )
+    noop = client.format_tables("DOC12345678901234567", dry_run=False)
+    assert len(sent) == 1
+    assert noop["changed"] is False
+    assert noop["last_edit"] == {
+        "action": "skipped_no_changes",
+        "previous": "2026-12-04",
+        "date": "2026-12-08",
+        "stamped": False,
+    }
+
+
+def test_suggestions_and_comments_never_stamp_last_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #suggest\n")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    results = [
+        client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="SUGGEST"),
+        client.insert_after("DOC12345678901234567", after="alpha", text=" more", write_mode="SUGGEST"),
+        client.append_text("DOC12345678901234567", text="Appended", write_mode="SUGGEST"),
+        client.comment("DOC12345678901234567", quote="alpha", text="Comment"),
+        client.reply("DOC12345678901234567", comment_id="doco.1", text="Reply"),
+        client.reject_suggestion("DOC12345678901234567", suggestion_id="suggest.1"),
+        client.delete_suggestion("DOC12345678901234567", suggestion_id="suggest.2"),
+    ]
+    for res in results:
+        assert res.last_edit is None
+    for payload in sent:
+        assert not any(
+            r.get("insertText", {}).get("text") == "2026-12-08" for r in payload.get("requests", [])
+        )
+
+
+def _apply_utf16_text_requests(initial_text: str, requests: list[dict[str, Any]]) -> str:
+    """Simulate Google Docs sequential UTF-16 insertText/deleteContentRange requests (1-based index)."""
+    # Prefix with a 1-char placeholder for index 0 (Google Docs body text starts at index 1).
+    buf = "\x00" + initial_text
+    for req in requests:
+        if "insertText" in req:
+            ins = req["insertText"]
+            if "location" in ins:
+                idx = ins["location"]["index"]
+                buf = buf[:idx] + ins["text"] + buf[idx:]
+            elif "endOfSegmentLocation" in ins:
+                buf = buf[:-1] + ins["text"] + buf[-1:]
+        elif "deleteContentRange" in req:
+            rng = req["deleteContentRange"]["range"]
+            buf = buf[: rng["startIndex"]] + buf[rng["endIndex"] :]
+    return buf[1:]
+
+
+def test_last_edit_simulated_result_text_non_default_tab_and_insert_start_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    tab0_doc = _build_header_doc("Owner: alice · #last-edit: pending · #edit\n", body_line="Body alpha\n")
+    tab1_doc = _build_header_doc("Owner: bob · #last-edit: 2026-12-01 · #edit\n", body_line="Tab1 alpha\n")
+    multi_tab_doc = {
+        "documentId": "DOC12345678901234567",
+        "title": "Multi-tab",
+        "revisionId": "rev-20",
+        "tabs": [
+            tab0_doc["tabs"][0],
+            {
+                "tabProperties": {"tabId": "t.1", "title": "Second"},
+                "documentTab": tab1_doc["tabs"][0]["documentTab"],
+            },
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=multi_tab_doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-21"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+
+    # 1. Replace BEFORE length-changing #last-edit (pending -> 2026-12-08) yields exact resulting text
+    res1 = client.replace_text("DOC12345678901234567", find="alice", replace="alicia", write_mode="EDIT")
+    assert res1.last_edit is not None and res1.last_edit.action == "stamp"
+    initial0 = "Owner: alice · #last-edit: pending · #edit\n\x01\nBody alpha\n"
+    assert _apply_utf16_text_requests(initial0, sent[-1]["requests"]) == (
+        "Owner: alicia · #last-edit: 2026-12-08 · #edit\n\x01\nBody alpha\n"
+    )
+
+    # 2. Replace AFTER #last-edit on non-default tab t.1 stamps with tabId="t.1" and exact text
+    res2 = client.replace_text(
+        "DOC12345678901234567", find="alpha", replace="omega", write_mode="EDIT", tab_id="t.1"
+    )
+    assert res2.last_edit is not None and res2.last_edit.action == "stamp"
+    reqs2 = sent[-1]["requests"]
+    assert reqs2[2]["insertText"]["location"]["tabId"] == "t.1"
+    assert reqs2[3]["deleteContentRange"]["range"]["tabId"] == "t.1"
+    initial1 = "Owner: bob · #last-edit: 2026-12-01 · #edit\n\x01\nTab1 alpha\n"
+    assert _apply_utf16_text_requests(initial1, reqs2) == (
+        "Owner: bob · #last-edit: 2026-12-08 · #edit\n\x01\nTab1 omega\n"
+    )
+
+    # 3. insert_after at exact start of #last-edit value -> skipped_overlap
+    res3 = client.insert_after(
+        "DOC12345678901234567", after="#last-edit: ", text="X", write_mode="EDIT"
+    )
+    assert res3.last_edit is not None and res3.last_edit.action == "skipped_overlap"
+    assert res3.last_edit.stamped is False
+    assert len(sent[-1]["requests"]) == 1
+
+
+def test_stamped_append_retries_once_on_conflict_and_stamped_replace_surfaces_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    get_count = 0
+    post_payloads: list[dict[str, Any]] = []
+
+    def append_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_count
+        if request.method == "GET":
+            get_count += 1
+            if get_count == 1:
+                doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n")
+                doc["revisionId"] = "rev-stale"
+                return httpx.Response(200, json=doc)
+            # Concurrent writer already bumped revision and stamped today
+            doc2 = _build_header_doc("Owner: alice · #last-edit: 2026-12-08 · #edit\n")
+            doc2["revisionId"] = "rev-fresh"
+            return httpx.Response(200, json=doc2)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            body = json.loads(request.content.decode("utf-8"))
+            post_payloads.append(body)
+            if len(post_payloads) == 1:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}},
+                )
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-final"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(append_handler)
+    res = client.append_text("DOC12345678901234567", text="New entry", write_mode="EDIT")
+    assert get_count == 2
+    assert len(post_payloads) == 2
+    assert post_payloads[0]["writeControl"]["requiredRevisionId"] == "rev-stale"
+    assert "requiredRevisionId" not in post_payloads[1]["writeControl"]
+    assert res.last_edit is not None and res.last_edit.action == "unchanged"
+    assert res.revision_id == "rev-final"
+
+    # Stamped replace_text surfaces FAILED_PRECONDITION without silently retrying
+    replace_posts = 0
+
+    def replace_conflict_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal replace_posts
+        if request.method == "GET":
+            return httpx.Response(200, json=_build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n"))
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            replace_posts += 1
+            return httpx.Response(
+                400,
+                json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}},
+            )
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client2 = _make_mock_client(replace_conflict_handler)
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        client2.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT")
+    assert replace_posts == 1
