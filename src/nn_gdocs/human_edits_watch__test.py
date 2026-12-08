@@ -187,7 +187,8 @@ def _run_timeline(
             on_read(reads[0], current_state)
         if current_state["read_error"] is not None:
             raise current_state["read_error"]
-        return current_state["doc"]
+        override = current_state.pop("_override_return_doc", None)
+        return override if override is not None else current_state["doc"]
 
     out_buf = io.StringIO()
     err_buf = io.StringIO()
@@ -336,6 +337,30 @@ def test_concurrent_human_and_agent_edits_never_lose_human_answer_or_attribute_a
     assert rc_b == 0
     assert any(e["kind"] == "answer" and e["answer"] == "Yes" for e in ev_b)
 
+    # Case B2 (post-read race): read_raw_doc() returns v2 (agent edit only), THEN human saves v3
+    # BEFORE after_meta = probe_version() runs! Watcher MUST keep last_version=v2 so the next tick
+    # re-reads v3 and emits the human's answer instead of losing it!
+    def read_returns_v2_then_human_saves_v3(read_num: int, state: dict[str, Any]) -> None:
+        if read_num == 2:
+            # Return v2 doc on this read, while mutating live state to v3 for the post-read probe!
+            v2_doc = state["doc"]
+            state["doc"] = _user_tasks_doc(ans1="Saved after read")
+            state["version"] = "3"
+            state["user"] = _human_user()
+            state["_override_return_doc"] = v2_doc
+
+    rc_b2, ev_b2, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _agent_user(), "doc": _user_tasks_doc(extra_prose="agent edit")},
+            {"at": 20.0},
+            {"at": 210.0},
+        ],
+        init_doc=init,
+        on_read=read_returns_v2_then_human_saves_v3,
+    )
+    assert rc_b2 == 0
+    assert any(e["kind"] == "answer" and e["answer"] == "Saved after read" for e in ev_b2)
+
     # Case C (Scenario 5b): Clean agent prose edit (delta=1, post-read version unchanged)
     # while human answer is pending must NOT attribute agent prose to human.
     human_only = _user_tasks_doc(ans1="Yes")
@@ -356,7 +381,7 @@ def test_concurrent_human_and_agent_edits_never_lose_human_answer_or_attribute_a
 
     # Case D (Drive coalescing): Human types an Answer: and agent adds prose in the same ~15s window,
     # coalesced by Google Drive into a SINGLE +1 version bump attributed to the agent!
-    # Agent prose is silently absorbed, while the human Answer: is NEVER swallowed!
+    # Agent prose is silently absorbed, while the Answer: is NEVER swallowed and is tagged coalesced_with_agent_edit=True.
     coalesced = _user_tasks_doc(ans1="Yes even when coalesced", extra_prose="agent housekeeping")
     rc_d, ev_d, _ = _run_timeline(
         [
@@ -369,6 +394,7 @@ def test_concurrent_human_and_agent_edits_never_lose_human_answer_or_attribute_a
     assert len(ev_d) == 1
     assert ev_d[0]["kind"] == "answer"
     assert ev_d[0]["answer"] == "Yes even when coalesced"
+    assert ev_d[0]["coalesced_with_agent_edit"] is True
 
 
 def test_retraction_retype_updated_flag_and_title_edit_stability() -> None:
@@ -426,11 +452,11 @@ def test_state_file_persists_pending_answers_across_once_restart(tmp_path: Path)
     assert ev1[0]["settle_reason"] == "later_answer"
     assert state_file.exists()
 
-    # Corrupt or mismatched state file MUST fail loudly with exit 1 (one JSON error line + stderr), never silently reset!
+    # Corrupt, wrong-doc, or bad-nested-type state file MUST fail loudly with exit 2 (per NN Tool Writing__runbook §3)!
     corrupt_state = tmp_path / "corrupt-state.json"
     corrupt_state.write_text("{corrupt json", encoding="utf-8")
     rc_corrupt, ev_corrupt, err_corrupt = _run_timeline([], init_doc=init, state_file=corrupt_state)
-    assert rc_corrupt == 1
+    assert rc_corrupt == 2
     assert len(ev_corrupt) == 1 and ev_corrupt[0]["kind"] == "error"
     assert "Corrupt watch state file" in ev_corrupt[0]["reasons"][0]
     assert err_corrupt.startswith("nn-gdocs: ")
@@ -438,8 +464,25 @@ def test_state_file_persists_pending_answers_across_once_restart(tmp_path: Path)
     wrong_doc_state = tmp_path / "wrong-doc-state.json"
     wrong_doc_state.write_text(json.dumps({"document_id": "OTHER_DOC", "emitted_answers": {}, "tracked_comments": {}}), encoding="utf-8")
     rc_wrong, ev_wrong, _ = _run_timeline([], init_doc=init, state_file=wrong_doc_state)
-    assert rc_wrong == 1
+    assert rc_wrong == 2
     assert "belongs to document" in ev_wrong[0]["reasons"][0]
+
+    bad_nested_shas = tmp_path / "bad-shas-state.json"
+    bad_nested_shas.write_text(
+        json.dumps({"document_id": "DOC_USER_TASKS", "emitted_answers": {}, "tracked_comments": {}, "answer_body_shas": []}), encoding="utf-8"
+    )
+    rc_shas, ev_shas, _ = _run_timeline([], init_doc=init, state_file=bad_nested_shas)
+    assert rc_shas == 2
+    assert "answer_body_shas" in ev_shas[0]["reasons"][0]
+
+    bad_nested_replies = tmp_path / "bad-replies-state.json"
+    bad_nested_replies.write_text(
+        json.dumps({"document_id": "DOC_USER_TASKS", "emitted_answers": {}, "tracked_comments": {"c1": {"replies": []}}}),
+        encoding="utf-8",
+    )
+    rc_rep, ev_rep, _ = _run_timeline([], init_doc=init, state_file=bad_nested_replies)
+    assert rc_rep == 2
+    assert "replies" in ev_rep[0]["reasons"][0]
 
     # Run 2 restarts on the resulting doc with the same state_file -> MUST emit Item 2 ("A2"), NOT swallow it!
     rc2, ev2, _ = _run_timeline(
@@ -649,7 +692,7 @@ def test_resolve_ignored_accounts_cli_single_line_errors_print_state_and_mcp_pro
         assert json.loads(captured.out)["output_state"] == "error"
         assert captured.err.startswith("nn-gdocs: ")
 
-    # MCP gdocs_doc_probe + CLI --print-state
+    # MCP gdocs_probe_doc + CLI probe-doc + --print-state
     class _DummyCreds:
         valid = True
         token = "fake-token"

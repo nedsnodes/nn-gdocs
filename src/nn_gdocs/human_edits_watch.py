@@ -97,6 +97,7 @@ class PendingAnswer:
     updated: bool = False
     previous_answer: str | None = None
     last_unsettled_emitted_text: str | None = None
+    coalesced_with_agent_edit: bool = False
 
 
 @dataclass(frozen=True)
@@ -646,6 +647,25 @@ def _load_watch_state(state_file: Path, doc_id: str) -> dict[str, Any] | None:
         raise ValueError(f"Watch state file {state_file} belongs to document {raw.get('document_id')!r}, not {doc_id!r}.")
     if not isinstance(raw.get("emitted_answers", {}), dict) or not isinstance(raw.get("tracked_comments", {}), dict):
         raise TypeError(f"Corrupt watch state file {state_file}: emitted_answers and tracked_comments must be JSON objects.")
+    if not isinstance(raw.get("answer_body_shas", {}), dict):
+        raise TypeError(f"Corrupt watch state file {state_file}: answer_body_shas must be a JSON object.")
+    for cid, tc in (raw.get("tracked_comments") or {}).items():
+        if not isinstance(tc, dict):
+            raise TypeError(f"Corrupt watch state file {state_file}: tracked_comments[{cid!r}] must be a JSON object.")
+        replies = tc.get("replies", {})
+        if not isinstance(replies, dict):
+            raise TypeError(f"Corrupt watch state file {state_file}: tracked_comments[{cid!r}].replies must be a JSON object.")
+        for rid, val in replies.items():
+            if not isinstance(val, list) or len(val) < 2:
+                raise TypeError(f"Corrupt watch state file {state_file}: tracked_comments[{cid!r}].replies[{rid!r}] must be a [content, action] list.")
+    if "non_answer_lines" in raw and raw["non_answer_lines"] is not None and not isinstance(raw["non_answer_lines"], list):
+        raise TypeError(f"Corrupt watch state file {state_file}: non_answer_lines must be a JSON list.")
+    if "suggestions_by_id" in raw and raw["suggestions_by_id"] is not None:
+        if not isinstance(raw["suggestions_by_id"], dict):
+            raise TypeError(f"Corrupt watch state file {state_file}: suggestions_by_id must be a JSON object.")
+        for sid, s_val in raw["suggestions_by_id"].items():
+            if not isinstance(s_val, dict):
+                raise TypeError(f"Corrupt watch state file {state_file}: suggestions_by_id[{sid!r}] must be a JSON object.")
     return raw
 
 
@@ -920,7 +940,7 @@ def watch_human_edits(
         msg = f"state file error: {_one_line(exc)}"
         _log_err(f"human-edits-watch {msg}")
         _emit({"kind": "error", "output_state": "error", "reasons": [msg]})
-        return 1
+        return 2
     if saved is not None:
         startup_now = now()
         emitted_answers = {str(k): str(v) for k, v in (saved.get("emitted_answers") or {}).items()}
@@ -1066,11 +1086,11 @@ def watch_human_edits(
                     after_modifier = after_meta.get("last_modifying_user") if isinstance(after_meta.get("last_modifying_user"), dict) else {}
                     if after_version == curr_version and ignored_accounts.matches(after_modifier):
                         is_clean_agent = True
-                    else:
-                        if after_version is not None:
-                            curr_version = after_version
-                        if after_modifier:
-                            modifier = after_modifier
+                    elif after_modifier:
+                        # Do NOT advance curr_version to after_version: raw_doc may have been read
+                        # before after_version landed, so keeping curr_version forces the next tick
+                        # to re-read after_version cleanly instead of losing edits between read and probe.
+                        modifier = after_modifier
                 current = parse_doc_snapshot(
                     raw_doc,
                     comments=list(all_known_comments.values()),
@@ -1135,6 +1155,7 @@ def watch_human_edits(
                                 last_changed_at=tick_now,
                                 updated=bool(prev_emitted),
                                 previous_answer=prev_emitted or None,
+                                coalesced_with_agent_edit=True,
                             )
                             last_human_change_at = tick_now
                     else:
@@ -1143,10 +1164,12 @@ def watch_human_edits(
                         if existing.text != ans.text:
                             existing.text = ans.text
                             existing.last_changed_at = tick_now
+                            existing.coalesced_with_agent_edit = True
                             last_human_change_at = tick_now
             else:
                 # Human edit, or multi-edit / concurrent window where a human may have edited.
-                last_human_change_at = tick_now
+                if current.text_sha != last_read.text_sha or current.suggestions_sha != last_read.suggestions_sha:
+                    last_human_change_at = tick_now
                 if not ignored_accounts.matches(modifier):
                     last_human_author = _author_label(modifier)
 
@@ -1268,6 +1291,8 @@ def watch_human_edits(
                     if p.updated:
                         ev["updated"] = True
                         ev["previous_answer"] = p.previous_answer
+                    if p.coalesced_with_agent_edit:
+                        ev["coalesced_with_agent_edit"] = True
                     _emit(ev)
                     p.last_unsettled_emitted_text = p.text
                     emitted_this_tick = True
@@ -1286,6 +1311,8 @@ def watch_human_edits(
                 if p.updated:
                     ev["updated"] = True
                     ev["previous_answer"] = p.previous_answer
+                if p.coalesced_with_agent_edit:
+                    ev["coalesced_with_agent_edit"] = True
                 _emit(ev)
                 emitted_answers[p.key] = p.text
                 recent_human_answer_activity[p.key] = p.last_changed_at

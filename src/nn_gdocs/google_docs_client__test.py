@@ -1398,24 +1398,46 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
     }
     assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}
 
-    # 5. Concurrent edit landing between documents.get and batchUpdate returns 400 FAILED_PRECONDITION
-    #    -> mapped to RevisionConflictError (so CLI exits 1 conflict, not 2 error)!
-    def conflict_handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if request.method == "GET" and "userinfo" in url:
-            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Lerner"})
-        if request.method == "GET" and "/revisions" in url:
-            return httpx.Response(200, json={"revisions": rev_editors})
-        if request.method == "GET":
-            return handler(request)
-        if request.method == "POST" and ":batchUpdate" in url:
-            return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
-        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+    # 5. Concurrent edit landing between documents.get and batchUpdate:
+    #    both live Google Docs API's HTTP 400 INVALID_ARGUMENT ("The required revision ID '...' does not match...")
+    #    and HTTP 400 FAILED_PRECONDITION map to RevisionConflictError (exit 1 conflict, not 2 error),
+    #    while unrelated HTTP 400 INVALID_ARGUMENT or non-400 errors stay RuntimeError!
+    def _make_batch_error_client(status_code: int, err_status: str, err_msg: str) -> GoogleDocsClient:
+        def conflict_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if request.method == "GET" and ("userinfo" in url or "/revisions" in url):
+                return handler(request)
+            if request.method == "GET":
+                return handler(request)
+            if request.method == "POST" and ":batchUpdate" in url:
+                return httpx.Response(status_code, json={"error": {"code": status_code, "status": err_status, "message": err_msg}})
+            raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-    with pytest.raises(RevisionConflictError, match="Revision changed .* between read and write"):
-        _make_mock_client(conflict_handler).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
+        return _make_mock_client(conflict_handler)
 
-    # 6. Commenter-only account (documents.get omits revisionId) explains why clearly.
+    with pytest.raises(RevisionConflictError, match="HTTP 400"):
+        _make_batch_error_client(
+            400,
+            "INVALID_ARGUMENT",
+            "The required revision ID 'rev-current' does not match the latest revision.",
+        ).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
+
+    with pytest.raises(RevisionConflictError, match="HTTP 400"):
+        _make_batch_error_client(400, "FAILED_PRECONDITION", "revision mismatch").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+
+    # Non-400 FAILED_PRECONDITION or unrelated 400 INVALID_ARGUMENT must NOT be misclassified as RevisionConflictError.
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        _make_batch_error_client(500, "FAILED_PRECONDITION", "server fault").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        _make_batch_error_client(400, "INVALID_ARGUMENT", "Invalid index out of bounds").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+
+    # 6. Commenter-only account (documents.get omits revisionId) raises PermissionError (exit 2, NOT retryable conflict).
     def no_rev_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if request.method == "GET" and ("userinfo" in url or "/revisions" in url):
@@ -1424,7 +1446,7 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
             return httpx.Response(200, json={"documentId": "DOC12345678901234567", "body": {"content": []}})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-    with pytest.raises(RevisionConflictError, match="commenter-only access"):
+    with pytest.raises(PermissionError, match="commenter-only"):
         _make_mock_client(no_rev_handler).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
 
 
