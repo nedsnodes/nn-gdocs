@@ -79,6 +79,25 @@ def gdocs_read(
 
 
 @mcp.tool()
+def gdocs_doc_probe(
+    doc_id_or_url: str,
+    since_modified_time: str | None = None,
+    include_comments: bool = False,
+) -> dict[str, Any]:
+    """Lightweight Drive probe returning version, modified_time, last_modifying_user, and optionally comments.
+
+    Pass ``since_modified_time`` (RFC 3339 UTC timestamp) to include only comments modified since then,
+    or ``include_comments=True`` to return all comments. By default, returns only file version metadata.
+    """
+    with _client() as client:
+        return client.doc_probe(
+            doc_id_or_url,
+            since_modified_time=since_modified_time,
+            include_comments=include_comments,
+        )
+
+
+@mcp.tool()
 def gdocs_export_md(
     doc_id_or_url: str,
     output_path: str | None = None,

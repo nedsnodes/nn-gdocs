@@ -1701,6 +1701,108 @@ class GoogleDocsClient:
             "name": info.get("name"),
         }
 
+    def get_drive_user_identity(self) -> dict[str, Any]:
+        """Return the authenticated Drive user's displayName, emailAddress, and permissionId."""
+        data = self._request(
+            "GET",
+            "https://www.googleapis.com/drive/v3/about",
+            operation="drive.about.get",
+            params={"fields": "user(displayName,emailAddress,permissionId)"},
+        )
+        user = data.get("user") if isinstance(data, dict) else None
+        user = user if isinstance(user, dict) else {}
+        return {
+            "account": self.account,
+            "display_name": user.get("displayName"),
+            "email": user.get("emailAddress"),
+            "permission_id": user.get("permissionId"),
+        }
+
+    def probe_file_version(self, doc_id_or_url: str) -> dict[str, Any]:
+        """Lightweight Drive metadata probe returning version, modifiedTime, and lastModifyingUser."""
+        doc_id = extract_doc_id(doc_id_or_url)
+        data = self._request(
+            "GET",
+            f"{DRIVE_API}/{doc_id}",
+            operation="drive.files.get(version)",
+            params={
+                "fields": "id,name,version,modifiedTime,lastModifyingUser(displayName,emailAddress,permissionId)",
+                "supportsAllDrives": "true",
+            },
+        )
+        user = data.get("lastModifyingUser") if isinstance(data.get("lastModifyingUser"), dict) else {}
+        return {
+            "document_id": data.get("id") or doc_id,
+            "name": data.get("name"),
+            "version": str(data["version"]) if data.get("version") is not None else None,
+            "modified_time": data.get("modifiedTime"),
+            "last_modifying_user": {
+                "display_name": user.get("displayName"),
+                "email": user.get("emailAddress"),
+                "permission_id": user.get("permissionId"),
+            },
+        }
+
+    def list_comments_since(
+        self,
+        doc_id_or_url: str,
+        *,
+        start_modified_time: str | None = None,
+        page_size: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List non-deleted Drive comments (and replies) modified at or after ``start_modified_time``."""
+        doc_id = extract_doc_id(doc_id_or_url)
+        comments: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "includeDeleted": "false",
+                "pageSize": page_size,
+                "fields": (
+                    "nextPageToken,comments(id,createdTime,modifiedTime,resolved,deleted,"
+                    "quotedFileContent/value,author(displayName,emailAddress,permissionId,me),"
+                    "content,replies(id,createdTime,modifiedTime,deleted,action,"
+                    "author(displayName,emailAddress,permissionId,me),content))"
+                ),
+            }
+            if start_modified_time:
+                params["startModifiedTime"] = start_modified_time
+            if page_token:
+                params["pageToken"] = page_token
+            data = self._request(
+                "GET",
+                f"{DRIVE_API}/{doc_id}/comments",
+                operation="drive.comments.list",
+                params=params,
+            )
+            comments.extend(data.get("comments") or [])
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return comments
+
+    def doc_probe(
+        self,
+        doc_id_or_url: str,
+        *,
+        since_modified_time: str | None = None,
+        include_comments: bool = False,
+    ) -> dict[str, Any]:
+        """Single-shot lightweight probe returning Drive version metadata and optional recent comments.
+
+        Comments are fetched only when ``since_modified_time`` is provided or ``include_comments=True``,
+        so default metadata probes stay tiny and never dump every comment into agent context.
+        """
+        meta = self.probe_file_version(doc_id_or_url)
+        result: dict[str, Any] = {
+            "output_state": "ok",
+            **meta,
+            "url": doc_url(str(meta["document_id"])),
+        }
+        if since_modified_time is not None or include_comments:
+            result["comments"] = self.list_comments_since(doc_id_or_url, start_modified_time=since_modified_time)
+        return result
+
     def list_folder(self, folder_id_or_url: str, *, page_size: int = 100) -> list[dict[str, Any]]:
         """List all non-trashed files inside a shared Google Drive folder (paginated)."""
         folder_id = extract_folder_id(folder_id_or_url)
