@@ -15,6 +15,7 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from nn_gdocs.change_list_apply import apply_change_list
 from nn_gdocs.coordination_doc_entry_post import post_entry
 from nn_gdocs.doc_read_trim import trim_doc_read
 from nn_gdocs.google_docs_client import GoogleDocsClient
@@ -247,6 +248,33 @@ def gdocs_suggest_insert(
             tab_id=tab_id,
             dry_run=dry_run,
         ).model_dump()
+
+
+@_tool
+def gdocs_change_list_apply(
+    changes: list[dict[str, Any]],
+    doc_id_or_url: str | None = None,
+    mode: Literal["auto", "edit", "suggest"] = "auto",
+    tab_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Apply many changes to one doc in one call: one read, one write pinned to that read, one verify.
+
+    Prefer this over several gdocs_edit_* / gdocs_suggest_* / gdocs_comment / gdocs_reply calls, and
+    skip the read-back: each applied text change returns its edited ``paragraph``. Each change is
+    {"op": "replace", "find": T, "text": NEW, "occurrence": N?} (NEW "" deletes),
+    {"op": "insert_after", "find": T, "text": NEW}, {"op": "append", "text": NEW},
+    {"op": "comment", "find": T, "text": COMMENT}, or
+    {"op": "reply", "comment_id" or "suggestion_id": ID, "text": REPLY, "resolve": true?}, or
+    {"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL, ...]} (a new row below that row).
+    mode "auto" uses Suggested Edits when the doc's header line carries #suggest, else direct edits.
+    A change whose find text is missing, occurs several times without occurrence, or touches a
+    pending suggestion or another change is refused and listed with the reason; the rest are applied.
+    A change list may span docs: give each change a "doc" (ID or URL); doc_id_or_url is the default.
+    output_state: applied, partly_applied or refused (dry_run reports what a real run would).
+    """
+    with _client() as client:
+        return apply_change_list(client, changes, default_doc=doc_id_or_url, mode=mode, tab_id=tab_id, dry_run=dry_run)
 
 
 @_tool
