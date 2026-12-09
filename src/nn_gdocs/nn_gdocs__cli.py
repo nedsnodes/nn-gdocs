@@ -21,7 +21,8 @@ from nn_gdocs.agent_oauth_tokens import (
     token_path,
 )
 from nn_gdocs.change_list_apply import apply_change_list
-from nn_gdocs.coordination_doc_entries_watch import watch
+from nn_gdocs.coordination_doc_entries_watch import WatchState, watch
+from nn_gdocs.coordination_doc_entries_watch import default_state_file_path as default_watch_state_file_path
 from nn_gdocs.coordination_doc_entry_post import (
     normalize_entry_body,
     normalize_recipients,
@@ -187,6 +188,19 @@ def _run_watch(args: argparse.Namespace) -> int:
     if args.sender is not None and not args.sender.strip():
         raise ValueError("--from must not be empty.")
 
+    if args.no_state_file and args.state_file is not None:
+        raise ValueError("Cannot pass both --state-file and --no-state-file.")
+    sender = args.sender.strip() if args.sender is not None else None
+    recipient = args.recipient.strip() if args.recipient is not None else None
+    state = None
+    if not args.no_state_file:
+        # The tab a read uses: --tab, else a ?tab= in the URL, so watches on two tabs never share state.
+        doc_id, url_tab = extract_doc_and_tab(args.doc)
+        tab = args.tab or url_tab
+        scope = {"doc": doc_id, "tab": tab, "from": sender, "to": recipient}
+        path = args.state_file or default_watch_state_file_path(doc_id, tab, sender, recipient)
+        state = WatchState(path, scope)
+
     def read_text() -> str:
         with GoogleDocsClient(account=args.account) as client:
             return str(client.read_doc(args.doc, tab_id=args.tab)["text"])
@@ -194,12 +208,13 @@ def _run_watch(args: argparse.Namespace) -> int:
     try:
         return watch(
             read_text,
-            sender=args.sender.strip() if args.sender is not None else None,
-            recipient=args.recipient.strip() if args.recipient is not None else None,
+            sender=sender,
+            recipient=recipient,
             interval=args.interval,
             once=args.once,
             max_errors=args.max_errors,
             out=sys.stdout,
+            state=state,
         )
     except KeyboardInterrupt:
         return 130
@@ -430,6 +445,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--once",
         action="store_true",
         help="Exit 0 after the first read that finds new entries (prints every entry it found).",
+    )
+    wt.add_argument(
+        "--state-file",
+        type=Path,
+        help=(
+            "JSON file recording the entries already printed, so a restart (--once, a re-armed watcher) delivers "
+            "entries that were still settling or arrived in between, instead of skipping them "
+            "(default: ~/.local/state/nn-gdocs/watch/<doc>__tab-__from-__to-<recipient>.json)."
+        ),
+    )
+    wt.add_argument(
+        "--no-state-file",
+        action="store_true",
+        help="Start fresh from the live doc on every launch (entries posted while no watch ran are not printed).",
     )
     wt.add_argument(
         "--max-errors",

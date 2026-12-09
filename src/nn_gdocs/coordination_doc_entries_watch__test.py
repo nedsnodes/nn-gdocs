@@ -3,17 +3,27 @@ from __future__ import annotations
 import io
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Self
 
 import pytest
 
+from nn_gdocs import coordination_doc_entries_watch as watch_module
 from nn_gdocs import nn_gdocs__cli as cli
-from nn_gdocs.coordination_doc_entries_watch import dated_entries, new_entries, watch
+from nn_gdocs.coordination_doc_entries_watch import WatchState, dated_entries, default_state_file_path, new_entries, watch
 
 AGY_1 = "[2026-12-04 17:41 PST — agy] Sharp catches."
 CLAUDE_1 = "[2026-12-04 17:58 PST — claude] PASS 2 COMPLETE."
 AGY_2 = "[2026-12-04 20:26 PST — agy] ACTION COMPLETE."
 BASE = f"# Scratchpad\nintro\n{AGY_1}\nbody line\n{CLAUDE_1}\nmore body\n"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep every test's default watch state under tmp_path, never the real ~/.local/state."""
+    state_dir = tmp_path / "watch-state"
+    monkeypatch.setattr(watch_module, "DEFAULT_STATE_DIR", state_dir)
+    return state_dir
 
 
 class Stop(Exception):
@@ -417,3 +427,140 @@ def test_cli_watch_to_flag_filters_by_recipient_and_rejects_empty(monkeypatch: p
     code = cli.run_nn_gdocs_cli(["-a", "agy", "watch", "DOC", "--to", "agy", "--once", "--interval", "0"])
     assert code == 0
     assert capsys.readouterr().out.splitlines() == [to_agy]
+
+
+TO_ME_1 = "[2026-12-08 18:24 PST — maintenance-manager → agy] Please review PR 50."
+TO_ME_2 = "[2026-12-08 18:24 PST — prose-review-manager → agy, nn-leader] Please review PR 54."
+TO_ME_3 = "[2026-12-08 18:30 PST — tools-manager → agy] Please review PR 58."
+SCOPE: dict[str, str | None] = {"doc": "DOC", "tab": None, "from": None, "to": "agy"}
+
+
+def _state(tmp_path: Path, scope: dict[str, str | None] = SCOPE) -> WatchState:
+    return WatchState(tmp_path / "state.json", scope)
+
+
+def test_restart_between_two_entries_20s_apart_delivers_both(tmp_path: Path) -> None:
+    one = f"{BASE}{TO_ME_1}\n"
+    both = f"{one}{TO_ME_2}\n"
+    # Run 1: the first entry settles on the poll where the second (posted ~20 s later) first appears.
+    code, out = run([BASE, one, both], once=True, recipient="agy", state=_state(tmp_path))
+    assert (code, out) == (0, TO_ME_1 + "\n")
+    # Run 2 (the restart): the second entry, still settling when run 1 exited, is delivered.
+    code, out = run([both, both], once=True, recipient="agy", state=_state(tmp_path))
+    assert (code, out) == (0, TO_ME_2 + "\n")
+
+
+def test_entry_posted_while_no_watch_runs_is_delivered_on_restart(tmp_path: Path) -> None:
+    one = f"{BASE}{TO_ME_1}\n"
+    assert run([BASE, one, one], once=True, recipient="agy", state=_state(tmp_path))[0] == 0
+    gap = f"{one}{TO_ME_3}\n"
+    assert run([gap, gap], once=True, recipient="agy", state=_state(tmp_path)) == (0, TO_ME_3 + "\n")
+
+
+def test_without_a_state_file_the_first_run_baselines_silently_and_saves(tmp_path: Path) -> None:
+    text = f"{BASE}{TO_ME_1}\n"
+    assert run([text, text], recipient="agy", state=_state(tmp_path)) == (None, "")
+    saved = json.loads((tmp_path / "state.json").read_text())
+    assert saved["scope"] == SCOPE
+    assert [header for header, _sha in saved["seen"]] == ["[2026-12-08 18:24 PST — maintenance-manager → agy]"]
+
+
+def test_no_state_keeps_the_old_fresh_baseline_behaviour() -> None:
+    one = f"{BASE}{TO_ME_1}\n"
+    both = f"{one}{TO_ME_2}\n"
+    assert run([BASE, one, both], once=True, recipient="agy")[1] == TO_ME_1 + "\n"
+    assert run([both, both], recipient="agy") == (None, "")
+
+
+def test_saved_entry_missing_from_a_truncated_first_read_returns_silently(tmp_path: Path) -> None:
+    one = f"{BASE}{TO_ME_1}\n"
+    assert run([one, one], recipient="agy", state=_state(tmp_path)) == (None, "")
+    assert run([BASE, one, one], recipient="agy", state=_state(tmp_path)) == (None, "")
+
+
+def test_first_read_failure_with_saved_state_exits_one(tmp_path: Path) -> None:
+    text = f"{BASE}{TO_ME_1}\n"
+    run([text], recipient="agy", state=_state(tmp_path))
+    code, out = run([RuntimeError("bad login")], recipient="agy", state=_state(tmp_path))
+    assert code == 1
+    assert "first read failed" in out
+
+
+def test_state_file_for_another_watch_or_corrupt_is_refused(tmp_path: Path) -> None:
+    run([BASE], recipient="agy", state=_state(tmp_path))
+    with pytest.raises(ValueError, match="belongs to watch"):
+        run([BASE], recipient="codex", state=_state(tmp_path, {**SCOPE, "to": "codex"}))
+    (tmp_path / "state.json").write_text("{not json")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        run([BASE], recipient="agy", state=_state(tmp_path))
+    (tmp_path / "state.json").write_text(json.dumps({"version": 1, "scope": SCOPE, "seen": [["h"]]}))
+    with pytest.raises(ValueError, match="header, sha256"):
+        run([BASE], recipient="agy", state=_state(tmp_path))
+
+
+def test_default_state_paths_differ_by_recipient_sender_and_tab(_isolated_state_dir: Path) -> None:
+    paths = {
+        default_state_file_path("DOC", None, None, "agy"),
+        default_state_file_path("DOC", None, None, "codex"),
+        default_state_file_path("DOC", None, "agy", None),
+        default_state_file_path("DOC", "t.1", None, "agy"),
+    }
+    assert len(paths) == 4
+    assert all(p.parent == _isolated_state_dir for p in paths)
+
+
+def _fake_client(texts: list[str]) -> type:
+    queue = iter(texts)
+
+    class FakeClient:
+        def __init__(self, account: str | None = None) -> None:
+            pass
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def read_doc(self, _doc: str, *, tab_id: str | None = None) -> dict[str, str]:
+            text = next(queue, None)
+            if text is None:
+                raise RuntimeError("no more scripted reads")
+            return {"text": text}
+
+    return FakeClient
+
+
+def test_cli_watch_resumes_from_the_default_state_file(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], _isolated_state_dir: Path) -> None:
+    one = f"{BASE}{TO_ME_1}\n"
+    both = f"{one}{TO_ME_2}\n"
+    argv = ["-a", "claude", "watch", "https://docs.google.com/document/d/DOC123/edit", "--to", "agy", "--once", "--interval", "0"]
+    monkeypatch.setattr(cli, "GoogleDocsClient", _fake_client([BASE, one, both]))
+    assert cli.run_nn_gdocs_cli(argv) == 0
+    monkeypatch.setattr(cli, "GoogleDocsClient", _fake_client([both, both]))
+    assert cli.run_nn_gdocs_cli(argv) == 0
+    assert capsys.readouterr().out == TO_ME_1 + "\n" + TO_ME_2 + "\n"
+    assert [p.name for p in _isolated_state_dir.iterdir()] == ["DOC123__tab-__from-__to-agy.json"]
+
+
+def test_cli_watch_no_state_file_writes_nothing_and_both_flags_are_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], _isolated_state_dir: Path
+) -> None:
+    text = f"{BASE}{TO_ME_1}\n"
+    monkeypatch.setattr(cli, "GoogleDocsClient", _fake_client([text, f"{text}{TO_ME_2}\n", f"{text}{TO_ME_2}\n"]))
+    assert cli.run_nn_gdocs_cli(["watch", "DOC", "--to", "agy", "--once", "--interval", "0", "--no-state-file"]) == 0
+    assert not _isolated_state_dir.exists()
+    capsys.readouterr()
+    code = cli.run_nn_gdocs_cli(["watch", "DOC", "--state-file", "x.json", "--no-state-file"])
+    assert code == 2
+    assert "Cannot pass both" in capsys.readouterr().out
+
+
+def test_cli_watch_keeps_separate_state_for_url_tabs(monkeypatch: pytest.MonkeyPatch, _isolated_state_dir: Path) -> None:
+    text = f"{BASE}{TO_ME_1}\n"
+    for tab in ("t.a", "t.b"):
+        monkeypatch.setattr(cli, "GoogleDocsClient", _fake_client([text]))
+        url = f"https://docs.google.com/document/d/DOC123/edit?tab={tab}"
+        assert cli.run_nn_gdocs_cli(["watch", url, "--to", "agy", "--interval", "0", "--max-errors", "1"]) == 1
+    names = sorted(p.name for p in _isolated_state_dir.iterdir())
+    assert names == ["DOC123__tab-t.a__from-__to-agy.json", "DOC123__tab-t.b__from-__to-agy.json"]
