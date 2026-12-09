@@ -22,6 +22,7 @@ from nn_gdocs.google_docs_client import GoogleDocsClient
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
     TargetNotFoundError,
@@ -34,7 +35,7 @@ mcp = MCPServer("nn-gdocs")
 _REFUSALS: tuple[tuple[tuple[type[Exception], ...], str], ...] = (
     ((TargetNotFoundError, ApiNotFoundError), "not_found"),
     ((RevisionConflictError,), "conflict"),
-    ((SoleEditorRefusedError, ExportTargetExistsError), "refused"),
+    ((SoleEditorRefusedError, RenameRefusedError, ExportTargetExistsError), "refused"),
 )
 
 
