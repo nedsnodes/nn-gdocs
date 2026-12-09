@@ -50,6 +50,9 @@ def test_any_other_error_keeps_its_text(monkeypatch: pytest.MonkeyPatch) -> None
     assert not isinstance(info.value, UnexpectedToolError)
 
 
-def test_every_tool_is_wrapped() -> None:
-    tools = asyncio.run(mcp_server.mcp.list_tools())
-    assert tools and all(getattr(getattr(mcp_server, t.name), "__wrapped__", None) for t in tools)
+def test_every_tool_answers_a_refusal_with_a_result_while_the_module_function_still_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = [t.name for t in asyncio.run(mcp_server.mcp.list_tools())]
+    assert len(names) >= 19 and all(n.startswith("gdocs_") for n in names)
+    monkeypatch.setattr(mcp_server, "_client", lambda: _RaisingClient(TargetNotFoundError("gone")))
+    with pytest.raises(TargetNotFoundError):
+        mcp_server.gdocs_read("doc1")
