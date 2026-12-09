@@ -2300,10 +2300,10 @@ def test_direct_edit_insert_append_link_replace_all_stamp_last_edit(
     assert res_ra_dry.dry_run is True
     assert res_ra_dry.last_edit is not None and res_ra_dry.last_edit.action == "would_stamp"
 
-    # replace_all WITHOUT HR has no header rule -> missing (never stamps over replaced body)
+    # replace_all WITHOUT HR: the Owner: line is the header, but the replacement covers it, so it is never stamped
     current_doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n", with_hr=False)
     res_ra_no_hr = client.replace_all("DOC12345678901234567", text="Fresh full doc", expected_revision_id="rev-10")
-    assert res_ra_no_hr.last_edit is not None and res_ra_no_hr.last_edit.action == "missing"
+    assert res_ra_no_hr.last_edit is not None and res_ra_no_hr.last_edit.action == "skipped_overlap"
     assert not any(r.get("insertText", {}).get("text") == "2026-12-08" for r in sent[-1]["requests"])
 
 

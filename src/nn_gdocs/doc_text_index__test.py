@@ -1384,3 +1384,29 @@ def test_render_accepted_markdown_merges_emphasis_around_code_and_avoids_double_
     assert md == (
         "*(this doc exports to `docs/tags__glossary.md`)*\n\n**Requires `approval_mode`:** set in config.\n\n- Already dashed\n- -o sets output\n- \\- two\n"
     )
+
+
+def test_find_header_last_edit_range_reads_a_ruleless_index_line_only() -> None:
+    from nn_gdocs.doc_text_index import find_header_last_edit_range
+
+    # An instructions doc: no rule, the Index: line carries #last-edit, the body explains the tags.
+    p1, idx = _para("Index: NN Working Docs · Status: #placeholder · #edit · #last-edit: 2026-12-04\n", 1)
+    p2, idx = _para("Role\n", idx, style="HEADING_2")
+    p3, _ = _para("Stamp #last-edit: 2020-01-01 on every edit.\n", idx)
+    found = find_header_last_edit_range(_doc_from_elements([{"endIndex": 1, "sectionBreak": {}}, p1, p2, p3]))
+    assert found is not None and found[1] == "2026-12-04"
+
+    # Prose first, no Index:/Owner: line: never stamped.
+    p1, idx = _para("To mark freshness write #last-edit: pending in the header.\n", 1)
+    p2, _ = _para("More prose.\n", idx)
+    assert find_header_last_edit_range(_doc_from_elements([p1, p2])) is None
+
+    # The first Index: line is the header even when a later Owner: line carries #last-edit.
+    p1, idx = _para("Index: NN Home · #edit\n", 1)
+    p2, _ = _para("Owner: alice · #last-edit: 2026-12-04\n", idx)
+    assert find_header_last_edit_range(_doc_from_elements([p1, p2])) is None
+
+    # A table before the line ends the search.
+    tbl = {"startIndex": 1, "endIndex": 6, "table": {"tableRows": []}}
+    p1, _ = _para("Owner: alice · #last-edit: 2026-12-04\n", 6)
+    assert find_header_last_edit_range(_doc_from_elements([tbl, p1])) is None

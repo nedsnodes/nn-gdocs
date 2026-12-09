@@ -602,6 +602,63 @@ def _extract_header_elements(body_content: list[dict[str, Any]]) -> list[dict[st
     return header
 
 
+_HEADER_LINE_START_RE = re.compile(r"^(?:Index|Owner):")
+_HEADER_TAG_RE = re.compile(r"(?<![\w-])#[a-z]")
+
+
+def _header_line_without_rule(body_content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return ``[paragraph]`` for a ruleless doc's metadata line, or ``[]`` when it has none.
+
+    The line is the first of the first ``_MAX_HEADER_PARAGRAPHS`` non-empty top-level
+    paragraphs whose accepted text starts with ``Index:`` or ``Owner:`` and carries a
+    ``#tag``, in a doc with no horizontal rule in its first paragraphs (a doc with one has
+    a header rule, and the rule-based check governs). A table or table of contents before
+    the line ends the search. Body prose that
+    mentions a tag never matches, because it neither starts that way nor comes first.
+    """
+    if _has_rule_near_top(body_content):
+        # The doc has a header rule; the rule-based check governs, and it failed closed.
+        return []
+    non_empty = 0
+    for el in body_content:
+        if "sectionBreak" in el:
+            continue
+        if "paragraph" not in el:
+            return []
+        text, *_ = _build_char_index_map_with_links([el], skip_suggested_deletions=True, skip_suggested_insertions=True)
+        text = text.strip()
+        if not text:
+            continue
+        non_empty += 1
+        if non_empty > _MAX_HEADER_PARAGRAPHS:
+            return []
+        if _HEADER_LINE_START_RE.match(text) and _HEADER_TAG_RE.search(text):
+            return [el]
+    return []
+
+
+def _has_rule_near_top(body_content: list[dict[str, Any]]) -> bool:
+    """Return whether a horizontal rule comes within the first ``_MAX_HEADER_PARAGRAPHS`` + 1 non-empty paragraphs."""
+    non_empty = 0
+    for el in body_content:
+        para = el.get("paragraph")
+        if not isinstance(para, dict):
+            continue
+        elements = para.get("elements", [])
+        if any("horizontalRule" in pe for pe in elements):
+            return True
+        if "".join(pe.get("textRun", {}).get("content", "") for pe in elements).strip():
+            non_empty += 1
+            if non_empty > _MAX_HEADER_PARAGRAPHS:
+                return False
+    return False
+
+
+def header_block_elements(body_content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the doc's header: the block before its header rule, else its ruleless metadata line."""
+    return _extract_header_elements(body_content) or _header_line_without_rule(body_content)
+
+
 def find_header_last_edit_range(
     doc: dict[str, Any],
     *,
@@ -611,13 +668,14 @@ def find_header_last_edit_range(
     """Locate the ``#last-edit: <YYYY-MM-DD|pending>`` value span in the tab's header block.
 
     Returns ``(value_text_range, current_value)`` when a live, contiguous header
-    ``#last-edit`` metadata field is present before the first horizontal rule,
-    or ``None`` when the header has no such field (or when the doc lacks a
-    qualifying header rule, or when the field sits inside a pending suggestion).
+    ``#last-edit`` metadata field is present in the header (the block before the
+    first horizontal rule, or a ruleless doc's ``Index:``/``Owner:`` line), or
+    ``None`` when the header has no such field, the doc has no qualifying header,
+    or the field sits inside a pending suggestion.
     """
     doc_tab, resolved_tab_id = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     body_content = doc_tab.get("body", {}).get("content", [])
-    header_content = _extract_header_elements(body_content)
+    header_content = header_block_elements(body_content)
     if not header_content:
         return None
 
