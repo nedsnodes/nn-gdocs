@@ -2214,7 +2214,7 @@ class GoogleDocsClient:
             result = self.batch_update(doc_id, payload)
         return result.model_copy(update={"last_edit": stamp_info})
 
-    def _verify_sole_editor(self, doc_id: str) -> None:
+    def _verify_sole_editor(self, doc_id: str, *, action: str = "replace_all") -> None:
         """Extra check: refuse if Drive ``revisions.list`` names another account on ``doc_id``.
 
         Note: Google Drive merges revisions for Google Docs, so recent edits by another
@@ -2224,7 +2224,7 @@ class GoogleDocsClient:
         """
         caller_email = str(self.whoami().get("email") or "").strip().lower()
         if not caller_email:
-            raise SoleEditorRefusedError(f"Refusing replace_all on {doc_id}: could not determine calling account email.")
+            raise SoleEditorRefusedError(f"Refusing {action} on {doc_id}: could not determine calling account email.")
         revisions: list[dict[str, Any]] = []
         page_token: str | None = None
         while True:
@@ -2246,7 +2246,7 @@ class GoogleDocsClient:
                 break
 
         if not revisions:
-            raise SoleEditorRefusedError(f"Refusing replace_all on {doc_id}: Drive returned no revision history (fail closed).")
+            raise SoleEditorRefusedError(f"Refusing {action} on {doc_id}: Drive returned no revision history (fail closed).")
         other_editors: list[str] = []
         seen: set[str] = set()
         for rev in revisions:
@@ -2260,10 +2260,57 @@ class GoogleDocsClient:
                     other_editors.append(label)
         if other_editors:
             raise SoleEditorRefusedError(
-                f"Refusing replace_all on {doc_id}: document was edited by other account(s) "
-                f"({', '.join(other_editors)}) rather than solely by {caller_email}. "
-                "Use Suggested Edits or targeted edits instead."
+                f"Refusing {action} on {doc_id}: document was edited by other account(s) "
+                f"({', '.join(other_editors)}) rather than solely by {caller_email}."
+                + (" Use Suggested Edits or targeted edits instead." if action == "replace_all" else "")
             )
+
+    def trash_doc(self, doc_id_or_url: str, *, dry_run: bool = False) -> dict[str, Any]:
+        """Move a doc the calling account created, and only it has edited, to Drive Trash.
+
+        Refuses (``SoleEditorRefusedError``) unless the file is in My Drive (not a shared
+        drive), is owned by the caller, Drive says the caller can trash it, and every
+        revision is the caller's. Drive keeps a trashed file restorable for 30 days.
+        """
+        doc_id = extract_doc_id(doc_id_or_url)
+        meta = self._request(
+            "GET",
+            f"{DRIVE_API}/{doc_id}",
+            operation="drive.files.get(trash check)",
+            params={
+                "fields": "id,name,mimeType,trashed,ownedByMe,driveId,createdTime,owners(emailAddress),capabilities(canTrash)",
+                "supportsAllDrives": "true",
+            },
+        )
+        name = meta.get("name")
+        if meta.get("trashed"):
+            raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): it is already in the trash.")
+        if meta.get("driveId"):
+            raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): it is in a shared drive, which has no creator-owner to check.")
+        if meta.get("ownedByMe") is not True:
+            owners = ", ".join(str(o.get("emailAddress")) for o in meta.get("owners") or []) or "unknown"
+            raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): the calling account does not own it (owner: {owners}).")
+        if (meta.get("capabilities") or {}).get("canTrash") is not True:
+            raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): Drive says the calling account cannot trash it.")
+        self._verify_sole_editor(doc_id, action="trash")
+        if not dry_run:
+            self._request(
+                "PATCH",
+                f"{DRIVE_API}/{doc_id}",
+                operation="drive.files.update(trashed)",
+                params={"supportsAllDrives": "true", "fields": "id,trashed"},
+                json={"trashed": True},
+            )
+        return {
+            "output_state": "would_trash" if dry_run else "trashed",
+            "changed": not dry_run,
+            "dry_run": dry_run,
+            "document_id": doc_id,
+            "name": name,
+            "mime_type": meta.get("mimeType"),
+            "created_time": meta.get("createdTime"),
+            "restore": "Drive keeps it in the owner's Trash for 30 days; restore it from drive.google.com/drive/trash.",
+        }
 
     def replace_all(
         self,
