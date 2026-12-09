@@ -2554,9 +2554,16 @@ def test_stamped_append_retries_once_on_conflict_and_stamped_replace_surfaces_co
     assert replace_posts == 1
 
 
-def _trash_client(meta: dict, revisions: list[dict], sent: list[httpx.Request]) -> GoogleDocsClient:
+def _trash_client(meta: dict, revisions: list[dict], sent: list[httpx.Request], folders: dict[str, list[str]] | None = None) -> GoogleDocsClient:
+    """Mock Drive. ``folders`` maps a folder ID to its parents; any other folder ID is a 404."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(request)
+        file_id = request.url.path.rsplit("/", 1)[-1]
+        if file_id != meta.get("id") and not request.url.path.endswith("/revisions") and "userinfo" not in request.url.path:
+            if folders is not None and file_id in folders:
+                return httpx.Response(200, json={"id": file_id, "parents": folders[file_id]})
+            return httpx.Response(404, json={"error": {"message": "File not found"}})
         if "userinfo" in request.url.path:
             return httpx.Response(200, json={"email": "Me@Example.com"})
         if request.url.path.endswith("/revisions"):
@@ -2626,4 +2633,61 @@ def test_trash_doc_repeat_run_on_an_already_trashed_doc_succeeds_without_writing
     sent: list[httpx.Request] = []
     out = _trash_client({**_MINE, "trashed": True}, _MY_REVS, sent).trash_doc("DOC1")
     assert out["output_state"] == "trashed" and out["changed"] is False
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+_NN = "NNFOLDER0000000000000"
+
+
+@pytest.fixture(autouse=True)
+def _nn_folder_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.name.startswith("test_trash_doc"):
+        monkeypatch.setenv("NN_GDOCS_DEFAULT_FOLDER", _NN)
+
+
+@pytest.mark.parametrize(
+    ("parents", "folders"),
+    [
+        ([_NN], None),
+        (["SUB2"], {"SUB2": ["SUB1"], "SUB1": [_NN], _NN: ["ROOT"]}),
+        (["HIDDEN", "SUB1"], {"SUB1": [_NN]}),
+    ],
+)
+@pytest.mark.parametrize("name", ["NN tools-manager__instructions", "NN Agent State — tools-manager", "[EXP] smoke", "nn test — lower", "x [EXP COPY]"])
+def test_trash_doc_refuses_a_doc_in_the_nn_folder_without_a_throwaway_title(parents: list[str], folders: dict | None, name: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(SoleEditorRefusedError, match="it is in the NN folder and its title does not start with") as exc:
+        _trash_client({**_MINE, "name": name, "parents": parents}, _MY_REVS, sent, folders).trash_doc("DOC1")
+    assert "Ask Ned to trash it through NN User Tasks." in str(exc.value)
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+@pytest.mark.parametrize("name", ["NN Test — trash smoke", "[EXP COPY] table cell set smoke"])
+def test_trash_doc_trashes_a_throwaway_titled_doc_deep_in_the_nn_folder(name: str) -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client({**_MINE, "name": name, "parents": ["SUB1"]}, _MY_REVS, sent, {"SUB1": [_NN]}).trash_doc("DOC1")
+    assert out["output_state"] == "trashed" and out["changed"] is True
+    assert len([r for r in sent if r.method == "PATCH"]) == 1
+
+
+def test_trash_doc_outside_the_nn_folder_keeps_the_owner_rules_only() -> None:
+    sent: list[httpx.Request] = []
+    folders = {"MYFOLDER": ["ROOT"], "ROOT": [], "LOOP1": ["LOOP2"], "LOOP2": ["LOOP1"]}
+    out = _trash_client({**_MINE, "name": "Anything at all", "parents": ["MYFOLDER", "LOOP1", "HIDDEN"]}, _MY_REVS, sent, folders).trash_doc("DOC1")
+    assert out["output_state"] == "trashed"
+
+
+def test_trash_doc_fails_closed_on_a_folder_chain_too_deep_to_walk() -> None:
+    sent: list[httpx.Request] = []
+    folders = {f"F{i}": [f"F{i + 1}"] for i in range(100)}
+    with pytest.raises(SoleEditorRefusedError, match="in the NN folder"):
+        _trash_client({**_MINE, "name": "Deep", "parents": ["F0"]}, _MY_REVS, sent, folders).trash_doc("DOC1")
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+def test_trash_doc_refuses_when_the_nn_folder_is_not_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NN_GDOCS_DEFAULT_FOLDER")
+    sent: list[httpx.Request] = []
+    with pytest.raises(SoleEditorRefusedError, match="NN_GDOCS_DEFAULT_FOLDER is not set"):
+        _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1")
     assert not [r for r in sent if r.method == "PATCH"]

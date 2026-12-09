@@ -438,7 +438,8 @@ def gdocs_trash(doc_id_or_url: str, dry_run: bool = False) -> dict[str, Any]:
     """Move a doc you created, and only you have edited, to Drive Trash (restorable for 30 days).
 
     Refused unless the calling account owns it, every Drive revision is its own, and it is
-    in My Drive. dry_run runs every check without trashing.
+    in My Drive. Inside the NN folder (NN_GDOCS_DEFAULT_FOLDER; refused if unset) it is also refused unless the title starts with
+    "NN Test —" or "[EXP COPY]"; there is no override. dry_run runs every check without trashing.
     """
     with _client() as client:
         return client.trash_doc(doc_id_or_url, dry_run=dry_run)
