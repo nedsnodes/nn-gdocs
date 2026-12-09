@@ -43,6 +43,9 @@ DOCS_API = "https://docs.googleapis.com/v1/documents"
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 USERINFO_API = "https://www.googleapis.com/oauth2/v2/userinfo"
+# Inside the NN folder, trash accepts only docs whose titles mark them as an agent's throwaway.
+NN_FOLDER_TRASHABLE_TITLE_PREFIXES = ("NN Test \u2014", "[EXP COPY]")
+_MAX_FOLDER_DEPTH = 32
 
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
@@ -2265,6 +2268,37 @@ class GoogleDocsClient:
                 + (" Use Suggested Edits or targeted edits instead." if action == "replace_all" else "")
             )
 
+    def _is_in_folder(self, parents: list[str], folder_id: str) -> bool:
+        """True if ``folder_id`` is any ancestor along ``parents``.
+
+        A parent the caller cannot see (404) ends that branch: Drive access is inherited
+        downward, so a folder hidden from the caller cannot sit inside one it can open.
+        A chain deeper than ``_MAX_FOLDER_DEPTH`` counts as inside (fail closed).
+        """
+        seen: set[str] = set()
+        frontier = list(parents)
+        for _ in range(_MAX_FOLDER_DEPTH):
+            frontier = [p for p in frontier if p not in seen]
+            if not frontier:
+                return False
+            if folder_id in frontier:
+                return True
+            seen.update(frontier)
+            next_frontier: list[str] = []
+            for parent in frontier:
+                try:
+                    meta = self._request(
+                        "GET",
+                        f"{DRIVE_API}/{parent}",
+                        operation="drive.files.get(folder ancestry)",
+                        params={"fields": "id,parents", "supportsAllDrives": "true"},
+                    )
+                except ApiNotFoundError:
+                    continue
+                next_frontier.extend(meta.get("parents") or [])
+            frontier = next_frontier
+        return True
+
     def trash_doc(self, doc_id_or_url: str, *, dry_run: bool = False) -> dict[str, Any]:
         """Move a doc the calling account created, and only it has edited, to Drive Trash.
 
@@ -2273,6 +2307,10 @@ class GoogleDocsClient:
         revision is the caller's. A doc the caller owns that is already in the trash is
         reported as trashed with ``changed: false``. Drive keeps a trashed file restorable
         for 30 days.
+
+        Inside the NN folder (``NN_GDOCS_DEFAULT_FOLDER``; refused if unset), at any depth, it also refuses unless the title starts with
+        one of ``NN_FOLDER_TRASHABLE_TITLE_PREFIXES``: every Claude agent shares one account,
+        so the title stands in for "an agent made it as a throwaway". There is no override.
         """
         doc_id = extract_doc_id(doc_id_or_url)
         meta = self._request(
@@ -2280,7 +2318,7 @@ class GoogleDocsClient:
             f"{DRIVE_API}/{doc_id}",
             operation="drive.files.get(trash check)",
             params={
-                "fields": "id,name,mimeType,trashed,ownedByMe,driveId,createdTime,owners(emailAddress),capabilities(canTrash)",
+                "fields": "id,name,mimeType,trashed,ownedByMe,driveId,createdTime,parents,owners(emailAddress),capabilities(canTrash)",
                 "supportsAllDrives": "true",
             },
         )
@@ -2292,6 +2330,17 @@ class GoogleDocsClient:
         if meta.get("ownedByMe") is not True:
             owners = ", ".join(str(o.get("emailAddress")) for o in meta.get("owners") or []) or "unknown"
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): the calling account does not own it (owner: {owners}).")
+        nn_folder = os.environ.get("NN_GDOCS_DEFAULT_FOLDER", "").strip()
+        if not nn_folder:
+            raise SoleEditorRefusedError(
+                f"Refusing trash on {doc_id} ({name!r}): NN_GDOCS_DEFAULT_FOLDER is not set, so it cannot tell whether the doc is in the NN folder."
+            )
+        if self._is_in_folder(meta.get("parents") or [], extract_folder_id(nn_folder)) and not str(name or "").startswith(NN_FOLDER_TRASHABLE_TITLE_PREFIXES):
+            raise SoleEditorRefusedError(
+                f"Refusing trash on {doc_id} ({name!r}): it is in the NN folder and its title does not start with "
+                + " or ".join(repr(p) for p in NN_FOLDER_TRASHABLE_TITLE_PREFIXES)
+                + ". Ask Ned to trash it through NN User Tasks."
+            )
         result = {
             "output_state": "would_trash" if dry_run else "trashed",
             "changed": True,
