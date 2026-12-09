@@ -2583,7 +2583,7 @@ def test_trash_doc_trashes_a_doc_the_caller_created_and_alone_edited() -> None:
 def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
     sent: list[httpx.Request] = []
     out = _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1", dry_run=True)
-    assert out["output_state"] == "would_trash" and out["changed"] is False
+    assert out["output_state"] == "would_trash" and out["changed"] is True
     assert not [r for r in sent if r.method == "PATCH"]
     assert any(r.url.path.endswith("/revisions") for r in sent)
 
@@ -2593,7 +2593,7 @@ def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
     [
         ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, _MY_REVS, "does not own it (owner: ned@example.com)"),
         ({**_MINE, "driveId": "0AShared"}, _MY_REVS, "shared drive"),
-        ({**_MINE, "trashed": True}, _MY_REVS, "already in the trash"),
+        ({**_MINE, "trashed": True, "ownedByMe": False}, _MY_REVS, "does not own it"),
         ({**_MINE, "capabilities": {"canTrash": False}}, _MY_REVS, "cannot trash it"),
         ({**_MINE, "capabilities": {}}, _MY_REVS, "cannot trash it"),
         (
@@ -2610,4 +2610,11 @@ def test_trash_doc_refuses_and_never_writes(meta: dict, revisions: list[dict], r
     with pytest.raises(SoleEditorRefusedError, match=re.escape(reason)) as exc:
         _trash_client(meta, revisions, sent).trash_doc("DOC1")
     assert "Refusing trash on DOC1" in str(exc.value)
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+def test_trash_doc_repeat_run_on_an_already_trashed_doc_succeeds_without_writing() -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client({**_MINE, "trashed": True}, _MY_REVS, sent).trash_doc("DOC1")
+    assert out["output_state"] == "trashed" and out["changed"] is False
     assert not [r for r in sent if r.method == "PATCH"]

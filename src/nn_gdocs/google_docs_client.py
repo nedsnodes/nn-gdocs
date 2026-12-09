@@ -2270,7 +2270,9 @@ class GoogleDocsClient:
 
         Refuses (``SoleEditorRefusedError``) unless the file is in My Drive (not a shared
         drive), is owned by the caller, Drive says the caller can trash it, and every
-        revision is the caller's. Drive keeps a trashed file restorable for 30 days.
+        revision is the caller's. A doc the caller owns that is already in the trash is
+        reported as trashed with ``changed: false``. Drive keeps a trashed file restorable
+        for 30 days.
         """
         doc_id = extract_doc_id(doc_id_or_url)
         meta = self._request(
@@ -2283,13 +2285,24 @@ class GoogleDocsClient:
             },
         )
         name = meta.get("name")
-        if meta.get("trashed"):
-            raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): it is already in the trash.")
         if meta.get("driveId"):
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): it is in a shared drive, which has no creator-owner to check.")
         if meta.get("ownedByMe") is not True:
             owners = ", ".join(str(o.get("emailAddress")) for o in meta.get("owners") or []) or "unknown"
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): the calling account does not own it (owner: {owners}).")
+        result = {
+            "output_state": "would_trash" if dry_run else "trashed",
+            "changed": True,
+            "dry_run": dry_run,
+            "document_id": doc_id,
+            "name": name,
+            "mime_type": meta.get("mimeType"),
+            "created_time": meta.get("createdTime"),
+            "restore": "Drive keeps it in the owner's Trash for 30 days; restore it from drive.google.com/drive/trash.",
+        }
+        if meta.get("trashed"):
+            # A repeat run (or a retry after a timeout): already done, so write nothing.
+            return {**result, "output_state": "trashed", "changed": False}
         if (meta.get("capabilities") or {}).get("canTrash") is not True:
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): Drive says the calling account cannot trash it.")
         self._verify_sole_editor(doc_id, action="trash")
@@ -2301,16 +2314,7 @@ class GoogleDocsClient:
                 params={"supportsAllDrives": "true", "fields": "id,trashed"},
                 json={"trashed": True},
             )
-        return {
-            "output_state": "would_trash" if dry_run else "trashed",
-            "changed": not dry_run,
-            "dry_run": dry_run,
-            "document_id": doc_id,
-            "name": name,
-            "mime_type": meta.get("mimeType"),
-            "created_time": meta.get("createdTime"),
-            "restore": "Drive keeps it in the owner's Trash for 30 days; restore it from drive.google.com/drive/trash.",
-        }
+        return result
 
     def replace_all(
         self,

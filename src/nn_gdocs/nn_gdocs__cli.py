@@ -841,8 +841,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Move one doc to Drive Trash. Refuses unless the calling account owns it, created it and is its only "
             "editor in Drive's revision history, and it is in My Drive (not a shared drive). Drive keeps trashed "
-            "files restorable for 30 days. Exit 0 if trashed (or would be, with --dry-run), 1 if refused or not "
-            "found, 2 on error."
+            "files restorable for 30 days. A doc of yours already in the trash reports trashed with changed false. "
+            "Exit 0 if trashed (or would be, with --dry-run), 1 if refused or not found, 2 on error."
         ),
     )
     tr.add_argument("doc", help="Document ID or URL.")
