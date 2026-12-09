@@ -274,6 +274,8 @@ def gdocs_change_list_apply(
     pending suggestion or another change is refused and listed with the reason; the rest are applied.
     A change list may span docs: give each change a "doc" (ID or URL); doc_id_or_url is the default.
     output_state: applied, partly_applied or refused (dry_run reports what a real run would).
+    Skip dry_run as a rule: a real run writes only the changes it can place, so fix and resend the refused
+    ones. Dry-run only when the changes must land all together or not at all.
     """
     with _client() as client:
         return apply_change_list(client, changes, default_doc=doc_id_or_url, mode=mode, tab_id=tab_id, dry_run=dry_run)

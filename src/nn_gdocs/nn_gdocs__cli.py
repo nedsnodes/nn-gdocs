@@ -743,7 +743,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto (default): Suggested Edits if the doc's header line carries #suggest, else direct edits.",
     )
     ca.add_argument("--tab", help="Optional tab ID or title.")
-    ca.add_argument("--dry-run", action="store_true", help="Read and plan every change, report what would happen, write nothing.")
+    ca.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read and plan every change, report what would happen, write nothing. Rarely needed: a real run writes only the changes it can place, so fix and resend the refused ones; dry-run when the changes must land all together.",
+    )
 
     # edit-link
     lk = sub.add_parser(
