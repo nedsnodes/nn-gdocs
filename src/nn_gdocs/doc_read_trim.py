@@ -74,10 +74,17 @@ def trim_doc_read(
         trimmed["text"] = text
 
     if include_comments:
-        trimmed["comments"] = open_comments
+        trimmed["comments"] = [_without_html(c) for c in open_comments]
     if include_suggestions:
+        if section is not None or tail_chars is not None:
+            # A narrowed read returns only the suggestions shown in its text, and the threads for them.
+            window = trimmed.get("text", "")
+            inline = [s for s in inline if s.get("text") and s["text"] in window]
+            ids = {i for s in inline for i in s.get("ids", [])}
+            open_threads = [t for t in open_threads if t.get("suggestionId") in ids]
+            trimmed["suggestions_note"] = "only the suggestions in the returned text; counts cover the whole doc"
         trimmed["suggestions"] = inline
-        trimmed["suggestion_threads"] = open_threads
+        trimmed["suggestion_threads"] = [_without_html(t) for t in open_threads]
     if include_links:
         trimmed["links"] = result.get("links", [])
     return trimmed
@@ -117,6 +124,19 @@ def _lines_with_headings(text: str) -> list[tuple[str, bool]]:
             continue
         marked.append((line, fence is None and bool(HEADING.match(line))))
     return marked
+
+
+def _without_html(thread: dict[str, Any]) -> dict[str, Any]:
+    """Drop the *Html copies of each post's text; the plain text is kept and the HTML only repeats it with styling."""
+
+    def strip(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {k: strip(v) for k, v in node.items() if not k.endswith("Html")}
+        if isinstance(node, list):
+            return [strip(v) for v in node]
+        return node
+
+    return strip(thread)
 
 
 def _is_open(thread: dict[str, Any]) -> bool:

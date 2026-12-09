@@ -95,3 +95,24 @@ def test_hash_lines_inside_code_fences_are_not_headings():
     assert extract_section(FENCED, "commands") == "## 1. Commands\nRun these:\n```\n# install\nuv sync\n```\nStill in section 1."
     trimmed = trim_doc_read(dict(RESULT, text=FENCED), outline_only=True)
     assert trimmed["outline"] == ["## 1. Commands", "## 2. Next"]
+
+
+def test_a_narrowed_read_returns_only_the_suggestions_in_its_text_without_html():
+    result = {
+        **RESULT,
+        "text": "## 1. Old\nfirst [+SUGGESTED_INS:early] line\n## 2. New\nlast [+SUGGESTED_INS:late] line",
+        "suggestions": [
+            {"type": "insertion", "ids": ["s.early"], "text": "early", "start": 3},
+            {"type": "insertion", "ids": ["s.late"], "text": "late", "start": 30},
+        ],
+        "suggestion_threads": [
+            {"suggestionId": "s.early", "status": "OPEN", "summaryText": "Add early", "summaryHtml": "<b>Add early</b>"},
+            {"suggestionId": "s.late", "status": "OPEN", "summaryText": "Add late", "summaryHtml": "<b>Add late</b>"},
+        ],
+    }
+    out = trim_doc_read(result, include_suggestions=True, tail_chars=20)
+    assert [s["ids"] for s in out["suggestions"]] == [["s.late"]]
+    assert out["suggestion_threads"] == [{"suggestionId": "s.late", "status": "OPEN", "summaryText": "Add late"}]
+    assert out["counts"]["open_suggestion_threads"] == 2
+    full = trim_doc_read(result, include_suggestions=True)
+    assert len(full["suggestions"]) == 2 and "suggestions_note" not in full
