@@ -20,6 +20,7 @@ from nn_gdocs.agent_oauth_tokens import (
     read_token_metadata,
     token_path,
 )
+from nn_gdocs.change_list_apply import apply_change_list
 from nn_gdocs.coordination_doc_entries_watch import watch
 from nn_gdocs.coordination_doc_entry_post import (
     normalize_entry_body,
@@ -675,6 +676,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run sole-editor/revision checks and preview the replace-all (including any #last-edit stamp) without modifying the doc.",
     )
 
+    # change-list-apply
+    ca = sub.add_parser(
+        "change-list-apply",
+        help="Apply a batch of replace/insert/append/comment/reply changes in one read, one pinned write, and one verify.",
+        description=(
+            "Apply a JSON list of changes to one doc: read once, locate every change, write them all in one batchUpdate "
+            "pinned to that read, then re-read to confirm each text change. Changes that can't be placed safely are refused "
+            'and listed; the rest are applied. A change list may span docs: give each change a "doc" field (one write per doc). Exit 0 if every change was applied (or would be, with --dry-run), '
+            "1 if any change was refused or the doc kept changing under the write, 2 on error. "
+            'Change objects: {"op": "replace", "find": T, "text": NEW, "occurrence": N?} (NEW "" deletes), '
+            '{"op": "insert_after", "find": T, "text": NEW}, {"op": "append", "text": NEW}, '
+            '{"op": "comment", "find": T, "text": COMMENT}, {"op": "reply", "comment_id" or "suggestion_id": ID, "text": REPLY, "resolve": true?}, '
+            '{"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL, ...]}.'
+        ),
+    )
+    ca.add_argument("doc", nargs="?", help='Document ID or URL for every change that has no "doc" field of its own.')
+    ca.add_argument("--changes", required=True, help="Path to a JSON file holding the list of changes, or - to read it from stdin.")
+    ca.add_argument(
+        "--mode",
+        choices=("auto", "edit", "suggest"),
+        default="auto",
+        help="auto (default): Suggested Edits if the doc's header line carries #suggest, else direct edits.",
+    )
+    ca.add_argument("--tab", help="Optional tab ID or title.")
+    ca.add_argument("--dry-run", action="store_true", help="Read and plan every change, report what would happen, write nothing.")
+
     # edit-link
     lk = sub.add_parser(
         "edit-link",
@@ -900,6 +927,15 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 dry_run=args.dry_run,
             )
             _print_json(_with_output_state(res.model_dump()))
+        elif args.command == "change-list-apply":
+            raw_json = sys.stdin.read() if args.changes == "-" else Path(args.changes).read_text(encoding="utf-8")
+            try:
+                changes = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                parser.error(f"--changes is not valid JSON ({exc.msg} at line {exc.lineno}); pass a JSON list of change objects.")
+            out = apply_change_list(client, changes, default_doc=args.doc, mode=args.mode, tab_id=args.tab, dry_run=args.dry_run)
+            _print_json(out)
+            return {"applied": 0, "error": 2}.get(out["output_state"], 1)
         elif args.command == "edit-link":
             res = client.link_text(
                 args.doc,
