@@ -2691,3 +2691,19 @@ def test_trash_doc_refuses_when_the_nn_folder_is_not_configured(monkeypatch: pyt
     with pytest.raises(SoleEditorRefusedError, match="NN_GDOCS_DEFAULT_FOLDER is not set"):
         _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1")
     assert not [r for r in sent if r.method == "PATCH"]
+
+
+def test_trash_doc_accepts_the_nn_folder_as_a_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NN_GDOCS_DEFAULT_FOLDER", f" https://drive.google.com/drive/folders/{_NN}?usp=sharing ")
+    sent: list[httpx.Request] = []
+    with pytest.raises(SoleEditorRefusedError, match="in the NN folder"):
+        _trash_client({**_MINE, "name": "NN tools-manager__instructions", "parents": [_NN]}, _MY_REVS, sent).trash_doc("DOC1")
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+def test_trash_doc_refuses_an_invalid_nn_folder_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NN_GDOCS_DEFAULT_FOLDER", "not a folder!")
+    sent: list[httpx.Request] = []
+    with pytest.raises(ValueError, match="Invalid Google Drive folder ID"):
+        _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1")
+    assert not [r for r in sent if r.method == "PATCH"]

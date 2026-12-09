@@ -2330,12 +2330,12 @@ class GoogleDocsClient:
         if meta.get("ownedByMe") is not True:
             owners = ", ".join(str(o.get("emailAddress")) for o in meta.get("owners") or []) or "unknown"
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): the calling account does not own it (owner: {owners}).")
-        nn_folder_id = os.environ.get("NN_GDOCS_DEFAULT_FOLDER")
-        if not nn_folder_id:
+        nn_folder = os.environ.get("NN_GDOCS_DEFAULT_FOLDER", "").strip()
+        if not nn_folder:
             raise SoleEditorRefusedError(
                 f"Refusing trash on {doc_id} ({name!r}): NN_GDOCS_DEFAULT_FOLDER is not set, so it cannot tell whether the doc is in the NN folder."
             )
-        if self._is_in_folder(meta.get("parents") or [], nn_folder_id) and not str(name or "").startswith(NN_FOLDER_TRASHABLE_TITLE_PREFIXES):
+        if self._is_in_folder(meta.get("parents") or [], extract_folder_id(nn_folder)) and not str(name or "").startswith(NN_FOLDER_TRASHABLE_TITLE_PREFIXES):
             raise SoleEditorRefusedError(
                 f"Refusing trash on {doc_id} ({name!r}): it is in the NN folder and its title does not start with "
                 + " or ".join(repr(p) for p in NN_FOLDER_TRASHABLE_TITLE_PREFIXES)
