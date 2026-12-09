@@ -71,6 +71,7 @@ class _Located:
     text_pos: int | None = None  # where the edit sits in the visible text; None for comments
     old_len: int = 0
     new_text: str = ""
+    row_insert: bool = False  # a table_row_insert; several below the same row may share a point
 
 
 @dataclass
@@ -266,7 +267,8 @@ def plan_doc_changes(
                 _refuse(i, op, "overlaps_pending_suggestion", f"find text {find!r} touches a pending suggestion; resolve that suggestion first")
             )
             continue
-        clash = next((o for o in plan.located if _overlaps(span, (o.start, o.end))), None)
+        stacked_rows = op == "table_row_insert"  # rows below the same row stack; the write order keeps the caller's order
+        clash = next((o for o in plan.located if _overlaps(span, (o.start, o.end)) and not (stacked_rows and o.row_insert)), None)
         if clash is not None:
             plan.results.append(_refuse(i, op, "overlaps_other_change", f"overlaps change {clash.indices[0]} in this batch; merge the two into one change"))
             continue
@@ -297,7 +299,9 @@ def plan_doc_changes(
     # Highest index first, so each write leaves every lower index still valid; on a tie the wider span goes first, and the
     # append goes before an insert_after at the same index, so the appended text still ends up last.
     appended = {i for i, _ in appends}
-    for loc in sorted(plan.located, key=lambda o: (o.start, o.end, bool(appended & set(o.indices))), reverse=True):
+    # Rows stacked below one row go in last first: each lands directly below the anchor row, above the ones before it.
+    key = lambda o: (o.start, o.end, bool(appended & set(o.indices)), o.row_insert and o.indices[0])
+    for loc in sorted(plan.located, key=key, reverse=True):
         plan.requests.extend(loc.requests)
     plan.requests.extend(replies)
     return plan
@@ -382,7 +386,7 @@ def _plan_table_row_insert(body: list[dict[str, Any]], at_index: int, cells: lis
                     _build_inline_link_style_requests(base_index=idx, plain_text=plain, inline_links=links, tab_id=tab, ends_in_link=False, preserve_link=False)
                 )
             new_text = "".join(parse_inline_links(c)[0] + "\n" for c in cells)
-            return _Located([i], new_row, new_row, reqs, text_pos=bisect.bisect_left(char_starts, new_row), new_text=new_text)
+            return _Located([i], new_row, new_row, reqs, text_pos=bisect.bisect_left(char_starts, new_row), new_text=new_text, row_insert=True)
     raise ValueError("the find text is not inside a table row; table_row_insert needs text from the row to insert below")
 
 

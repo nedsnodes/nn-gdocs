@@ -508,3 +508,14 @@ def test_table_cell_set_fills_an_empty_cell_matched_by_an_empty_expect() -> None
     assert "task-a\nme\nAfter." in text
     bad = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "task-a", "column": "Owner", "expect": 3, "text": "me"}])
     assert bad.results[0]["status"] == "expect_mismatch"
+
+
+def test_several_rows_below_the_same_row_land_in_the_callers_order() -> None:
+    raw = _table_doc()
+    changes = [{"op": "table_row_insert", "find": "alpha", "cells": [name, "new"]} for name in ("one", "two", "three")]
+    plan = plan_doc_changes(raw, changes)
+    assert [r["status"] for r in plan.results] == ["would_apply"] * 3
+    first_cells = [r["insertText"]["text"] for r in plan.requests if "insertText" in r and r["insertText"]["text"] in ("one", "two", "three")]
+    assert first_cells == ["three", "two", "one"]  # each new row goes directly below alpha, so the last is written first
+    text, _ = __import__("nn_gdocs.change_list_apply", fromlist=["_predict_text"])._predict_text(plan)
+    assert "alpha\nlive\none\nnew\ntwo\nnew\nthree\nnew\nAfter." in text
