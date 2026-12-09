@@ -815,3 +815,33 @@ def test_read_cli_trims_only_when_asked(monkeypatch: pytest.MonkeyPatch, capsys:
     with pytest.raises(SystemExit) as exc:
         cli.run_nn_gdocs_cli(["read", "DOC_1", "--tail-chars", "3", "--outline-only"])
     assert exc.value.code == 2
+
+
+class _TrashStub:
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.exc = exc
+        self.calls: list[tuple[str, bool]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+    def trash_doc(self, doc: str, *, dry_run: bool = False) -> dict[str, Any]:
+        self.calls.append((doc, dry_run))
+        if self.exc:
+            raise self.exc
+        return {"output_state": "would_trash" if dry_run else "trashed", "document_id": doc}
+
+
+def test_cli_trash_exit_codes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    ok = _TrashStub()
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: ok)
+    assert cli.run_nn_gdocs_cli(["trash", "DOC1", "--dry-run"]) == 0
+    assert ok.calls == [("DOC1", True)]
+    assert json.loads(capsys.readouterr().out)["output_state"] == "would_trash"
+    refused = _TrashStub(SoleEditorRefusedError("Refusing trash on DOC1: not yours"))
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: refused)
+    assert cli.run_nn_gdocs_cli(["trash", "DOC1"]) == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "refused"

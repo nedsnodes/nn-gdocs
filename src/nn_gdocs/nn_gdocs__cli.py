@@ -834,6 +834,20 @@ def build_parser() -> argparse.ArgumentParser:
     ry.add_argument("--reopen", action="store_true", help="Reopen the thread with this reply.")
     ry.add_argument("--assignee", help="Optional email address to reassign the thread to.")
 
+    # trash
+    tr = sub.add_parser(
+        "trash",
+        help="Move a doc you created, and only you have edited, to Drive Trash (restorable for 30 days).",
+        description=(
+            "Move one doc to Drive Trash. Refuses unless the calling account owns it, created it and is its only "
+            "editor in Drive's revision history, and it is in My Drive (not a shared drive). Drive keeps trashed "
+            "files restorable for 30 days. A doc of yours already in the trash reports trashed with changed false. "
+            "Exit 0 if trashed (or would be, with --dry-run), 1 if refused or not found, 2 on error."
+        ),
+    )
+    tr.add_argument("doc", help="Document ID or URL.")
+    tr.add_argument("--dry-run", action="store_true", help="Run every check and report, without trashing.")
+
     # reject-suggestion / delete-suggestion
     for name, desc in [
         ("reject-suggestion", "Reject a pending suggestion via Google Docs API rejectSuggestion."),
@@ -1036,6 +1050,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 assignee=args.assignee,
             )
             _print_json(_with_output_state(res.model_dump()))
+        elif args.command == "trash":
+            _print_json(client.trash_doc(args.doc, dry_run=args.dry_run))
         elif args.command == "reject-suggestion":
             res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
             _print_json(_with_output_state(res.model_dump()))

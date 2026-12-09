@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
@@ -31,7 +32,7 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
-from nn_gdocs.nn_gdocs_errors import RevisionConflictError
+from nn_gdocs.nn_gdocs_errors import RevisionConflictError, SoleEditorRefusedError
 
 
 def _make_mock_client(handler) -> GoogleDocsClient:
@@ -2551,3 +2552,78 @@ def test_stamped_append_retries_once_on_conflict_and_stamped_replace_surfaces_co
     with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
         client2.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT")
     assert replace_posts == 1
+
+
+def _trash_client(meta: dict, revisions: list[dict], sent: list[httpx.Request]) -> GoogleDocsClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if "userinfo" in request.url.path:
+            return httpx.Response(200, json={"email": "Me@Example.com"})
+        if request.url.path.endswith("/revisions"):
+            return httpx.Response(200, json={"revisions": revisions})
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"id": "DOC1", "trashed": True})
+        return httpx.Response(200, json=meta)
+
+    return _make_mock_client(handler)
+
+
+_MINE = {
+    "id": "DOC1",
+    "name": "[EXP] smoke",
+    "mimeType": "application/vnd.google-apps.document",
+    "ownedByMe": True,
+    "capabilities": {"canTrash": True},
+    "owners": [{"emailAddress": "me@example.com"}],
+}
+_MY_REVS = [{"id": "1", "lastModifyingUser": {"emailAddress": "me@example.com"}}, {"id": "2", "lastModifyingUser": {"emailAddress": "me@example.com"}}]
+
+
+def test_trash_doc_trashes_a_doc_the_caller_created_and_alone_edited() -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client(_MINE, _MY_REVS, sent).trash_doc("https://docs.google.com/document/d/DOC1/edit")
+    assert out["output_state"] == "trashed" and out["changed"] is True and out["name"] == "[EXP] smoke"
+    patch = [r for r in sent if r.method == "PATCH"]
+    assert len(patch) == 1 and json.loads(patch[0].content) == {"trashed": True}
+
+
+def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1", dry_run=True)
+    assert out["output_state"] == "would_trash" and out["changed"] is True
+    assert not [r for r in sent if r.method == "PATCH"]
+    assert any(r.url.path.endswith("/revisions") for r in sent)
+
+
+@pytest.mark.parametrize(
+    ("meta", "revisions", "reason"),
+    [
+        ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, _MY_REVS, "does not own it (owner: ned@example.com)"),
+        ({**_MINE, "driveId": "0AShared"}, _MY_REVS, "shared drive"),
+        ({**_MINE, "mimeType": "application/vnd.google-apps.folder"}, _MY_REVS, "not a Google Doc"),
+        ({**_MINE, "mimeType": None}, _MY_REVS, "not a Google Doc"),
+        ({**_MINE, "trashed": True, "ownedByMe": False}, _MY_REVS, "does not own it"),
+        ({**_MINE, "capabilities": {"canTrash": False}}, _MY_REVS, "cannot trash it"),
+        ({**_MINE, "capabilities": {}}, _MY_REVS, "cannot trash it"),
+        (
+            _MINE,
+            [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "Ned", "emailAddress": "ned@example.com"}}],
+            "edited by other account(s) (Ned <ned@example.com>)",
+        ),
+        (_MINE, [{"id": "1", "lastModifyingUser": {"emailAddress": "agy@example.com"}}, *_MY_REVS], "edited by other account(s)"),
+        (_MINE, [], "no revision history"),
+    ],
+)
+def test_trash_doc_refuses_and_never_writes(meta: dict, revisions: list[dict], reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(SoleEditorRefusedError, match=re.escape(reason)) as exc:
+        _trash_client(meta, revisions, sent).trash_doc("DOC1")
+    assert "Refusing trash on DOC1" in str(exc.value)
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+def test_trash_doc_repeat_run_on_an_already_trashed_doc_succeeds_without_writing() -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client({**_MINE, "trashed": True}, _MY_REVS, sent).trash_doc("DOC1")
+    assert out["output_state"] == "trashed" and out["changed"] is False
+    assert not [r for r in sent if r.method == "PATCH"]
