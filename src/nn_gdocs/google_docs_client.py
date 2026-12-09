@@ -1479,7 +1479,9 @@ def _is_revision_mismatch_response(resp: httpx.Response) -> bool:
         return False
     status = str(err.get("status") or "")
     msg = str(err.get("message") or "").lower()
-    return status == "FAILED_PRECONDITION" or ("required revision id" in msg and "does not match" in msg)
+    if status == "FAILED_PRECONDITION":
+        return "revision" in msg
+    return "required revision id" in msg and "does not match" in msg
 
 
 class GoogleDocsClient:
@@ -2196,10 +2198,8 @@ class GoogleDocsClient:
                 last_edit=stamp_info,
             )
         try:
-            result = self.batch_update(doc_id, payload)
-        except RuntimeError as exc:
-            if not (pinned_only_for_stamp and "FAILED_PRECONDITION" in str(exc)):
-                raise
+            result = self.batch_update(doc_id, payload, map_revision_conflict=pinned_only_for_stamp)
+        except RevisionConflictError:
             # A plain append only pinned requiredRevisionId for the header #last-edit stamp;
             # re-read and retry once if a concurrent writer bumped the revision.
             raw = self.get_raw_doc(doc_id, include_comments=False)
