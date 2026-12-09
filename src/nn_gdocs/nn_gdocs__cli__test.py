@@ -16,6 +16,7 @@ from nn_gdocs.google_docs_client import GoogleDocsClient, WriteResult
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
     TargetNotFoundError,
@@ -866,3 +867,44 @@ def test_mcp_gdocs_trash_passes_approved_by_ned_and_expect_title(monkeypatch: py
     mcp_server.gdocs_trash("DOC1", approved_by_ned="Yes, trash it", expect_title="User Tasks")
     mcp_server.gdocs_trash("DOC2", dry_run=True)
     assert stub.calls == [("DOC1", False, "Yes, trash it", "User Tasks"), ("DOC2", True)]
+
+
+class _RenameStub:
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.exc = exc
+        self.calls: list[tuple[Any, ...]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+    def rename_doc(self, doc: str, *, title: str, expect_title: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+        self.calls.append((doc, title, expect_title, dry_run))
+        if self.exc:
+            raise self.exc
+        return {"output_state": "would_rename" if dry_run else "renamed", "document_id": doc}
+
+
+def test_cli_rename_passes_flags_and_maps_exit_codes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    ok = _RenameStub()
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: ok)
+    assert cli.run_nn_gdocs_cli(["rename", "DOC1", "--title", "New", "--expect-title", "Old", "--dry-run"]) == 0
+    assert ok.calls == [("DOC1", "New", "Old", True)]
+    assert json.loads(capsys.readouterr().out)["output_state"] == "would_rename"
+    refused = _RenameStub(RenameRefusedError("Refusing rename of DOC1: its title is 'X'"))
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: refused)
+    assert cli.run_nn_gdocs_cli(["rename", "DOC1", "--title", "New"]) == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "refused"
+    with pytest.raises(SystemExit) as exc:
+        cli.run_nn_gdocs_cli(["rename", "DOC1"])
+    assert exc.value.code == 2
+
+
+def test_mcp_gdocs_rename_passes_its_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _RenameStub()
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+    mcp_server.gdocs_rename("DOC1", "New", expect_title="Old")
+    mcp_server.gdocs_rename("DOC2", "New", dry_run=True)
+    assert stub.calls == [("DOC1", "New", "Old", False), ("DOC2", "New", None, True)]

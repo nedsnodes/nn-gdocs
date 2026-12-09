@@ -22,6 +22,7 @@ from nn_gdocs.google_docs_client import GoogleDocsClient
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
     TargetNotFoundError,
@@ -34,7 +35,7 @@ mcp = MCPServer("nn-gdocs")
 _REFUSALS: tuple[tuple[tuple[type[Exception], ...], str], ...] = (
     ((TargetNotFoundError, ApiNotFoundError), "not_found"),
     ((RevisionConflictError,), "conflict"),
-    ((SoleEditorRefusedError, ExportTargetExistsError), "refused"),
+    ((SoleEditorRefusedError, RenameRefusedError, ExportTargetExistsError), "refused"),
 )
 
 
@@ -433,6 +434,23 @@ def gdocs_reply(
             reopen=reopen,
             assignee=assignee,
         ).model_dump()
+
+
+@_tool
+def gdocs_rename(
+    doc_id_or_url: str,
+    title: str,
+    expect_title: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rename a doc in Drive (its title only; the body is untouched).
+
+    expect_title (the exact current title) refuses the rename if the title differs. A doc already
+    titled `title` reports changed false. Refused for a trashed file or one Drive says you cannot
+    rename. dry_run runs every check without renaming.
+    """
+    with _client() as client:
+        return client.rename_doc(doc_id_or_url, title=title, expect_title=expect_title, dry_run=dry_run)
 
 
 @_tool

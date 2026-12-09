@@ -27,6 +27,10 @@ class SoleEditorRefusedError(PermissionError):
     """A destructive full-body overwrite was refused because another account edited the doc (exit 1)."""
 
 
+class RenameRefusedError(PermissionError):
+    """A rename was refused: wrong current title, a trashed file, or Drive denies the rename (exit 1)."""
+
+
 class ExportTargetExistsError(FileExistsError):
     """Export target already exists and overwrite=False was requested (exit 1)."""
 

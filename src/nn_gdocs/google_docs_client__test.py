@@ -32,7 +32,7 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
-from nn_gdocs.nn_gdocs_errors import RevisionConflictError, SoleEditorRefusedError
+from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RenameRefusedError, RevisionConflictError, SoleEditorRefusedError
 
 
 def _make_mock_client(handler) -> GoogleDocsClient:
@@ -2785,3 +2785,76 @@ def test_trash_doc_approved_by_ned_fails_without_trashing_when_the_log_cannot_be
     with pytest.raises(OSError):
         _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title="User Tasks")
     assert not [r for r in sent if r.method == "PATCH"]
+
+
+def _rename_client(meta: dict, sent: list[httpx.Request]) -> GoogleDocsClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"id": meta["id"], "name": json.loads(request.content)["name"]})
+        return httpx.Response(200, json=meta)
+
+    return _make_mock_client(handler)
+
+
+_RENAMABLE = {"id": "DOC1", "name": "NN Agent State — x", "trashed": False, "capabilities": {"canRename": True}}
+
+
+def test_rename_doc_patches_only_the_name() -> None:
+    sent: list[httpx.Request] = []
+    out = _rename_client(_RENAMABLE, sent).rename_doc(
+        "https://docs.google.com/document/d/DOC1/edit", title="NN x__checkpoint", expect_title="NN Agent State — x"
+    )
+    assert out == {
+        "output_state": "renamed",
+        "changed": True,
+        "dry_run": False,
+        "document_id": "DOC1",
+        "old_title": "NN Agent State — x",
+        "title": "NN x__checkpoint",
+    }
+    patch = [r for r in sent if r.method == "PATCH"]
+    assert len(patch) == 1 and json.loads(patch[0].content) == {"name": "NN x__checkpoint"}
+
+
+def test_rename_doc_dry_run_checks_and_sends_no_write() -> None:
+    sent: list[httpx.Request] = []
+    out = _rename_client(_RENAMABLE, sent).rename_doc("DOC1", title="New", dry_run=True)
+    assert out["output_state"] == "would_rename" and out["changed"] is True
+    assert [r.method for r in sent] == ["GET"]
+
+
+def test_rename_doc_already_titled_new_is_a_no_op_even_with_a_stale_expect_title() -> None:
+    sent: list[httpx.Request] = []
+    out = _rename_client({**_RENAMABLE, "name": "New"}, sent).rename_doc("DOC1", title="New", expect_title="Old")
+    assert out["output_state"] == "renamed" and out["changed"] is False
+    assert [r.method for r in sent] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("meta", "expect_title", "reason"),
+    [
+        (_RENAMABLE, "Other", "not the expected 'Other'"),
+        ({**_RENAMABLE, "trashed": True}, None, "in the trash"),
+        ({**_RENAMABLE, "capabilities": {"canRename": False}}, None, "cannot rename"),
+        ({**_RENAMABLE, "capabilities": {}}, None, "cannot rename"),
+    ],
+)
+def test_rename_doc_refuses_and_never_writes(meta: dict, expect_title: str | None, reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(RenameRefusedError, match=reason):
+        _rename_client(meta, sent).rename_doc("DOC1", title="New", expect_title=expect_title)
+    assert [r.method for r in sent] == ["GET"]
+
+
+def test_rename_doc_rejects_an_empty_title_before_any_request() -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(ValueError, match="title is empty"):
+        _rename_client(_RENAMABLE, sent).rename_doc("DOC1", title="  ")
+    assert sent == []
+
+
+def test_rename_doc_missing_file_raises_api_not_found() -> None:
+    client = _make_mock_client(lambda request: httpx.Response(404, json={"error": {"message": "File not found"}}))
+    with pytest.raises(ApiNotFoundError):
+        client.rename_doc("DOC1", title="New")

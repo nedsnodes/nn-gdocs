@@ -9,7 +9,14 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from nn_gdocs import nn_gdocs_mcp_server as mcp_server
-from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, ExportTargetExistsError, RevisionConflictError, SoleEditorRefusedError, TargetNotFoundError
+from nn_gdocs.nn_gdocs_errors import (
+    ApiNotFoundError,
+    ExportTargetExistsError,
+    RenameRefusedError,
+    RevisionConflictError,
+    SoleEditorRefusedError,
+    TargetNotFoundError,
+)
 
 
 class _RaisingClient:
@@ -37,6 +44,7 @@ def _call(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> Any:
         (TargetNotFoundError("Text 'x' not found"), "not_found"),
         (RevisionConflictError("Revision changed; re-read"), "conflict"),
         (SoleEditorRefusedError("document was edited by other account(s); use targeted edits"), "refused"),
+        (RenameRefusedError("Refusing rename of DOC1: its title is 'X', not the expected 'Y'."), "refused"),
         (ApiNotFoundError("Google API docs.documents.get failed (HTTP 404)"), "not_found"),
         (ExportTargetExistsError("export target exists"), "refused"),
     ],
