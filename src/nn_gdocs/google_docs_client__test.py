@@ -2568,7 +2568,14 @@ def _trash_client(meta: dict, revisions: list[dict], sent: list[httpx.Request]) 
     return _make_mock_client(handler)
 
 
-_MINE = {"id": "DOC1", "name": "[EXP] smoke", "ownedByMe": True, "capabilities": {"canTrash": True}, "owners": [{"emailAddress": "me@example.com"}]}
+_MINE = {
+    "id": "DOC1",
+    "name": "[EXP] smoke",
+    "mimeType": "application/vnd.google-apps.document",
+    "ownedByMe": True,
+    "capabilities": {"canTrash": True},
+    "owners": [{"emailAddress": "me@example.com"}],
+}
 _MY_REVS = [{"id": "1", "lastModifyingUser": {"emailAddress": "me@example.com"}}, {"id": "2", "lastModifyingUser": {"emailAddress": "me@example.com"}}]
 
 
@@ -2593,6 +2600,8 @@ def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
     [
         ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, _MY_REVS, "does not own it (owner: ned@example.com)"),
         ({**_MINE, "driveId": "0AShared"}, _MY_REVS, "shared drive"),
+        ({**_MINE, "mimeType": "application/vnd.google-apps.folder"}, _MY_REVS, "not a Google Doc"),
+        ({**_MINE, "mimeType": None}, _MY_REVS, "not a Google Doc"),
         ({**_MINE, "trashed": True, "ownedByMe": False}, _MY_REVS, "does not own it"),
         ({**_MINE, "capabilities": {"canTrash": False}}, _MY_REVS, "cannot trash it"),
         ({**_MINE, "capabilities": {}}, _MY_REVS, "cannot trash it"),

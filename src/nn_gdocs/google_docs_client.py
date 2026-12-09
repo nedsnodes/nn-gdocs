@@ -2268,7 +2268,7 @@ class GoogleDocsClient:
     def trash_doc(self, doc_id_or_url: str, *, dry_run: bool = False) -> dict[str, Any]:
         """Move a doc the calling account created, and only it has edited, to Drive Trash.
 
-        Refuses (``SoleEditorRefusedError``) unless the file is in My Drive (not a shared
+        Refuses (``SoleEditorRefusedError``) unless the file is a Google Doc in My Drive (not a shared
         drive), is owned by the caller, Drive says the caller can trash it, and every
         revision is the caller's. A doc the caller owns that is already in the trash is
         reported as trashed with ``changed: false``. Drive keeps a trashed file restorable
@@ -2285,6 +2285,8 @@ class GoogleDocsClient:
             },
         )
         name = meta.get("name")
+        if meta.get("mimeType") != "application/vnd.google-apps.document":
+            raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): it is a {meta.get('mimeType')}, not a Google Doc.")
         if meta.get("driveId"):
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): it is in a shared drive, which has no creator-owner to check.")
         if meta.get("ownedByMe") is not True:
