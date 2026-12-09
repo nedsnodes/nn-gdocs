@@ -79,7 +79,8 @@ def trim_doc_read(
         if section is not None or tail_chars is not None:
             # A narrowed read returns only the suggestions shown in its text, and the threads for them.
             window = trimmed.get("text", "")
-            inline = [s for s in inline if s.get("text") and s["text"] in window]
+            # Rendering drops a run's trailing newline from inside the [+SUGGESTED_INS:...] marker, so match without it.
+            inline = [s for s in inline if (s.get("text") or "").rstrip("\n") and s["text"].rstrip("\n") in window]
             ids = {i for s in inline for i in s.get("ids", [])}
             open_threads = [t for t in open_threads if t.get("suggestionId") in ids]
             trimmed["suggestions_note"] = "only the suggestions in the returned text; counts cover the whole doc"

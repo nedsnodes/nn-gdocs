@@ -842,7 +842,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 "outline_only": args.outline_only,
                 "tail_chars": args.tail_chars,
             }
-            if any(v not in (None, False) for v in trim_args.values()):
+            if any(v is not None and v is not False for v in trim_args.values()):
                 result = trim_doc_read(result, **trim_args)
             _print_json(_with_output_state(result))
         elif args.command == "probe-doc":

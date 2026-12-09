@@ -809,6 +809,9 @@ def test_read_cli_trims_only_when_asked(monkeypatch: pytest.MonkeyPatch, capsys:
     trimmed = json.loads(capsys.readouterr().out)
     assert trimmed["text"] == "llo" and "comments" not in trimmed and trimmed["counts"]["open_comments"] == 0
 
+    assert cli.run_nn_gdocs_cli(["read", "DOC_1", "--tail-chars", "0"]) == 2
+    assert "tail_chars must be positive" in json.loads(capsys.readouterr().out)["reasons"][0]
+
     with pytest.raises(SystemExit) as exc:
         cli.run_nn_gdocs_cli(["read", "DOC_1", "--tail-chars", "3", "--outline-only"])
     assert exc.value.code == 2
