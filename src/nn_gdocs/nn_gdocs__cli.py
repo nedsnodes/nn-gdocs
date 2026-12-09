@@ -842,13 +842,24 @@ def build_parser() -> argparse.ArgumentParser:
             "Move one doc to Drive Trash. Refuses unless the calling account owns it, created it and is its only "
             "editor in Drive's revision history, and it is in My Drive (not a shared drive). Drive keeps trashed "
             "files restorable for 30 days. Inside the NN folder (NN_GDOCS_DEFAULT_FOLDER; refused if unset), at any depth, it also refuses unless the title starts "
-            "with 'NN Test \u2014' or '[EXP COPY]' (no override; anything else there is Ned's to trash through NN User Tasks). "
+            "with 'NN Test \u2014' or '[EXP COPY]', unless Ned approved the trash (--approved-by-ned with --expect-title). "
             "A doc of yours already in the trash reports trashed with changed false. "
             "Exit 0 if trashed (or would be, with --dry-run), 1 if refused or not found, 2 on error."
         ),
     )
     tr.add_argument("doc", help="Document ID or URL.")
     tr.add_argument("--dry-run", action="store_true", help="Run every check and report, without trashing.")
+    tr.add_argument(
+        "--approved-by-ned",
+        metavar="QUOTE",
+        help=(
+            "Ned's words approving this trash, quoted. With --expect-title, trashes a doc in the NN folder "
+            "that Ned approved: the doc must still be yours and in My Drive, the title must match exactly, "
+            "the throwaway-title and sole-editor rules are skipped, and the trash is logged to "
+            "~/.local/state/nn-gdocs/trash-approved-by-ned.jsonl first."
+        ),
+    )
+    tr.add_argument("--expect-title", metavar="TITLE", help="The doc's exact current title; required with --approved-by-ned.")
 
     # reject-suggestion / delete-suggestion
     for name, desc in [
@@ -1053,7 +1064,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "trash":
-            _print_json(client.trash_doc(args.doc, dry_run=args.dry_run))
+            if (args.approved_by_ned is None) != (args.expect_title is None):
+                parser.error("--approved-by-ned and --expect-title go together.")
+            _print_json(client.trash_doc(args.doc, dry_run=args.dry_run, approved_by_ned=args.approved_by_ned, expect_title=args.expect_title))
         elif args.command == "reject-suggestion":
             res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
             _print_json(_with_output_state(res.model_dump()))

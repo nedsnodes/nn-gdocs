@@ -434,15 +434,23 @@ def gdocs_reply(
 
 
 @_tool
-def gdocs_trash(doc_id_or_url: str, dry_run: bool = False) -> dict[str, Any]:
+def gdocs_trash(
+    doc_id_or_url: str,
+    dry_run: bool = False,
+    approved_by_ned: str | None = None,
+    expect_title: str | None = None,
+) -> dict[str, Any]:
     """Move a doc you created, and only you have edited, to Drive Trash (restorable for 30 days).
 
     Refused unless the calling account owns it, every Drive revision is its own, and it is
     in My Drive. Inside the NN folder (NN_GDOCS_DEFAULT_FOLDER; refused if unset) it is also refused unless the title starts with
-    "NN Test —" or "[EXP COPY]"; there is no override. dry_run runs every check without trashing.
+    "NN Test —" or "[EXP COPY]". For a doc Ned approved trashing, pass approved_by_ned (his words,
+    quoted) and expect_title (its exact title) together: owner rules still apply, the title must
+    match, the throwaway-title and sole-editor rules are skipped, and the trash is logged first.
+    dry_run runs every check without trashing.
     """
     with _client() as client:
-        return client.trash_doc(doc_id_or_url, dry_run=dry_run)
+        return client.trash_doc(doc_id_or_url, dry_run=dry_run, approved_by_ned=approved_by_ned, expect_title=expect_title)
 
 
 @_tool

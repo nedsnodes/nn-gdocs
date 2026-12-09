@@ -2707,3 +2707,81 @@ def test_trash_doc_refuses_an_invalid_nn_folder_setting(monkeypatch: pytest.Monk
     with pytest.raises(ValueError, match="Invalid Google Drive folder ID"):
         _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1")
     assert not [r for r in sent if r.method == "PATCH"]
+
+
+_NED_DOC = {**_MINE, "name": "User Tasks", "parents": [_NN]}
+_SHARED_REVS = [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "Ned", "emailAddress": "ned@example.com"}}]
+
+
+@pytest.fixture
+def _approved_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    log = tmp_path / "state" / "trash-approved-by-ned.jsonl"
+    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_NED_LOG", log)
+    return log
+
+
+def test_trash_doc_approved_by_ned_trashes_an_nn_folder_doc_others_edited_and_logs_first(_approved_log: Path) -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="  Yes, trash it  ", expect_title="User Tasks")
+    assert out["output_state"] == "trashed" and out["changed"] is True
+    assert out["approved_by_ned"] == "Yes, trash it" and out["log"] == str(_approved_log)
+    assert len([r for r in sent if r.method == "PATCH"]) == 1
+    assert not any(r.url.path.endswith("/revisions") for r in sent)
+    (line,) = _approved_log.read_text(encoding="utf-8").splitlines()
+    entry = json.loads(line)
+    assert entry["document_id"] == "DOC1" and entry["name"] == "User Tasks" and entry["approved_by_ned"] == "Yes, trash it"
+    assert entry["account"] and entry["time"].endswith("+00:00")
+
+
+def test_trash_doc_approved_by_ned_dry_run_and_repeat_run_write_nothing(_approved_log: Path) -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", dry_run=True, approved_by_ned="Yes", expect_title="User Tasks")
+    assert out["output_state"] == "would_trash"
+    again = _trash_client({**_NED_DOC, "trashed": True}, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title="User Tasks")
+    assert again["output_state"] == "trashed" and again["changed"] is False
+    assert not [r for r in sent if r.method == "PATCH"]
+    assert not _approved_log.exists()
+
+
+@pytest.mark.parametrize(
+    ("meta", "title", "reason"),
+    [
+        (_NED_DOC, "User Tasks (old)", "not the expected 'User Tasks (old)'"),
+        (_NED_DOC, "user tasks", "not the expected"),
+        ({**_NED_DOC, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, "User Tasks", "does not own it"),
+        ({**_NED_DOC, "driveId": "0AShared"}, "User Tasks", "shared drive"),
+        ({**_NED_DOC, "mimeType": "application/vnd.google-apps.folder"}, "User Tasks", "not a Google Doc"),
+        ({**_NED_DOC, "capabilities": {"canTrash": False}}, "User Tasks", "cannot trash it"),
+    ],
+)
+def test_trash_doc_approved_by_ned_still_refuses_on_title_and_owner_rules(_approved_log: Path, meta: dict, title: str, reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(SoleEditorRefusedError, match=re.escape(reason)):
+        _trash_client(meta, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title=title)
+    assert not [r for r in sent if r.method == "PATCH"]
+    assert not _approved_log.exists()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"approved_by_ned": "Yes"}, "go together"),
+        ({"expect_title": "User Tasks"}, "go together"),
+        ({"approved_by_ned": "   ", "expect_title": "User Tasks"}, "is empty"),
+    ],
+)
+def test_trash_doc_approved_by_ned_rejects_bad_arguments_before_any_request(kwargs: dict, reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(ValueError, match=reason):
+        _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", **kwargs)
+    assert sent == []
+
+
+def test_trash_doc_approved_by_ned_fails_without_trashing_when_the_log_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_NED_LOG", blocker / "log.jsonl")
+    sent: list[httpx.Request] = []
+    with pytest.raises(OSError):
+        _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title="User Tasks")
+    assert not [r for r in sent if r.method == "PATCH"]
