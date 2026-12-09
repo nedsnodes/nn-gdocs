@@ -858,3 +858,11 @@ def test_cli_trash_approved_by_ned_passes_both_flags_and_requires_them_together(
             cli.run_nn_gdocs_cli(["trash", "DOC1", *flags])
         assert exc.value.code == 2
     assert len(ok.calls) == 1
+
+
+def test_mcp_gdocs_trash_passes_approved_by_ned_and_expect_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _TrashStub()
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+    mcp_server.gdocs_trash("DOC1", approved_by_ned="Yes, trash it", expect_title="User Tasks")
+    mcp_server.gdocs_trash("DOC2", dry_run=True)
+    assert stub.calls == [("DOC1", False, "Yes, trash it", "User Tasks"), ("DOC2", True)]
