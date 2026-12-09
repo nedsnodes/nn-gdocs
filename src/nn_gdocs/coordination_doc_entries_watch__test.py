@@ -523,7 +523,10 @@ def _fake_client(texts: list[str]) -> type:
             pass
 
         def read_doc(self, _doc: str, *, tab_id: str | None = None) -> dict[str, str]:
-            return {"text": next(queue)}
+            text = next(queue, None)
+            if text is None:
+                raise RuntimeError("no more scripted reads")
+            return {"text": text}
 
     return FakeClient
 
@@ -551,3 +554,13 @@ def test_cli_watch_no_state_file_writes_nothing_and_both_flags_are_refused(
     code = cli.run_nn_gdocs_cli(["watch", "DOC", "--state-file", "x.json", "--no-state-file"])
     assert code == 2
     assert "Cannot pass both" in capsys.readouterr().out
+
+
+def test_cli_watch_keeps_separate_state_for_url_tabs(monkeypatch: pytest.MonkeyPatch, _isolated_state_dir: Path) -> None:
+    text = f"{BASE}{TO_ME_1}\n"
+    for tab in ("t.a", "t.b"):
+        monkeypatch.setattr(cli, "GoogleDocsClient", _fake_client([text]))
+        url = f"https://docs.google.com/document/d/DOC123/edit?tab={tab}"
+        assert cli.run_nn_gdocs_cli(["watch", url, "--to", "agy", "--interval", "0", "--max-errors", "1"]) == 1
+    names = sorted(p.name for p in _isolated_state_dir.iterdir())
+    assert names == ["DOC123__tab-t.a__from-__to-agy.json", "DOC123__tab-t.b__from-__to-agy.json"]

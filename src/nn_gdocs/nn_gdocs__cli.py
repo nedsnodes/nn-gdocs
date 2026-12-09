@@ -30,7 +30,7 @@ from nn_gdocs.coordination_doc_entry_post import (
     validate_sender,
 )
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient, extract_doc_and_tab, extract_doc_id
+from nn_gdocs.google_docs_client import GoogleDocsClient, extract_doc_and_tab
 from nn_gdocs.human_edits_watch import (
     build_state_snapshot,
     default_state_file_path,
@@ -194,8 +194,11 @@ def _run_watch(args: argparse.Namespace) -> int:
     recipient = args.recipient.strip() if args.recipient is not None else None
     state = None
     if not args.no_state_file:
-        scope = {"doc": extract_doc_id(args.doc), "tab": args.tab, "from": sender, "to": recipient}
-        path = args.state_file or default_watch_state_file_path(scope["doc"], args.tab, sender, recipient)
+        # The tab a read uses: --tab, else a ?tab= in the URL, so watches on two tabs never share state.
+        doc_id, url_tab = extract_doc_and_tab(args.doc)
+        tab = args.tab or url_tab
+        scope = {"doc": doc_id, "tab": tab, "from": sender, "to": recipient}
+        path = args.state_file or default_watch_state_file_path(doc_id, tab, sender, recipient)
         state = WatchState(path, scope)
 
     def read_text() -> str:
