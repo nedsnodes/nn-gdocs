@@ -820,7 +820,7 @@ def test_read_cli_trims_only_when_asked(monkeypatch: pytest.MonkeyPatch, capsys:
 class _TrashStub:
     def __init__(self, exc: Exception | None = None) -> None:
         self.exc = exc
-        self.calls: list[tuple[str, bool]] = []
+        self.calls: list[tuple[Any, ...]] = []
 
     def __enter__(self) -> Self:
         return self
@@ -828,8 +828,8 @@ class _TrashStub:
     def __exit__(self, *_exc: object) -> None:
         pass
 
-    def trash_doc(self, doc: str, *, dry_run: bool = False) -> dict[str, Any]:
-        self.calls.append((doc, dry_run))
+    def trash_doc(self, doc: str, *, dry_run: bool = False, approved_by_ned: str | None = None, expect_title: str | None = None) -> dict[str, Any]:
+        self.calls.append((doc, dry_run) if approved_by_ned is None and expect_title is None else (doc, dry_run, approved_by_ned, expect_title))
         if self.exc:
             raise self.exc
         return {"output_state": "would_trash" if dry_run else "trashed", "document_id": doc}
@@ -845,3 +845,24 @@ def test_cli_trash_exit_codes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Ca
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: refused)
     assert cli.run_nn_gdocs_cli(["trash", "DOC1"]) == 1
     assert json.loads(capsys.readouterr().out)["output_state"] == "refused"
+
+
+def test_cli_trash_approved_by_ned_passes_both_flags_and_requires_them_together(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    ok = _TrashStub()
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: ok)
+    assert cli.run_nn_gdocs_cli(["trash", "DOC1", "--approved-by-ned", "Yes, trash it", "--expect-title", "User Tasks"]) == 0
+    assert ok.calls == [("DOC1", False, "Yes, trash it", "User Tasks")]
+    capsys.readouterr()
+    for flags in (["--approved-by-ned", "Yes"], ["--expect-title", "User Tasks"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.run_nn_gdocs_cli(["trash", "DOC1", *flags])
+        assert exc.value.code == 2
+    assert len(ok.calls) == 1
+
+
+def test_mcp_gdocs_trash_passes_approved_by_ned_and_expect_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _TrashStub()
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+    mcp_server.gdocs_trash("DOC1", approved_by_ned="Yes, trash it", expect_title="User Tasks")
+    mcp_server.gdocs_trash("DOC2", dry_run=True)
+    assert stub.calls == [("DOC1", False, "Yes, trash it", "User Tasks"), ("DOC2", True)]
