@@ -795,3 +795,20 @@ def test_edit_replace_all_requires_expected_revision_id_and_refuses_moved_revisi
     with pytest.raises(ValueError, match="expected_revision_id"):
         mcp_mod.gdocs_replace_all("DOC_MOVED", text="Overwrite", expected_revision_id="  ")
     assert batch_called is False
+
+
+def test_read_cli_trims_only_when_asked(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+
+    assert cli.run_nn_gdocs_cli(["read", "DOC_1"]) == 0
+    full = json.loads(capsys.readouterr().out)
+    assert {"comments", "suggestions", "links"} <= full.keys()
+
+    assert cli.run_nn_gdocs_cli(["read", "DOC_1", "--tail-chars", "3"]) == 0
+    trimmed = json.loads(capsys.readouterr().out)
+    assert trimmed["text"] == "llo" and "comments" not in trimmed and trimmed["counts"]["open_comments"] == 0
+
+    with pytest.raises(SystemExit) as exc:
+        cli.run_nn_gdocs_cli(["read", "DOC_1", "--tail-chars", "3", "--outline-only"])
+    assert exc.value.code == 2
