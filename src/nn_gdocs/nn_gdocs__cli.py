@@ -28,6 +28,7 @@ from nn_gdocs.coordination_doc_entry_post import (
     post_entry,
     validate_sender,
 )
+from nn_gdocs.doc_read_trim import trim_doc_read
 from nn_gdocs.google_docs_client import GoogleDocsClient, extract_doc_and_tab
 from nn_gdocs.human_edits_watch import (
     build_state_snapshot,
@@ -380,6 +381,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rd.add_argument("doc", help="Document ID or URL.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
+    trim = rd.add_argument_group(
+        "trimmed read",
+        "Any of these returns only what is asked for plus counts of open comments and suggestion threads, "
+        "like the MCP gdocs_read; without them the full read is returned.",
+    )
+    narrow = trim.add_mutually_exclusive_group()
+    narrow.add_argument("--section", help="Only the section under the first heading containing this text (any case).")
+    narrow.add_argument("--tail-chars", type=int, help="Only the last N characters of the text.")
+    narrow.add_argument("--outline-only", action="store_true", help="Only the headings.")
+    trim.add_argument("--include-comments", action="store_true", help="Add the open comment threads.")
+    trim.add_argument("--include-suggestions", action="store_true", help="Add the open suggestion threads.")
+    trim.add_argument("--include-links", action="store_true", help="Add the link targets.")
 
     # probe-doc
     pd = sub.add_parser(
@@ -847,7 +860,18 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             files = client.list_folder(folder)
             _print_json({"output_state": "ok", "folder_id": folder, "files": files})
         elif args.command == "read":
-            _print_json(_with_output_state(client.read_doc(args.doc, tab_id=args.tab)))
+            result = client.read_doc(args.doc, tab_id=args.tab)
+            trim_args = {
+                "include_comments": args.include_comments,
+                "include_suggestions": args.include_suggestions,
+                "include_links": args.include_links,
+                "section": args.section,
+                "outline_only": args.outline_only,
+                "tail_chars": args.tail_chars,
+            }
+            if any(v is not None and v is not False for v in trim_args.values()):
+                result = trim_doc_read(result, **trim_args)
+            _print_json(_with_output_state(result))
         elif args.command == "probe-doc":
             _print_json(
                 _with_output_state(
