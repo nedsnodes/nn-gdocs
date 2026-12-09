@@ -1,0 +1,55 @@
+"""Tests that MCP tools hand agents the reason for a refusal or error instead of a bare "Error executing tool"."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Self
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+
+from nn_gdocs import nn_gdocs_mcp_server as mcp_server
+from nn_gdocs.nn_gdocs_errors import RevisionConflictError, SoleEditorRefusedError, TargetNotFoundError
+
+
+class _RaisingClient:
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+    def read_doc(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise self.exc
+
+
+def _call(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> Any:
+    monkeypatch.setattr(mcp_server, "_client", lambda: _RaisingClient(exc))
+    return asyncio.run(mcp_server.mcp.call_tool("gdocs_read", {"doc_id_or_url": "doc1"}))
+
+
+@pytest.mark.parametrize(
+    ("exc", "state"),
+    [
+        (TargetNotFoundError("Text 'x' not found"), "not_found"),
+        (RevisionConflictError("Revision changed; re-read"), "conflict"),
+        (SoleEditorRefusedError("document was edited by other account(s); use targeted edits"), "refused"),
+    ],
+)
+def test_a_refusal_comes_back_as_a_result_with_its_reason(monkeypatch: pytest.MonkeyPatch, exc: Exception, state: str) -> None:
+    result = _call(monkeypatch, exc)
+    assert result.structured_content == {"output_state": state, "reasons": [str(exc)]}
+
+
+def test_any_other_error_keeps_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ToolError, match="Use at most one of section") as info:
+        _call(monkeypatch, ValueError("Use at most one of section, outline_only and tail_chars."))
+    assert not isinstance(info.value, UnexpectedToolError)
+
+
+def test_every_tool_is_wrapped() -> None:
+    tools = asyncio.run(mcp_server.mcp.list_tools())
+    assert tools and all(getattr(getattr(mcp_server, t.name), "__wrapped__", None) for t in tools)

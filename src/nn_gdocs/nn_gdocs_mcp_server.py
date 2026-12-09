@@ -7,16 +7,57 @@ so every suggestion, comment, and edit is attributed to that agent's Gmail.
 
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Callable
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from nn_gdocs.coordination_doc_entry_post import post_entry
 from nn_gdocs.doc_read_trim import trim_doc_read
 from nn_gdocs.google_docs_client import GoogleDocsClient
+from nn_gdocs.nn_gdocs_errors import (
+    ApiNotFoundError,
+    ExportTargetExistsError,
+    RevisionConflictError,
+    SoleEditorRefusedError,
+    TargetNotFoundError,
+)
 
 mcp = MCPServer("nn-gdocs")
+
+
+# The CLI's exit-1 outcomes, returned as results so the agent reads why (as the CLI prints them).
+_REFUSALS: tuple[tuple[tuple[type[Exception], ...], str], ...] = (
+    ((TargetNotFoundError, ApiNotFoundError), "not_found"),
+    ((RevisionConflictError,), "conflict"),
+    ((SoleEditorRefusedError, ExportTargetExistsError), "refused"),
+)
+
+
+def _agent_facing(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Return a refusal as {"output_state", "reasons"}, and raise any other error as a ToolError that keeps its text.
+
+    The MCP server hides the text of every exception that isn't a ToolError, so without this an agent sees only
+    "Error executing tool X" and spends turns guessing why.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            msg = " ".join(str(exc).split()) or type(exc).__name__
+            for kinds, state in _REFUSALS:
+                if isinstance(exc, kinds):
+                    return {"output_state": state, "reasons": [msg]}
+            raise ToolError(msg) from exc
+
+    return wrapper
 
 
 def _client() -> GoogleDocsClient:
@@ -28,6 +69,7 @@ def _folder(folder_id_or_url: str | None) -> str | None:
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_whoami() -> dict[str, Any]:
     """Return the agent handle and Google email currently active for this MCP server."""
     with _client() as client:
@@ -35,6 +77,7 @@ def gdocs_whoami() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool = False) -> dict[str, Any]:
     """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
     folder = _folder(folder_id_or_url)
@@ -48,6 +91,7 @@ def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool =
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_read(
     doc_id_or_url: str,
     tab_id: str | None = None,
@@ -79,6 +123,7 @@ def gdocs_read(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_probe_doc(
     doc_id_or_url: str,
     since_modified_time: str | None = None,
@@ -98,6 +143,7 @@ def gdocs_probe_doc(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_export_md(
     doc_id_or_url: str,
     output_path: str | None = None,
@@ -135,6 +181,7 @@ def gdocs_export_md(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_create(
     title: str,
     markdown: str | None = None,
@@ -152,6 +199,7 @@ def gdocs_create(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_suggest_replace(
     doc_id_or_url: str,
     find: str,
@@ -181,6 +229,7 @@ def gdocs_suggest_replace(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_suggest_insert(
     doc_id_or_url: str,
     after: str,
@@ -203,6 +252,7 @@ def gdocs_suggest_insert(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_edit_replace(
     doc_id_or_url: str,
     find: str,
@@ -232,6 +282,7 @@ def gdocs_edit_replace(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_edit_insert(
     doc_id_or_url: str,
     after: str,
@@ -254,6 +305,7 @@ def gdocs_edit_insert(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_edit_append(
     doc_id_or_url: str,
     text: str,
@@ -273,6 +325,7 @@ def gdocs_edit_append(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_replace_all(
     doc_id_or_url: str,
     text: str,
@@ -292,6 +345,7 @@ def gdocs_replace_all(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_edit_link(
     doc_id_or_url: str,
     text: str,
@@ -313,6 +367,7 @@ def gdocs_edit_link(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_comment(
     doc_id_or_url: str,
     quote: str,
@@ -334,6 +389,7 @@ def gdocs_comment(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_reply(
     doc_id_or_url: str,
     text: str,
@@ -357,6 +413,7 @@ def gdocs_reply(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_reject_suggestion(
     doc_id_or_url: str,
     suggestion_id: str,
@@ -370,6 +427,7 @@ def gdocs_reject_suggestion(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_delete_suggestion(
     doc_id_or_url: str,
     suggestion_id: str,
@@ -383,6 +441,7 @@ def gdocs_delete_suggestion(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_entry_post(
     doc_id_or_url: str,
     to: str | list[str],
@@ -413,6 +472,7 @@ def gdocs_entry_post(
 
 
 @mcp.tool()
+@_agent_facing
 def gdocs_format_tables(
     doc_id_or_url: str,
     tab_id: str | None = None,
