@@ -58,6 +58,7 @@ CHANGE_OPS = ("replace", "insert_after", "append", "comment", "reply", "table_ro
 _CONTEXT_CHARS = 60
 _PARAGRAPH_CLIP = 240
 _SUGGEST_TAG_RE = re.compile(r"(?<![\w-])#suggest(?![\w-])")
+_ANY_TAG_RE = re.compile(r"(?<![\w-])#[a-z]")
 
 
 @dataclass
@@ -151,13 +152,26 @@ def resolve_write_mode(raw: dict[str, Any], mode: ChangeMode, tab_id: str | None
         return "SUGGEST", "mode=suggest was passed"
     doc_tab, _ = select_tab(raw, tab_id=tab_id, id_only=tab_id_only)
     body = doc_tab.get("body", {}).get("content", [])
-    # The header block ends at the first horizontal rule; without one, read the first few paragraphs. Accepted text
-    # only, so a pending suggestion can neither add nor hide the tag.
-    header = _extract_header_elements(body) or [el for el in body if "paragraph" in el][:_MAX_HEADER_PARAGRAPHS]
-    text, *_ = _build_char_index_map_with_links(header, skip_suggested_insertions=True)
+    # The header block ends at the first horizontal rule. Without one, the header is the first paragraph (of the
+    # first few) that carries a #tag: the body may mention #suggest, as an instructions doc's rules do. Accepted
+    # text only, so a pending suggestion can neither add nor hide the tag.
+    header_block = _extract_header_elements(body)
+    if header_block:
+        text, *_ = _build_char_index_map_with_links(header_block, skip_suggested_insertions=True)
+    else:
+        text = _first_tagged_paragraph_text([el for el in body if "paragraph" in el][:_MAX_HEADER_PARAGRAPHS])
     if _SUGGEST_TAG_RE.search(text):
         return "SUGGEST", "the doc's header carries #suggest"
     return "EDIT", "the doc's header has no #suggest tag, so #edit (the default) applies"
+
+
+def _first_tagged_paragraph_text(paragraphs: list[dict[str, Any]]) -> str:
+    """Return the accepted text of the first paragraph carrying a #tag, or "" when none does."""
+    for el in paragraphs:
+        text, *_ = _build_char_index_map_with_links([el], skip_suggested_insertions=True)
+        if _ANY_TAG_RE.search(text):
+            return text
+    return ""
 
 
 def _refuse(index: int, op: str, status: str, reason: str, **extra: Any) -> dict[str, Any]:
