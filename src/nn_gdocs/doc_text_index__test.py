@@ -1366,6 +1366,13 @@ def test_render_accepted_markdown_merges_emphasis_around_code_and_avoids_double_
                                     "elements": [{"textRun": {"content": "-o sets output\n"}}],
                                 }
                             },
+                            # Unordered bullet "- - two": strip ONE leading "- " BEFORE escaping so the remaining "- two" is escaped ("- \- two")
+                            {
+                                "paragraph": {
+                                    "bullet": {"listId": "kix.bul", "nestingLevel": 0},
+                                    "elements": [{"textRun": {"content": "- - two\n"}}],
+                                }
+                            },
                         ]
                     },
                 },
@@ -1374,4 +1381,6 @@ def test_render_accepted_markdown_merges_emphasis_around_code_and_avoids_double_
     }
 
     md = render_accepted_markdown(doc).markdown
-    assert md == ("*(this doc exports to `docs/tags__glossary.md`)*\n\n**Requires `approval_mode`:** set in config.\n\n- Already dashed\n- -o sets output\n")
+    assert md == (
+        "*(this doc exports to `docs/tags__glossary.md`)*\n\n**Requires `approval_mode`:** set in config.\n\n- Already dashed\n- -o sets output\n- \\- two\n"
+    )

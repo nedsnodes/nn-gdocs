@@ -1087,15 +1087,16 @@ def _render_accepted_blocks(
             style = (p.get("paragraphStyle") or {}).get("namedStyleType", "NORMAL_TEXT")
             heading_prefix = "" if inline else _HEADING_PREFIX_MAP.get(style, "")
             line_break = "<br>" if inline else (" " if heading_prefix else "  \n")
+            bullet = p.get("bullet")
+            is_top_level_bullet = not inline and not has_hr and not heading_prefix and isinstance(bullet, dict)
             rendered = _render_accepted_paragraph_runs(
                 elements,
                 dropped=dropped,
                 line_break=line_break,
                 in_table=inline,
-                escape_line_starts=not bool(heading_prefix) and not inline,
+                escape_line_starts=not bool(heading_prefix) and not inline and not is_top_level_bullet,
             )
             if inline:
-                bullet = p.get("bullet")
                 if rendered.strip():
                     if isinstance(bullet, dict):
                         prefix = _list_item_prefix(bullet, lists_map, ordered_counters, level_marker_widths, inline=True)
@@ -1118,15 +1119,17 @@ def _render_accepted_blocks(
                 if rendered.strip():
                     blocks.append(("heading", f"{heading_prefix}{rendered.strip()}"))
                 continue
-            bullet = p.get("bullet")
-            if isinstance(bullet, dict):
+            if is_top_level_bullet:
+                assert isinstance(bullet, dict)
                 if not rendered.strip():
                     continue
                 prefix = _list_item_prefix(bullet, lists_map, ordered_counters, level_marker_widths, inline=False)
                 item_body = rendered.strip()
-                # Avoid double bullets ("- \- ...") when an unordered Docs bullet also starts with literal "- ".
-                if prefix.endswith("- ") and item_body.startswith(r"\- "):
-                    item_body = item_body[3:]
+                # Strip ONE redundant literal "- " before line-start escaping so "- foo" -> "- foo"
+                # and "- - two" -> "- \- two" (never an empty bullet holding a nested bullet).
+                if prefix.endswith("- ") and item_body.startswith("- "):
+                    item_body = item_body[2:]
+                item_body = "\n".join(_escape_line_start(line) for line in item_body.split("\n"))
                 blocks.append(("list", f"{prefix}{item_body}"))
                 continue
             _reset_lists()

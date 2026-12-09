@@ -1461,6 +1461,27 @@ def _write_contained_file(
     return root.joinpath(*rel_parts)
 
 
+def _is_revision_mismatch_response(resp: httpx.Response) -> bool:
+    """Return True when Google Docs API returns HTTP 400 for a stale requiredRevisionId.
+
+    Live Docs API v1 returns HTTP 400 with ``status="INVALID_ARGUMENT"`` and message
+    ``"The required revision ID '...' does not match the latest revision."``; we also match
+    ``status="FAILED_PRECONDITION"`` for backwards compatibility with mocks/older surfaces.
+    """
+    if resp.status_code != 400:
+        return False
+    try:
+        payload = resp.json()
+    except ValueError:
+        return False
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(err, dict):
+        return False
+    status = str(err.get("status") or "")
+    msg = str(err.get("message") or "").lower()
+    return status == "FAILED_PRECONDITION" or ("required revision id" in msg and "does not match" in msg)
+
+
 class GoogleDocsClient:
     """HTTP client for Google Docs v1 + Drive v3 authenticated as one named agent."""
 
@@ -1492,7 +1513,7 @@ class GoogleDocsClient:
             self._creds = load_credentials(self.account)
         return {"Authorization": f"Bearer {self._creds.token}"}
 
-    def _request(self, method: str, url: str, *, operation: str, **kwargs: Any) -> dict[str, Any]:
+    def _request(self, method: str, url: str, *, operation: str, map_revision_conflict: bool = False, **kwargs: Any) -> dict[str, Any]:
         headers = {**self._headers(), **kwargs.pop("headers", {})}
         resp = self._http.request(method, url, headers=headers, **kwargs)
         if resp.status_code == 404:
@@ -1500,6 +1521,8 @@ class GoogleDocsClient:
                 f"{_safe_api_error_message(operation, resp)} "
                 "(Note: Google also returns 404 when the signed-in account has no access, e.g. wrong -a / --account.)"
             )
+        if map_revision_conflict and _is_revision_mismatch_response(resp):
+            raise RevisionConflictError(f"Revision changed during {operation} (HTTP 400); re-read the document before retrying.")
         if resp.status_code >= 400:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.json() if resp.content else {}
@@ -1589,6 +1612,7 @@ class GoogleDocsClient:
                 suggestions_view_mode=view_mode,
             )
             applied_suggestion_ids: list[str] | None = None
+            revision_unverified = False
             if pending_suggestions == "apply":
                 raw_inline = self.get_raw_doc(
                     doc_id,
@@ -1612,6 +1636,7 @@ class GoogleDocsClient:
                             f"Document revision changed between PREVIEW_SUGGESTIONS_ACCEPTED ({raw.get('revisionId')!r}) "
                             f"and SUGGESTIONS_INLINE ({raw_inline.get('revisionId')!r}) reads; retry export."
                         )
+                revision_unverified = raw.get("revisionId") is None or raw_inline.get("revisionId") is None
                 applied_suggestion_ids = collect_tab_suggestion_ids(
                     raw_inline,
                     tab_id=effective_tab,
@@ -1627,6 +1652,11 @@ class GoogleDocsClient:
             if applied_suggestion_ids is not None:
                 extra_fields["applied_suggestion_ids"] = applied_suggestion_ids
             warnings: list[str] = []
+            if revision_unverified:
+                warnings.append(
+                    "Revision not verified between PREVIEW_SUGGESTIONS_ACCEPTED and SUGGESTIONS_INLINE reads "
+                    "(Docs API omitted revisionId, e.g. commenter-only access)."
+                )
             if rendered.skipped_tabs:
                 extra_fields["skipped_tabs"] = rendered.skipped_tabs
                 warnings.append(
@@ -1781,7 +1811,7 @@ class GoogleDocsClient:
                 break
         return comments
 
-    def doc_probe(
+    def probe_doc(
         self,
         doc_id_or_url: str,
         *,
@@ -1937,7 +1967,7 @@ class GoogleDocsClient:
             result["table_warnings"] = table_warnings
         return result
 
-    def batch_update(self, doc_id_or_url: str, payload: dict[str, Any]) -> WriteResult:
+    def batch_update(self, doc_id_or_url: str, payload: dict[str, Any], *, map_revision_conflict: bool = False) -> WriteResult:
         """Send a raw documents.batchUpdate payload and fail loudly on partial comment/suggestion errors."""
         doc_id = extract_doc_id(doc_id_or_url)
         req_wc = payload.get("writeControl")
@@ -1953,6 +1983,7 @@ class GoogleDocsClient:
             "POST",
             f"{DOCS_API}/{doc_id}:batchUpdate",
             operation="docs.documents.batchUpdate",
+            map_revision_conflict=map_revision_conflict,
             json=payload,
         )
         comment_state = resp.get("commentUpdateState")
@@ -2263,6 +2294,11 @@ class GoogleDocsClient:
         self._verify_sole_editor(doc_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
         current_rev = raw.get("revisionId")
+        if current_rev is None:
+            raise PermissionError(
+                f"Cannot run replace_all on {doc_id}: Google Docs API omitted revisionId, "
+                "which indicates commenter-only or read-only access without edit permission."
+            )
         if current_rev != expected_rev:
             raise RevisionConflictError(
                 f"Revision mismatch on {doc_id}: expected {expected_rev!r}, current is {current_rev!r}. Re-read the document before overwriting."
@@ -2300,7 +2336,7 @@ class GoogleDocsClient:
                 revision_id=current_rev,
                 last_edit=stamp_info,
             )
-        result = self.batch_update(doc_id, payload)
+        result = self.batch_update(doc_id, payload, map_revision_conflict=True)
         return result.model_copy(update={"last_edit": stamp_info})
 
     def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:

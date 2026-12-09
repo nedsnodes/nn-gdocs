@@ -31,6 +31,7 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
+from nn_gdocs.nn_gdocs_errors import RevisionConflictError
 
 
 def _make_mock_client(handler) -> GoogleDocsClient:
@@ -1376,12 +1377,12 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
     assert sent_payloads == []
 
     # 3. Sole-editor revisions.list shows ONLY caller (simulating Drive merged revision),
-    #    yet documents.get revisionId has moved -> refused with RevisionConflictError!
-    from nn_gdocs.nn_gdocs_errors import RevisionConflictError
-
+    #    yet documents.get revisionId has moved -> refused with RevisionConflictError (including --dry-run)!
     rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
     with pytest.raises(RevisionConflictError, match="Revision mismatch"):
         client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
+    with pytest.raises(RevisionConflictError, match="Revision mismatch"):
+        client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale", dry_run=True)
     assert sent_payloads == []
 
     # 4. Valid call preserves everything up to and including the first horizontalRule (start=17, end=39)
@@ -1396,6 +1397,78 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
         "tabId": "t.0",
     }
     assert sent_payloads[0]["requests"][1]["insertText"]["location"] == {"index": 17, "tabId": "t.0"}
+
+    # 5. Concurrent edit landing between documents.get and batchUpdate:
+    #    both live Google Docs API's HTTP 400 INVALID_ARGUMENT ("The required revision ID '...' does not match...")
+    #    and HTTP 400 FAILED_PRECONDITION map to RevisionConflictError (exit 1 conflict, not 2 error),
+    #    while unrelated HTTP 400 INVALID_ARGUMENT or non-400 errors stay RuntimeError!
+    def _make_batch_error_client(status_code: int, err_status: str, err_msg: str) -> GoogleDocsClient:
+        def conflict_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if request.method == "GET" and ("userinfo" in url or "/revisions" in url):
+                return handler(request)
+            if request.method == "GET":
+                return handler(request)
+            if request.method == "POST" and ":batchUpdate" in url:
+                return httpx.Response(status_code, json={"error": {"code": status_code, "status": err_status, "message": err_msg}})
+            raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+        return _make_mock_client(conflict_handler)
+
+    with pytest.raises(RevisionConflictError, match="HTTP 400"):
+        _make_batch_error_client(
+            400,
+            "INVALID_ARGUMENT",
+            "The required revision ID 'rev-current' does not match the latest revision.",
+        ).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
+
+    with pytest.raises(RevisionConflictError, match="HTTP 400"):
+        _make_batch_error_client(400, "FAILED_PRECONDITION", "revision mismatch").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+
+    # Non-400 FAILED_PRECONDITION or unrelated 400 INVALID_ARGUMENT must NOT be misclassified as RevisionConflictError.
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        _make_batch_error_client(500, "FAILED_PRECONDITION", "server fault").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        _make_batch_error_client(400, "INVALID_ARGUMENT", "Invalid index out of bounds").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+
+    # 6. Commenter-only account (documents.get omits revisionId) raises PermissionError (exit 2, NOT retryable conflict).
+    def no_rev_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and ("userinfo" in url or "/revisions" in url):
+            return handler(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"documentId": "DOC12345678901234567", "body": {"content": []}})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    with pytest.raises(PermissionError, match="commenter-only"):
+        _make_mock_client(no_rev_handler).replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-current")
+
+
+def test_export_markdown_apply_warns_when_revision_id_missing() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(
+            200,
+            json={
+                "documentId": "DOC_COMMENTER",
+                "tabs": [
+                    {
+                        "tabProperties": {"tabId": "t.0", "title": "Tab 1"},
+                        "documentTab": {"body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Hello\n"}}]}}]}},
+                    }
+                ],
+            },
+        )
+
+    res = _make_mock_client(handler).export_markdown("DOC_COMMENTER", pending_suggestions="apply")
+    assert res["markdown"] == "Hello\n"
+    assert any("Revision not verified" in w for w in res.get("warnings", []))
 
 
 def _make_table_element(start_index: int, rows: list[list[str]]) -> dict[str, Any]:
