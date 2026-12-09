@@ -436,6 +436,23 @@ def gdocs_reply(
 
 
 @_tool
+def gdocs_rename(
+    doc_id_or_url: str,
+    title: str,
+    expect_title: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rename a doc in Drive (its title only; the body is untouched).
+
+    expect_title (the exact current title) refuses the rename if the title differs. A doc already
+    titled `title` reports changed false. Refused for a trashed file or one Drive says you cannot
+    rename. dry_run runs every check without renaming.
+    """
+    with _client() as client:
+        return client.rename_doc(doc_id_or_url, title=title, expect_title=expect_title, dry_run=dry_run)
+
+
+@_tool
 def gdocs_trash(
     doc_id_or_url: str,
     dry_run: bool = False,

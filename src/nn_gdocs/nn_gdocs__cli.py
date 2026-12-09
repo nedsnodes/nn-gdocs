@@ -41,6 +41,7 @@ from nn_gdocs.human_edits_watch import (
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
     TargetNotFoundError,
@@ -838,6 +839,22 @@ def build_parser() -> argparse.ArgumentParser:
     ry.add_argument("--reopen", action="store_true", help="Reopen the thread with this reply.")
     ry.add_argument("--assignee", help="Optional email address to reassign the thread to.")
 
+    # rename
+    rn = sub.add_parser(
+        "rename",
+        help="Rename a doc in Drive (its title only).",
+        description=(
+            "Rename one Drive file; the doc's body is untouched. With --expect-title, refuses unless the current "
+            "title is exactly OLD. A doc already titled NEW reports renamed with changed false. Refuses a trashed "
+            "file or one Drive says you cannot rename. "
+            "Exit 0 if renamed (or would be, with --dry-run), 1 if refused or not found, 2 on error."
+        ),
+    )
+    rn.add_argument("doc", help="Document ID or URL.")
+    rn.add_argument("--title", required=True, metavar="NEW", help="The new title.")
+    rn.add_argument("--expect-title", metavar="OLD", help="The doc's exact current title; refuse if it differs.")
+    rn.add_argument("--dry-run", action="store_true", help="Run every check and report, without renaming.")
+
     # trash
     tr = sub.add_parser(
         "trash",
@@ -1067,6 +1084,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 assignee=args.assignee,
             )
             _print_json(_with_output_state(res.model_dump()))
+        elif args.command == "rename":
+            _print_json(client.rename_doc(args.doc, title=args.title, expect_title=args.expect_title, dry_run=args.dry_run))
         elif args.command == "trash":
             if (args.approved_by_ned is None) != (args.expect_title is None):
                 parser.error("--approved-by-ned and --expect-title go together.")
@@ -1097,7 +1116,7 @@ def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "conflict", "reasons": [msg]}, compact=compact)
         return 1
-    except (SoleEditorRefusedError, ExportTargetExistsError) as exc:
+    except (SoleEditorRefusedError, RenameRefusedError, ExportTargetExistsError) as exc:
         msg = _one_line(exc)
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "refused", "reasons": [msg]}, compact=compact)

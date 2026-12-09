@@ -35,6 +35,7 @@ from nn_gdocs.doc_text_index import (
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
 )
@@ -2300,6 +2301,58 @@ class GoogleDocsClient:
                 next_frontier.extend(meta.get("parents") or [])
             frontier = next_frontier
         return True
+
+    def rename_doc(
+        self,
+        doc_id_or_url: str,
+        *,
+        title: str,
+        expect_title: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Rename a Drive file (its Drive title only; the doc's body is untouched).
+
+        With ``expect_title``, refuses (``RenameRefusedError``) unless the current title is exactly
+        that, so a stale caller never renames the wrong doc. A file already titled ``title`` reports
+        renamed with ``changed: false`` and writes nothing, so a retry after a timeout is safe.
+        Also refuses an empty title, a trashed file, or one Drive says the caller cannot rename.
+        Renames are reversible (rename it back), so no owner or sole-editor rule applies.
+        """
+        if not title.strip():
+            raise ValueError("title is empty; pass the new title.")
+        doc_id = extract_doc_id(doc_id_or_url)
+        meta = self._request(
+            "GET",
+            f"{DRIVE_API}/{doc_id}",
+            operation="drive.files.get(rename check)",
+            params={"fields": "id,name,trashed,capabilities(canRename)", "supportsAllDrives": "true"},
+        )
+        old = meta.get("name")
+        result = {
+            "output_state": "would_rename" if dry_run else "renamed",
+            "changed": True,
+            "dry_run": dry_run,
+            "document_id": doc_id,
+            "old_title": old,
+            "title": title,
+        }
+        if old == title:
+            return {**result, "output_state": "renamed", "changed": False}
+        if expect_title is not None and old != expect_title:
+            raise RenameRefusedError(f"Refusing rename of {doc_id}: its title is {old!r}, not the expected {expect_title!r}.")
+        if meta.get("trashed"):
+            raise RenameRefusedError(f"Refusing rename of {doc_id} ({old!r}): it is in the trash.")
+        if (meta.get("capabilities") or {}).get("canRename") is not True:
+            raise RenameRefusedError(f"Refusing rename of {doc_id} ({old!r}): Drive says the calling account cannot rename it.")
+        if not dry_run:
+            self._request(
+                "PATCH",
+                f"{DRIVE_API}/{doc_id}",
+                operation="drive.files.update(name)",
+                params={"supportsAllDrives": "true", "fields": "id,name"},
+                json={"name": title},
+            )
+        return result
 
     def trash_doc(
         self,
