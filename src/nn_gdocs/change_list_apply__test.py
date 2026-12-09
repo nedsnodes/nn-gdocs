@@ -444,3 +444,36 @@ def test_a_delete_still_verifies_when_another_writer_changed_the_doc_elsewhere()
     out = apply_doc_changes(client, "doc1", [{"op": "replace", "find": "beta ", "text": ""}])  # type: ignore[arg-type]
     assert out["changes"][0]["status"] == "applied" and out["output_state"] == "applied"
     assert "another writer may have edited" in out["warnings"][0]
+
+
+def test_table_cell_set_claims_a_cell_only_while_it_still_reads_expect() -> None:
+    raw = _table_doc()  # | Tool | Status | / | alpha | live |
+    ok = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "status", "expect": "live", "text": "retired"}])
+    assert ok.results[0]["status"] == "would_apply"
+    text, _ = __import__("nn_gdocs.change_list_apply", fromlist=["_predict_text"])._predict_text(ok)
+    assert "alpha\nretired\nAfter." in text
+    lost = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "expect": "unclaimed", "text": "me"}])
+    assert lost.results[0]["status"] == "expect_mismatch" and lost.results[0]["current"] == "live" and not lost.requests
+
+
+def test_table_cell_set_refuses_an_unknown_row_or_column_or_a_bad_request() -> None:
+    raw = _table_doc()
+    plan = plan_doc_changes(
+        raw,
+        [
+            {"op": "table_cell_set", "row_key": "omega", "column": "Status", "text": "x"},
+            {"op": "table_cell_set", "row_key": "alpha", "column": "Owner", "text": "x"},
+            {"op": "table_cell_set", "row_key": "", "column": "Status", "text": "x"},
+            {"op": "table_cell_set", "row_key": "Tool", "column": "Status", "text": "x"},
+        ],
+    )
+    assert [r["status"] for r in plan.results] == ["not_found", "not_found", "invalid", "not_found"]
+    assert "headers: ['Tool', 'Status']" in plan.results[1]["reason"]
+
+
+def test_table_cell_set_refuses_a_row_key_found_in_two_rows() -> None:
+    raw = _table_doc()
+    rows = raw["body"]["content"][2]["table"]["tableRows"]
+    rows.append(rows[1])  # the same "alpha" row twice
+    plan = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "text": "x"}])
+    assert plan.results[0]["status"] == "ambiguous"

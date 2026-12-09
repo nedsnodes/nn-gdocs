@@ -7,6 +7,7 @@ Each change is one of:
   {"op": "comment", "find": TEXT, "text": COMMENT, "occurrence": N?}
   {"op": "reply", "comment_id" | "suggestion_id": ID, "text": REPLY, "resolve": bool?}
   {"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL_TEXT, ...], "occurrence": N?}  (new row below that row)
+  {"op": "table_cell_set", "row_key": FIRST_CELL, "column": HEADER, "text": NEW, "expect": OLD?}  (compare-and-swap with expect)
 and may name its doc with "doc" (ID or URL); changes are grouped into one write per doc.
 
 Every change is located against the same read. A change that can't be placed safely (text not found,
@@ -28,6 +29,7 @@ from typing import Any, Literal
 from nn_gdocs.doc_text_index import (
     _HEADER_LAST_EDIT_RE,
     _MAX_HEADER_PARAGRAPHS,
+    TextRange,
     _build_char_index_map_with_links,
     _extract_header_elements,
     body_end_index,
@@ -52,7 +54,7 @@ from nn_gdocs.google_docs_client import (
 from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RevisionConflictError
 
 ChangeMode = Literal["auto", "edit", "suggest"]
-CHANGE_OPS = ("replace", "insert_after", "append", "comment", "reply", "table_row_insert")
+CHANGE_OPS = ("replace", "insert_after", "append", "comment", "reply", "table_row_insert", "table_cell_set")
 _CONTEXT_CHARS = 60
 _PARAGRAPH_CLIP = 240
 _SUGGEST_TAG_RE = re.compile(r"(?<![\w-])#suggest(?![\w-])")
@@ -192,7 +194,7 @@ def plan_doc_changes(
             if not isinstance(cells, list) or not cells or not all(isinstance(c, str) for c in cells):
                 plan.results.append(_refuse(i, op, "invalid", "cells must be a non-empty list of strings, one per column"))
                 continue
-        elif not isinstance(text, str) or (op != "replace" and not text):
+        elif not isinstance(text, str) or (op not in ("replace", "table_cell_set") and not text):
             plan.results.append(_refuse(i, op, "invalid", 'text must be a non-empty string (only replace may pass "" to delete)'))
             continue
         if op == "append":
@@ -211,43 +213,51 @@ def plan_doc_changes(
                 )
                 plan.results.append({"index": i, "op": op, "status": "would_apply"})
                 continue
-            find = change.get("find")
-            if not isinstance(find, str) or not find:
-                plan.results.append(_refuse(i, op, "invalid", "find must be a non-empty string"))
-                continue
-            hits = _positions(full_text, find)
-            occurrence = change.get("occurrence")
-            if occurrence is not None and (not isinstance(occurrence, int) or isinstance(occurrence, bool) or occurrence < 1):
-                plan.results.append(_refuse(i, op, "invalid", f"occurrence must be a whole number from 1 up, not {occurrence!r}"))
-                continue
-            if not hits:
-                plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} is not in the doc as it reads now"))
-                continue
-            if occurrence is None and len(hits) > 1:
-                matches = [_snippet(full_text, p, len(find)) for p in hits[:3]]
-                reason = f"find text {find!r} occurs {len(hits)} times; pass occurrence (1-based) or a longer find"
-                plan.results.append(_refuse(i, op, "ambiguous", reason, matches=matches))
-                continue
-            nth = occurrence or 1
-            if not 1 <= nth <= len(hits):
-                plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} occurs {len(hits)} times, so occurrence {nth} does not exist"))
-                continue
-            target = find_text_range(raw, find, occurrence=nth, tab_id=tab_id, tab_id_only=tab_id_only, skip_suggested_insertions=is_edit)
-            pos = hits[nth - 1]
-            if op == "insert_after":
-                span = (target.end_index, target.end_index)
-                reqs = build_insert_after_requests(target, text, write_mode=write_mode)["requests"]
-                loc = _Located([i], *span, reqs, text_pos=pos + len(find), new_text=parse_inline_links(text)[0])
-            elif op == "replace":
-                span = (target.start_index, target.end_index)
-                reqs = build_replace_requests(target, text, write_mode=write_mode, preserve_link=change.get("preserve_link", True))["requests"]
-                loc = _Located([i], *span, reqs, text_pos=pos, old_len=len(find), new_text=parse_inline_links(text)[0])
-            elif op == "table_row_insert":
-                loc = _plan_table_row_insert(body, target.start_index, cells, i, tab=resolved_tab, char_starts=char_starts)
-                span = (loc.start, loc.end)
-            else:  # comment
-                span = (target.start_index, target.end_index)
-                loc = _Located([i], *span, build_insert_comment_requests(target, text)["requests"])
+            if op == "table_cell_set":
+                find = str(change.get("row_key") or "")
+                found = _plan_table_cell_set(body, change, i, write_mode=write_mode, is_edit=is_edit, tab=resolved_tab, char_starts=char_starts)
+                if isinstance(found, dict):
+                    plan.results.append(found)
+                    continue
+                loc, span = found, (found.start, found.end)
+            else:
+                find = change.get("find")
+                if not isinstance(find, str) or not find:
+                    plan.results.append(_refuse(i, op, "invalid", "find must be a non-empty string"))
+                    continue
+                hits = _positions(full_text, find)
+                occurrence = change.get("occurrence")
+                if occurrence is not None and (not isinstance(occurrence, int) or isinstance(occurrence, bool) or occurrence < 1):
+                    plan.results.append(_refuse(i, op, "invalid", f"occurrence must be a whole number from 1 up, not {occurrence!r}"))
+                    continue
+                if not hits:
+                    plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} is not in the doc as it reads now"))
+                    continue
+                if occurrence is None and len(hits) > 1:
+                    matches = [_snippet(full_text, p, len(find)) for p in hits[:3]]
+                    reason = f"find text {find!r} occurs {len(hits)} times; pass occurrence (1-based) or a longer find"
+                    plan.results.append(_refuse(i, op, "ambiguous", reason, matches=matches))
+                    continue
+                nth = occurrence or 1
+                if not 1 <= nth <= len(hits):
+                    plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} occurs {len(hits)} times, so occurrence {nth} does not exist"))
+                    continue
+                target = find_text_range(raw, find, occurrence=nth, tab_id=tab_id, tab_id_only=tab_id_only, skip_suggested_insertions=is_edit)
+                pos = hits[nth - 1]
+                if op == "insert_after":
+                    span = (target.end_index, target.end_index)
+                    reqs = build_insert_after_requests(target, text, write_mode=write_mode)["requests"]
+                    loc = _Located([i], *span, reqs, text_pos=pos + len(find), new_text=parse_inline_links(text)[0])
+                elif op == "replace":
+                    span = (target.start_index, target.end_index)
+                    reqs = build_replace_requests(target, text, write_mode=write_mode, preserve_link=change.get("preserve_link", True))["requests"]
+                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=len(find), new_text=parse_inline_links(text)[0])
+                elif op == "table_row_insert":
+                    loc = _plan_table_row_insert(body, target.start_index, cells, i, tab=resolved_tab, char_starts=char_starts)
+                    span = (loc.start, loc.end)
+                else:  # comment
+                    span = (target.start_index, target.end_index)
+                    loc = _Located([i], *span, build_insert_comment_requests(target, text)["requests"])
         except ValueError as exc:  # includes TargetNotFoundError and the request builders' refusals
             plan.results.append(_refuse(i, op, "invalid", " ".join(str(exc).split())))
             continue
@@ -291,6 +301,60 @@ def plan_doc_changes(
         plan.requests.extend(loc.requests)
     plan.requests.extend(replies)
     return plan
+
+
+def _cell_text(cell: dict[str, Any], *, is_edit: bool) -> tuple[str, list[int], list[int]]:
+    text, starts, ends, *_ = _build_char_index_map_with_links(cell.get("content") or [], skip_suggested_insertions=is_edit)
+    return text, starts, ends
+
+
+def _plan_table_cell_set(
+    body: list[dict[str, Any]], change: dict[str, Any], i: int, *, write_mode: str, is_edit: bool, tab: str | None, char_starts: list[int]
+) -> _Located | dict[str, Any]:
+    """Plan setting one table cell, addressed by its row's first cell and its column's header; refuse unless it reads expect."""
+    op, key, column = "table_cell_set", change.get("row_key"), change.get("column")
+    if not isinstance(key, str) or not key.strip() or not isinstance(column, str) or not column.strip():
+        return _refuse(i, op, "invalid", "row_key and column must be non-empty strings")
+    hits = []
+    for el in body:
+        rows = (el.get("table") or {}).get("tableRows") or []
+        if not rows:
+            continue
+        headers = [_cell_text(c, is_edit=is_edit)[0].strip() for c in rows[0].get("tableCells") or []]
+        for row in rows[1:]:
+            cells = row.get("tableCells") or []
+            if cells and _cell_text(cells[0], is_edit=is_edit)[0].strip() == key.strip():
+                hits.append((headers, cells))
+    if not hits:
+        return _refuse(i, op, "not_found", f"no table row has first cell {key!r}")
+    if len(hits) > 1:
+        return _refuse(i, op, "ambiguous", f"{len(hits)} table rows have first cell {key!r}; row keys must be unique")
+    headers, cells = hits[0]
+    cols = [k for k, h in enumerate(headers) if h.lower() == column.strip().lower()]
+    if len(cols) != 1 or cols[0] >= len(cells):
+        return _refuse(i, op, "not_found", f"column {column!r} is not one header of that table (headers: {headers})")
+    cell = cells[cols[0]]
+    old, starts, ends = _cell_text(cell, is_edit=is_edit)
+    old_body = old.rstrip("\n")
+    expect = change.get("expect")
+    if expect is not None and (not isinstance(expect, str) or old_body.strip() != expect.strip()):
+        return _refuse(i, op, "expect_mismatch", f"cell ({key!r}, {column!r}) reads {old_body!r}, not {expect!r}; someone changed it first", current=old_body)
+    new_plain, links = parse_inline_links(change["text"])
+    if old_body:
+        target = TextRange(start_index=starts[0], end_index=ends[len(old_body) - 1], tab_id=tab)
+        reqs = build_replace_requests(target, change["text"], write_mode=write_mode, preserve_link=False)["requests"] if new_plain or old_body else []
+        start, end = target.start_index, target.end_index
+    else:
+        start = end = int(cell["content"][0]["startIndex"])
+        reqs = []
+        if new_plain:
+            reqs.append({"insertText": {"location": {"index": start, **({"tabId": tab} if tab else {})}, "text": new_plain}})
+            reqs.extend(
+                _build_inline_link_style_requests(
+                    base_index=start, plain_text=new_plain, inline_links=links, tab_id=tab, ends_in_link=False, preserve_link=False
+                )
+            )
+    return _Located([i], start, end, reqs, text_pos=bisect.bisect_left(char_starts, start), old_len=len(old_body), new_text=new_plain)
 
 
 def _plan_table_row_insert(body: list[dict[str, Any]], at_index: int, cells: list[str], i: int, *, tab: str | None, char_starts: list[int]) -> _Located:

@@ -701,7 +701,8 @@ def build_parser() -> argparse.ArgumentParser:
             'Change objects: {"op": "replace", "find": T, "text": NEW, "occurrence": N?} (NEW "" deletes), '
             '{"op": "insert_after", "find": T, "text": NEW}, {"op": "append", "text": NEW}, '
             '{"op": "comment", "find": T, "text": COMMENT}, {"op": "reply", "comment_id" or "suggestion_id": ID, "text": REPLY, "resolve": true?}, '
-            '{"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL, ...]}.'
+            '{"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL, ...]}, '
+            '{"op": "table_cell_set", "row_key": FIRST_CELL, "column": HEADER, "text": NEW, "expect": OLD} (refused unless the cell reads OLD).'
         ),
     )
     ca.add_argument("doc", nargs="?", help='Document ID or URL for every change that has no "doc" field of its own.')
