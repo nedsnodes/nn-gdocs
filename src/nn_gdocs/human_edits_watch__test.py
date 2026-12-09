@@ -762,3 +762,22 @@ def test_resolve_ignored_accounts_cli_single_line_errors_print_state_and_mcp_pro
     assert state_obj["kind"] == "state"
     assert state_obj["version"] == "62"
     assert any(a["text"] == "Yes" for a in state_obj["answers"])
+
+
+def test_mixed_delta_ge_2_agent_modifier_tags_coalesced_with_agent_edit() -> None:
+    """When version jumps by >= 2 and lastModifyingUser is an ignored agent, new Answer: lines still tag coalesced_with_agent_edit=True."""
+    init = _user_tasks_doc(ans1="")
+    after = _user_tasks_doc(ans1="Approved")
+    rc, events, _ = _run_timeline(
+        [
+            # Version jumps 1 -> 3 (delta=2, hits the mixed/concurrent else branch) with ignored agent as final modifier
+            {"at": 10.0, "version": "3", "user": _agent_user(), "doc": after},
+            {"at": 200.0},
+        ],
+        init_doc=init,
+    )
+    assert rc == 0
+    ans_events = [e for e in events if e["kind"] == "answer" and e["settled"]]
+    assert len(ans_events) == 1
+    assert ans_events[0]["answer"] == "Approved"
+    assert ans_events[0].get("coalesced_with_agent_edit") is True

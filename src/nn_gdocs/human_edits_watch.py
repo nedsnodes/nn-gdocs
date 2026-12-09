@@ -1168,9 +1168,10 @@ def watch_human_edits(
                             last_human_change_at = tick_now
             else:
                 # Human edit, or multi-edit / concurrent window where a human may have edited.
+                is_mixed_agent_modifier = ignored_accounts.matches(modifier)
                 if current.text_sha != last_read.text_sha or current.suggestions_sha != last_read.suggestions_sha:
                     last_human_change_at = tick_now
-                if not ignored_accounts.matches(modifier):
+                if not is_mixed_agent_modifier:
                     last_human_author = _author_label(modifier)
 
                 current_keys = {a.key for a in current.answers}
@@ -1200,6 +1201,7 @@ def watch_human_edits(
                             last_changed_at=tick_now,
                             updated=bool(prev_emitted),
                             previous_answer=prev_emitted or None,
+                            coalesced_with_agent_edit=is_mixed_agent_modifier,
                         )
                     else:
                         existing.index = ans.index
@@ -1207,6 +1209,8 @@ def watch_human_edits(
                         if existing.text != ans.text:
                             existing.text = ans.text
                             existing.last_changed_at = tick_now
+                            if is_mixed_agent_modifier:
+                                existing.coalesced_with_agent_edit = True
 
                 if current.non_answer_text_sha != emitted_baseline.non_answer_text_sha or current.suggestions_sha != emitted_baseline.suggestions_sha:
                     prose_dirty = True

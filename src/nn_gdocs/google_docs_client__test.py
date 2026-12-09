@@ -1427,9 +1427,14 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
             "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
         )
 
-    # Non-400 FAILED_PRECONDITION or unrelated 400 INVALID_ARGUMENT must NOT be misclassified as RevisionConflictError.
+    # Non-400 FAILED_PRECONDITION, unrelated 400 FAILED_PRECONDITION (no revision message), or
+    # unrelated 400 INVALID_ARGUMENT must NOT be misclassified as RevisionConflictError.
     with pytest.raises(RuntimeError, match="HTTP 500"):
         _make_batch_error_client(500, "FAILED_PRECONDITION", "server fault").replace_all(
+            "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
+        )
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        _make_batch_error_client(400, "FAILED_PRECONDITION", "Document is read-only").replace_all(
             "DOC12345678901234567", text="New body", expected_revision_id="rev-current"
         )
     with pytest.raises(RuntimeError, match="HTTP 400"):
@@ -2495,6 +2500,37 @@ def test_stamped_append_retries_once_on_conflict_and_stamped_replace_surfaces_co
     assert "requiredRevisionId" not in post_payloads[1]["writeControl"]
     assert res.last_edit is not None and res.last_edit.action == "unchanged"
     assert res.revision_id == "rev-final"
+
+    # Live Google Docs API returns HTTP 400 INVALID_ARGUMENT ("The required revision ID ... does not match...")
+    # on stale requiredRevisionId — append_text must retry on that live shape too!
+    live_gets = 0
+    live_posts = 0
+
+    def append_live_400_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_gets, live_posts
+        if request.method == "GET":
+            live_gets += 1
+            doc = _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n" if live_gets == 1 else "Owner: alice · #last-edit: 2026-12-08 · #edit\n")
+            doc["revisionId"] = "rev-stale" if live_gets == 1 else "rev-fresh"
+            return httpx.Response(200, json=doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            live_posts += 1
+            if live_posts == 1:
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "code": 400,
+                            "status": "INVALID_ARGUMENT",
+                            "message": "The required revision ID 'rev-stale' does not match the latest revision.",
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-after-retry"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    res_live = _make_mock_client(append_live_400_handler).append_text("DOC12345678901234567", text="New entry", write_mode="EDIT")
+    assert live_gets == 2 and live_posts == 2 and res_live.revision_id == "rev-after-retry"
 
     # Stamped replace_text surfaces FAILED_PRECONDITION without silently retrying
     replace_posts = 0
