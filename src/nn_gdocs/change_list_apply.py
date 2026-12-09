@@ -195,7 +195,7 @@ def plan_doc_changes(
                 plan.results.append(_refuse(i, op, "invalid", "cells must be a non-empty list of strings, one per column"))
                 continue
         elif not isinstance(text, str) or (op not in ("replace", "table_cell_set") and not text):
-            plan.results.append(_refuse(i, op, "invalid", 'text must be a non-empty string (only replace may pass "" to delete)'))
+            plan.results.append(_refuse(i, op, "invalid", 'text must be a string, non-empty except for replace and table_cell_set, where "" deletes'))
             continue
         if op == "append":
             appends.append((i, text))
