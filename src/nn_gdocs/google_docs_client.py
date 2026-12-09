@@ -2339,11 +2339,15 @@ class GoogleDocsClient:
         if old == title:
             return {**result, "output_state": "renamed", "changed": False}
         if expect_title is not None and old != expect_title:
-            raise RenameRefusedError(f"Refusing rename of {doc_id}: its title is {old!r}, not the expected {expect_title!r}.")
+            raise RenameRefusedError(
+                f"Refusing rename of {doc_id}: its title is {old!r}, not the expected {expect_title!r}. Check it is the doc you mean, then rerun with --expect-title set to its current title."
+            )
         if meta.get("trashed"):
-            raise RenameRefusedError(f"Refusing rename of {doc_id} ({old!r}): it is in the trash.")
+            raise RenameRefusedError(f"Refusing rename of {doc_id} ({old!r}): it is in the trash. Its owner can restore it from Drive Trash first.")
         if (meta.get("capabilities") or {}).get("canRename") is not True:
-            raise RenameRefusedError(f"Refusing rename of {doc_id} ({old!r}): Drive says the calling account cannot rename it.")
+            raise RenameRefusedError(
+                f"Refusing rename of {doc_id} ({old!r}): Drive says the calling account cannot rename it. Ask its owner (or Ned) to rename it or give this account edit access."
+            )
         if not dry_run:
             self._request(
                 "PATCH",
