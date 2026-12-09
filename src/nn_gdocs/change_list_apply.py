@@ -342,7 +342,7 @@ def _plan_table_cell_set(
     new_plain, links = parse_inline_links(change["text"])
     if old_body:
         target = TextRange(start_index=starts[0], end_index=ends[len(old_body) - 1], tab_id=tab)
-        reqs = build_replace_requests(target, change["text"], write_mode=write_mode, preserve_link=False)["requests"] if new_plain or old_body else []
+        reqs = build_replace_requests(target, change["text"], write_mode=write_mode, preserve_link=False)["requests"]
         start, end = target.start_index, target.end_index
     else:
         start = end = int(cell["content"][0]["startIndex"])
