@@ -324,12 +324,12 @@ def test_apply_names_the_reply_thread_ids_when_the_write_comes_back_not_found() 
         apply_doc_changes(client, "doc1", [{"op": "replace", "find": "Alpha", "text": "A"}])  # type: ignore[arg-type]
 
 
-def _table_doc() -> dict[str, Any]:
-    """Header, then a 2x2 table: | Tool | Status | / | alpha | live |, then a paragraph."""
+def _table_doc(table: tuple[list[str], ...] = (["Tool", "Status"], ["alpha", "live"])) -> dict[str, Any]:
+    """Header, then a table (default 2x2: | Tool | Status | / | alpha | live |), then a paragraph."""
     doc = _doc(HEADER_EDIT, HR)
     idx = doc["body"]["content"][-1]["endIndex"]
     rows, start = [], idx + 1
-    for texts in (["Tool", "Status"], ["alpha", "live"]):
+    for texts in table:
         cells, pos = [], start + 1
         for t in texts:
             n = len(t) + 1
@@ -342,7 +342,7 @@ def _table_doc() -> dict[str, Any]:
             pos += 1 + n
         rows.append({"startIndex": start, "endIndex": pos, "tableCells": cells})
         start = pos
-    doc["body"]["content"].append({"startIndex": idx, "endIndex": start + 1, "table": {"rows": 2, "columns": 2, "tableRows": rows}})
+    doc["body"]["content"].append({"startIndex": idx, "endIndex": start + 1, "table": {"rows": len(rows), "columns": len(table[0]), "tableRows": rows}})
     doc["body"]["content"].append(
         {
             "startIndex": start + 1,
@@ -444,3 +444,67 @@ def test_a_delete_still_verifies_when_another_writer_changed_the_doc_elsewhere()
     out = apply_doc_changes(client, "doc1", [{"op": "replace", "find": "beta ", "text": ""}])  # type: ignore[arg-type]
     assert out["changes"][0]["status"] == "applied" and out["output_state"] == "applied"
     assert "another writer may have edited" in out["warnings"][0]
+
+
+def test_table_cell_set_claims_a_cell_only_while_it_still_reads_expect() -> None:
+    raw = _table_doc()  # | Tool | Status | / | alpha | live |
+    ok = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "status", "expect": "live", "text": "retired"}])
+    assert ok.results[0]["status"] == "would_apply"
+    text, _ = __import__("nn_gdocs.change_list_apply", fromlist=["_predict_text"])._predict_text(ok)
+    assert "alpha\nretired\nAfter." in text
+    lost = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "expect": "unclaimed", "text": "me"}])
+    assert lost.results[0]["status"] == "expect_mismatch" and lost.results[0]["current"] == "live" and not lost.requests
+
+
+def test_table_cell_set_refuses_an_unknown_row_or_column_or_a_bad_request() -> None:
+    raw = _table_doc()
+    plan = plan_doc_changes(
+        raw,
+        [
+            {"op": "table_cell_set", "row_key": "omega", "column": "Status", "text": "x"},
+            {"op": "table_cell_set", "row_key": "alpha", "column": "Owner", "text": "x"},
+            {"op": "table_cell_set", "row_key": "", "column": "Status", "text": "x"},
+            {"op": "table_cell_set", "row_key": "Tool", "column": "Status", "text": "x"},
+        ],
+    )
+    assert [r["status"] for r in plan.results] == ["not_found", "not_found", "invalid", "not_found"]
+    assert "headers: ['Tool', 'Status']" in plan.results[1]["reason"]
+
+
+def test_table_cell_set_refuses_a_row_key_found_in_two_rows() -> None:
+    raw = _table_doc()
+    rows = raw["body"]["content"][2]["table"]["tableRows"]
+    rows.append(rows[1])  # the same "alpha" row twice
+    plan = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "text": "x"}])
+    assert plan.results[0]["status"] == "ambiguous"
+
+
+def _cell(raw: dict[str, Any], row: int, col: int) -> dict[str, Any]:
+    return raw["body"]["content"][2]["table"]["tableRows"][row]["tableCells"][col]["content"][0]
+
+
+def test_table_cell_set_writes_exactly_the_cell_text_and_keeps_its_newline() -> None:
+    raw = _table_doc()
+    para = _cell(raw, 1, 1)  # "live\n"
+    plan = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "expect": "live", "text": "gone"}])
+    (cell_write,) = [loc.requests for loc in plan.located if loc.indices == [0]]
+    assert cell_write == [
+        {"insertText": {"location": {"index": para["endIndex"] - 1}, "text": "gone"}},
+        {"deleteContentRange": {"range": {"startIndex": para["startIndex"], "endIndex": para["endIndex"] - 1}}},
+    ]
+    delete = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "text": ""}])
+    (delete_write,) = [loc.requests for loc in delete.located if loc.indices == [0]]
+    assert delete_write == [{"deleteContentRange": {"range": {"startIndex": para["startIndex"], "endIndex": para["endIndex"] - 1}}}]
+
+
+def test_table_cell_set_fills_an_empty_cell_matched_by_an_empty_expect() -> None:
+    raw = _table_doc((["Task", "Owner"], ["task-a", ""]))
+    para = _cell(raw, 1, 1)  # "\n" only
+    plan = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "task-a", "column": "Owner", "expect": "", "text": "me"}])
+    assert plan.results[0]["status"] == "would_apply"
+    (cell_write,) = [loc.requests for loc in plan.located if loc.indices == [0]]
+    assert cell_write == [{"insertText": {"location": {"index": para["startIndex"]}, "text": "me"}}]
+    text, _ = __import__("nn_gdocs.change_list_apply", fromlist=["_predict_text"])._predict_text(plan)
+    assert "task-a\nme\nAfter." in text
+    bad = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "task-a", "column": "Owner", "expect": 3, "text": "me"}])
+    assert bad.results[0]["status"] == "expect_mismatch"

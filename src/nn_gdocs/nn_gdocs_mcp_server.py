@@ -266,7 +266,9 @@ def gdocs_change_list_apply(
     {"op": "insert_after", "find": T, "text": NEW}, {"op": "append", "text": NEW},
     {"op": "comment", "find": T, "text": COMMENT}, or
     {"op": "reply", "comment_id" or "suggestion_id": ID, "text": REPLY, "resolve": true?}, or
-    {"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL, ...]} (a new row below that row).
+    {"op": "table_row_insert", "find": TEXT_IN_A_ROW, "cells": [CELL, ...]} (a new row below that row), or
+    {"op": "table_cell_set", "row_key": FIRST_CELL, "column": HEADER, "text": NEW, "expect": OLD} (refused as
+    expect_mismatch unless the cell still reads OLD: a compare-and-swap, for example to claim a task row).
     mode "auto" uses Suggested Edits when the doc's header line carries #suggest, else direct edits.
     A change whose find text is missing, occurs several times without occurrence, or touches a
     pending suggestion or another change is refused and listed with the reason; the rest are applied.
