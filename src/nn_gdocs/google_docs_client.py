@@ -56,7 +56,6 @@ _MAX_FOLDER_DEPTH = 32
 # The user's list style: real bullets with half a line (6 pt) below each item.
 LIST_BULLET_PRESET = "BULLET_DISC_CIRCLE_SQUARE"
 APPEND_REVISION_CONFLICT_ATTEMPTS = 3
-LIST_NUMBERED_PRESET = "NUMBERED_DECIMAL_ALPHA_ROMAN"
 _DISC_GLYPH = "\u25cf"
 _ORDERED_GLYPH_TYPES = frozenset({"DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"})
 LIST_ITEM_SPACE_BELOW_PT = 6
@@ -477,9 +476,11 @@ def build_list_spacing_requests(raw_doc: dict[str, Any], *, tab_id: str | None =
 def build_list_restyle_requests(raw_doc: dict[str, Any], *, tab_id: str | None = None, tab_id_only: bool = False) -> list[dict[str, Any]]:
     """Requests that give every bulleted list in a tab's body the standard disc glyphs.
 
-    Markdown import makes "-" glyph lists; every NN list should look the same. Each run of
-    paragraphs in one list is re-bulleted with ``LIST_BULLET_PRESET`` (a numbered list
-    keeps numbers, with ``LIST_NUMBERED_PRESET``). Its bullets are deleted first:
+    Markdown import makes "-" glyph lists; every NN bulleted list should look the same.
+    Each run of paragraphs in one list is re-bulleted with ``LIST_BULLET_PRESET``.
+    Numbered lists are left alone: re-creating one run by run would restart the
+    numbering of a list that continues across plain paragraphs, and could change its
+    number format. Its bullets are deleted first:
     ``createParagraphBullets`` over existing bullets keeps their glyphs, and after the
     delete it reads each item's nesting back from the indent the delete leaves. No
     request shifts an index. A list already showing a disc is left alone.
@@ -502,12 +503,11 @@ def build_list_restyle_requests(raw_doc: dict[str, Any], *, tab_id: str | None =
     for list_id, run in reversed(runs):
         levels = ((lists_map.get(list_id) or {}).get("listProperties") or {}).get("nestingLevels") or [{}]
         level0 = levels[0] if isinstance(levels[0], dict) else {}
-        if level0.get("glyphSymbol") == _DISC_GLYPH:
+        if level0.get("glyphSymbol") == _DISC_GLYPH or str(level0.get("glyphType") or "") in _ORDERED_GLYPH_TYPES:
             continue
-        preset = LIST_NUMBERED_PRESET if str(level0.get("glyphType") or "") in _ORDERED_GLYPH_TYPES else LIST_BULLET_PRESET
         rng = _api_range(run[0][0], run[-1][1] - 1, resolved)
         reqs.append({"deleteParagraphBullets": {"range": rng}})
-        reqs.append({"createParagraphBullets": {"range": rng, "bulletPreset": preset}})
+        reqs.append({"createParagraphBullets": {"range": rng, "bulletPreset": LIST_BULLET_PRESET}})
     return reqs
 
 

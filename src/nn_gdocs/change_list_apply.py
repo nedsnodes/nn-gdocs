@@ -191,7 +191,7 @@ def plan_doc_changes(
     doc_tab, resolved_tab = select_tab(raw, tab_id=tab_id, id_only=tab_id_only)
     body = doc_tab.get("body", {}).get("content", [])
     full_text, char_starts, *_ = _build_char_index_map_with_links(body, skip_suggested_insertions=is_edit)
-    bullet_starts = bulleted_paragraph_starts(body)
+    bullet_starts = bulleted_paragraph_starts(body, doc_tab.get("lists") or {})
     pending = _suggestion_spans(doc_tab)
     plan = ChangesPlan(write_mode, mode_reason, raw.get("revisionId"), full_text, results=[])
     replies: list[dict[str, Any]] = []

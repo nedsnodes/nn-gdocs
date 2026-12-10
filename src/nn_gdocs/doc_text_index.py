@@ -325,7 +325,7 @@ def find_text_range(
         skip_suggested_insertions=skip_suggested_insertions,
     )
 
-    hits = find_needle_positions(full_text, starts, needle, bulleted_paragraph_starts(body_content))
+    hits = find_needle_positions(full_text, starts, needle, bulleted_paragraph_starts(body_content, doc_tab.get("lists") or {}))
     found_pos, needle_len = hits[occurrence - 1] if occurrence <= len(hits) else (-1, len(needle))
 
     tab_note = f" tab {resolved_tab_id!r}" if resolved_tab_id else ""
@@ -394,10 +394,12 @@ def _iter_paragraph_elements(content: list[dict[str, Any]]) -> Any:
                     yield from _iter_paragraph_elements(cell.get("content", []))
 
 
-def bulleted_paragraph_starts(content: list[dict[str, Any]]) -> frozenset[int]:
-    """Start indices of every paragraph that is a real (native) list item."""
+def bulleted_paragraph_starts(content: list[dict[str, Any]], lists_map: dict[str, Any]) -> frozenset[int]:
+    """Start indices of the list items ``read`` shows as ``- item``: top-level bulleted items outside tables."""
     return frozenset(
-        int(el["startIndex"]) for el in _iter_paragraph_elements(content) if isinstance(el["paragraph"].get("bullet"), dict) and "startIndex" in el
+        int(el["startIndex"])
+        for el in content
+        if "paragraph" in el and "startIndex" in el and _is_top_level_unordered(el["paragraph"].get("bullet"), lists_map)
     )
 
 

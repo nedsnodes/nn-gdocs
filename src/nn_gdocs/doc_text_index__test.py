@@ -1489,3 +1489,14 @@ def test_read_shows_numbered_and_nested_items_as_plain_text() -> None:
     content[2]["paragraph"]["bullet"] = {"listId": "kix.num"}
     raw["tabs"][0]["documentTab"]["lists"]["kix.num"] = {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}}
     assert render_document_markdown(raw)["text"] == "- top\ndeep\none"
+
+
+def test_find_fallback_ignores_numbered_and_nested_items_that_read_shows_plain() -> None:
+    raw = _list_doc(("foo\n", True), ("bar\n", True))
+    content = raw["tabs"][0]["documentTab"]["body"]["content"]
+    content[0]["paragraph"]["bullet"] = {"listId": "kix.num"}
+    content[1]["paragraph"]["bullet"]["nestingLevel"] = 1
+    raw["tabs"][0]["documentTab"]["lists"]["kix.num"] = {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}}
+    for needle in ("- foo", "- bar"):
+        with pytest.raises(ValueError, match="not found"):
+            find_text_range(raw, needle)
