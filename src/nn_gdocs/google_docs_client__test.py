@@ -20,6 +20,7 @@ from nn_gdocs.google_docs_client import (
     build_insert_after_requests,
     build_insert_comment_requests,
     build_link_requests,
+    build_list_restyle_requests,
     build_list_spacing_requests,
     build_pageless_and_table_width_requests,
     build_reject_suggestion_requests,
@@ -3049,13 +3050,15 @@ def test_create_doc_from_markdown_spaces_its_list_items(monkeypatch: pytest.Monk
         client.create_doc("Test", markdown="- a\n", pageless=False)
     assert len(batches) == 1
     assert batches[0]["requests"] == [
+        {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 2}}},
+        {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 2}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
         {
             "updateParagraphStyle": {
                 "range": {"startIndex": 1, "endIndex": 3},
                 "paragraphStyle": {"spaceBelow": {"magnitude": 6, "unit": "PT"}},
                 "fields": "spaceBelow",
             }
-        }
+        },
     ]
 
 
@@ -3126,3 +3129,35 @@ def test_client_append_pins_an_index_after_a_list_item_and_for_list_lines() -> N
     assert _bullet_ranges(reqs) == [(7, 8)]
     client.append_text("DOC12345678901234567", text=" - tail", write_mode="EDIT")
     assert sent[-1]["requests"][0]["insertText"]["text"] == " - tail"
+
+
+def test_list_restyle_gives_imported_lists_disc_glyphs_and_keeps_nesting_and_numbers() -> None:
+    def para(start: int, end: int, list_id: str | None, level: int = 0) -> dict[str, Any]:
+        p: dict[str, Any] = {"elements": []}
+        if list_id:
+            p["bullet"] = {"listId": list_id, "nestingLevel": level}
+        return {"startIndex": start, "endIndex": end, "paragraph": p}
+
+    raw = {
+        "body": {
+            "content": [
+                para(1, 4, "dash"),
+                para(4, 7, "dash", 1),
+                para(7, 10, "dash", 2),
+                para(10, 12, None),
+                para(12, 15, "num"),
+                para(15, 18, "disc"),
+            ]
+        },
+        "lists": {
+            "dash": {"listProperties": {"nestingLevels": [{"glyphSymbol": "-"}]}},
+            "num": {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}},
+            "disc": {"listProperties": {"nestingLevels": [{"glyphSymbol": "\u25cf"}]}},
+        },
+    }
+    assert build_list_restyle_requests(raw) == [
+        {"deleteParagraphBullets": {"range": {"startIndex": 12, "endIndex": 14}}},
+        {"createParagraphBullets": {"range": {"startIndex": 12, "endIndex": 14}, "bulletPreset": "NUMBERED_DECIMAL_ALPHA_ROMAN"}},
+        {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}}},
+        {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
+    ]

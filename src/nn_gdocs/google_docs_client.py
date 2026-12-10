@@ -55,6 +55,9 @@ TRASH_APPROVED_BY_USER_LOG = Path.home() / ".local" / "state" / "nn-gdocs" / "tr
 _MAX_FOLDER_DEPTH = 32
 # The user's list style: real bullets with half a line (6 pt) below each item.
 LIST_BULLET_PRESET = "BULLET_DISC_CIRCLE_SQUARE"
+LIST_NUMBERED_PRESET = "NUMBERED_DECIMAL_ALPHA_ROMAN"
+_DISC_GLYPH = "\u25cf"
+_ORDERED_GLYPH_TYPES = frozenset({"DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"})
 LIST_ITEM_SPACE_BELOW_PT = 6
 
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
@@ -467,6 +470,43 @@ def build_list_spacing_requests(raw_doc: dict[str, Any], *, tab_id: str | None =
                 }
             }
         )
+    return reqs
+
+
+def build_list_restyle_requests(raw_doc: dict[str, Any], *, tab_id: str | None = None, tab_id_only: bool = False) -> list[dict[str, Any]]:
+    """Requests that give every bulleted list in a tab's body the standard disc glyphs.
+
+    Markdown import makes "-" glyph lists; every NN list should look the same. Each run of
+    paragraphs in one list is re-bulleted with ``LIST_BULLET_PRESET`` (a numbered list
+    keeps numbers, with ``LIST_NUMBERED_PRESET``). Its bullets are deleted first:
+    ``createParagraphBullets`` over existing bullets keeps their glyphs, and after the
+    delete it reads each item's nesting back from the indent the delete leaves. No
+    request shifts an index. A list already showing a disc is left alone.
+    """
+    doc_tab, resolved = select_tab(raw_doc, tab_id=tab_id, id_only=tab_id_only)
+    lists_map = doc_tab.get("lists") or {}
+    runs: list[tuple[str, list[tuple[int, int]]]] = []  # (list id, [(start, end)] of its paragraphs)
+    previous_list: str | None = None
+    for el in doc_tab.get("body", {}).get("content", []):
+        bullet = (el.get("paragraph") or {}).get("bullet")
+        list_id = str(bullet.get("listId") or "") if isinstance(bullet, dict) else None
+        if list_id is not None:
+            item = (int(el["startIndex"]), int(el["endIndex"]))
+            if list_id == previous_list:
+                runs[-1][1].append(item)
+            else:
+                runs.append((list_id, [item]))
+        previous_list = list_id
+    reqs: list[dict[str, Any]] = []
+    for list_id, run in reversed(runs):
+        levels = ((lists_map.get(list_id) or {}).get("listProperties") or {}).get("nestingLevels") or [{}]
+        level0 = levels[0] if isinstance(levels[0], dict) else {}
+        if level0.get("glyphSymbol") == _DISC_GLYPH:
+            continue
+        preset = LIST_NUMBERED_PRESET if str(level0.get("glyphType") or "") in _ORDERED_GLYPH_TYPES else LIST_BULLET_PRESET
+        rng = _api_range(run[0][0], run[-1][1] - 1, resolved)
+        reqs.append({"deleteParagraphBullets": {"range": rng}})
+        reqs.append({"createParagraphBullets": {"range": rng, "bulletPreset": preset}})
     return reqs
 
 
@@ -2126,7 +2166,8 @@ class GoogleDocsClient:
                 raw_doc = self.get_raw_doc(doc_id, include_comments=False) if markdown else None
                 requests: list[dict[str, Any]] = []
                 if raw_doc is not None:
-                    # Markdown import makes real bullets but no space between items.
+                    # Markdown import makes "-" glyph bullets with no space between items.
+                    requests.extend(build_list_restyle_requests(raw_doc))
                     requests.extend(build_list_spacing_requests(raw_doc))
                 if pageless and raw_doc is not None:
                     plan = plan_table_column_widths(raw_doc, pageless=True)
