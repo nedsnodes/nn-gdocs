@@ -45,7 +45,23 @@ def load_server_instructions() -> str:
     return text
 
 
-mcp = MCPServer("nn-gdocs", instructions=load_server_instructions())
+SERVER_INSTRUCTIONS = load_server_instructions()
+mcp = MCPServer("nn-gdocs", instructions=SERVER_INSTRUCTIONS)
+
+# For clients that keep MCP server instructions out of the model's context (Antigravity saves them to a file and
+# doesn't prompt with it), NN_GDOCS_INSTRUCTIONS_IN_FIRST_RESULT=1 adds them, as "server_instructions", to the first
+# tool result of each server process, which is one per agent session. Clients that show the instructions leave it unset.
+INSTRUCTIONS_IN_FIRST_RESULT_ENV = "NN_GDOCS_INSTRUCTIONS_IN_FIRST_RESULT"
+_instructions_delivered = False
+
+
+def _with_instructions_once(result: dict[str, Any]) -> dict[str, Any]:
+    """Add the server instructions to the first dict result of this process when the client needs them in a result."""
+    global _instructions_delivered
+    if _instructions_delivered or os.environ.get(INSTRUCTIONS_IN_FIRST_RESULT_ENV) != "1" or not isinstance(result, dict):
+        return result
+    _instructions_delivered = True
+    return {"server_instructions": SERVER_INSTRUCTIONS, **result}
 
 
 # The CLI's exit-1 outcomes, returned as results so the agent reads why (as the CLI prints them).
@@ -66,14 +82,14 @@ def _agent_facing(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
         try:
-            return fn(*args, **kwargs)
+            return _with_instructions_once(fn(*args, **kwargs))
         except ToolError:
             raise
         except Exception as exc:
             msg = " ".join(str(exc).split()) or type(exc).__name__
             for kinds, state in _REFUSALS:
                 if isinstance(exc, kinds):
-                    return {"output_state": state, "reasons": [msg]}
+                    return _with_instructions_once({"output_state": state, "reasons": [msg]})
             raise ToolError(msg) from exc
 
     return wrapper
