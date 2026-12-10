@@ -8,6 +8,7 @@ so every suggestion, comment, and edit is attributed to that agent's Gmail.
 from __future__ import annotations
 
 import functools
+import importlib.resources
 import os
 from collections.abc import Callable
 from typing import Any, Literal
@@ -28,7 +29,23 @@ from nn_gdocs.nn_gdocs_errors import (
     TargetNotFoundError,
 )
 
-mcp = MCPServer("nn-gdocs")
+INSTRUCTIONS_FILE = "nn_gdocs_mcp__instructions.md"
+
+
+def load_server_instructions() -> str:
+    """The server instructions every client receives at initialize, from the packaged file.
+
+    The file is exported from its Google Doc master, NN nn-gdocs MCP__instructions, by NN's plain_text_masters_export
+    --repo nn-gdocs; edit the doc, never the file. A missing or empty file stops the server, so it never starts silently
+    without its instructions.
+    """
+    text = importlib.resources.files("nn_gdocs").joinpath(INSTRUCTIONS_FILE).read_text(encoding="utf-8").strip()
+    if not text:
+        raise RuntimeError(f"nn_gdocs/{INSTRUCTIONS_FILE} is empty; re-export it from its Google Doc master")
+    return text
+
+
+mcp = MCPServer("nn-gdocs", instructions=load_server_instructions())
 
 
 # The CLI's exit-1 outcomes, returned as results so the agent reads why (as the CLI prints them).
