@@ -395,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read doc text, inline suggestions, links, and comments.",
         description="Read a Google Doc. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
     )
-    rd.add_argument("doc", help="Document ID or URL.")
+    rd.add_argument("doc", help="Document ID or URL, or a doc's exact title in the NN folder (NN_GDOCS_DEFAULT_FOLDER), such as 'NN Glossary'.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
     trim = rd.add_argument_group(
         "trimmed read",
@@ -938,7 +938,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             files = client.list_folder(folder)
             _print_json({"output_state": "ok", "folder_id": folder, "files": files})
         elif args.command == "read":
-            result = client.read_doc(args.doc, tab_id=args.tab)
+            doc_ref, from_title = client.resolve_doc_title(args.doc, _default_folder(None))
+            result = client.read_doc(doc_ref, tab_id=args.tab)
             trim_args = {
                 "include_comments": args.include_comments,
                 "include_suggestions": args.include_suggestions,
@@ -949,6 +950,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             }
             if any(v is not None and v is not False for v in trim_args.values()):
                 result = trim_doc_read(result, **trim_args)
+            if from_title:
+                result = {**result, "resolved_from_title": from_title}
             _print_json(_with_output_state(result))
         elif args.command == "probe-doc":
             _print_json(

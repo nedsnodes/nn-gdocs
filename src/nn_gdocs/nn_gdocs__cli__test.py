@@ -55,7 +55,12 @@ class _StubClient:
             }
         ]
 
+    def resolve_doc_title(self, doc: str, folder: str | None) -> tuple[str, str | None]:
+        self.resolved = (doc, folder)
+        return ("DOC_TITLED", doc) if " " in doc else (doc, None)
+
     def read_doc(self, _doc: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        self.read_docs = [*getattr(self, "read_docs", []), _doc]
         self._maybe_raise()
         return {
             "output_state": "ok",
@@ -908,3 +913,15 @@ def test_mcp_gdocs_rename_passes_its_arguments(monkeypatch: pytest.MonkeyPatch) 
     mcp_server.gdocs_rename("DOC1", "New", expect_title="Old")
     mcp_server.gdocs_rename("DOC2", "New", dry_run=True)
     assert stub.calls == [("DOC1", "New", "Old", False), ("DOC2", "New", None, True)]
+
+
+def test_read_cli_reads_a_doc_by_its_exact_title(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+    monkeypatch.setenv("NN_GDOCS_DEFAULT_FOLDER", "FOLDER_ID")
+    assert cli.run_nn_gdocs_cli(["read", "NN Glossary", "--tail-chars", "3"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["resolved_from_title"] == "NN Glossary" and out["output_state"] == "ok"
+    assert stub.resolved == ("NN Glossary", "FOLDER_ID") and stub.read_docs == ["DOC_TITLED"]
+    assert cli.run_nn_gdocs_cli(["read", "DOC_1"]) == 0
+    assert "resolved_from_title" not in json.loads(capsys.readouterr().out)

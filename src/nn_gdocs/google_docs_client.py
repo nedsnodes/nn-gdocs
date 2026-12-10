@@ -38,6 +38,7 @@ from nn_gdocs.nn_gdocs_errors import (
     RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    TargetNotFoundError,
 )
 
 DOCS_API = "https://docs.googleapis.com/v1/documents"
@@ -53,6 +54,7 @@ _MAX_FOLDER_DEPTH = 32
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
 _INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
 _DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ue000-\uf8ff]")
 _ALLOWLISTED_API_STATUSES: set[str] = {
@@ -1863,6 +1865,34 @@ class GoogleDocsClient:
             if not page_token:
                 break
         return files
+
+    def resolve_doc_title(self, doc_id_or_url: str, folder_id_or_url: str | None) -> tuple[str, str | None]:
+        """Return ``(doc ID or URL, title it was resolved from)`` for a read.
+
+        A doc ID or URL passes through untouched, with no Drive call. Anything else is taken as a doc's exact
+        title and looked up among the Google Docs directly in ``folder_id_or_url`` (the NN folder); no match or
+        more than one is refused, so a read never lands on a guess. A title that is itself ID-shaped (only
+        letters, digits, ``_`` and ``-``, such as ``README``) is read as an ID; pass such a doc's real ID.
+        """
+        try:
+            extract_doc_and_tab(doc_id_or_url)
+            return doc_id_or_url, None
+        except ValueError:
+            if "://" in doc_id_or_url or "docs.google.com" in doc_id_or_url:
+                raise  # A malformed URL keeps its own error; only plain text is looked up as a title.
+        title = doc_id_or_url.strip()
+        if not folder_id_or_url:
+            raise ValueError(f"Invalid Google Doc ID or URL: {doc_id_or_url!r}. To read a doc by its exact title, set NN_GDOCS_DEFAULT_FOLDER.")
+        docs = [f for f in self.list_folder(folder_id_or_url) if f.get("mimeType") == GOOGLE_DOC_MIME_TYPE and f.get("name") == title]
+        if not docs:
+            raise TargetNotFoundError(
+                f"{title!r} is not a doc ID or URL, and no Google Doc in the NN folder has exactly that title. "
+                "Pass a doc ID or URL; list-folder (MCP gdocs_list_folder) lists the folder's titles and IDs."
+            )
+        if len(docs) > 1:
+            ids = ", ".join(f["id"] for f in docs)
+            raise ValueError(f"{len(docs)} Google Docs in the NN folder are titled {title!r} ({ids}); pass the ID of the one you mean.")
+        return docs[0]["id"], title
 
     def get_raw_doc(
         self,

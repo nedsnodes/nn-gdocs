@@ -112,11 +112,13 @@ def gdocs_read(
     When a count is nonzero and you will act on the doc, read again with include_comments or
     include_suggestions (open threads only). include_links lists link targets. Narrow the text
     with section (a heading's words), outline_only (headings only) or tail_chars (the end); outline_only
-    with include_comments fetches the threads without re-reading the text.
+    with include_comments fetches the threads without re-reading the text. doc_id_or_url may also be a
+    doc's exact title in the NN folder; the result then names it in resolved_from_title.
     """
     with _client() as client:
-        result = client.read_doc(doc_id_or_url, tab_id=tab_id)
-    return trim_doc_read(
+        doc_ref, from_title = client.resolve_doc_title(doc_id_or_url, _folder(None))
+        result = client.read_doc(doc_ref, tab_id=tab_id)
+    trimmed = trim_doc_read(
         result,
         include_comments=include_comments,
         include_suggestions=include_suggestions,
@@ -125,6 +127,7 @@ def gdocs_read(
         outline_only=outline_only,
         tail_chars=tail_chars,
     )
+    return {**trimmed, "resolved_from_title": from_title} if from_title else trimmed
 
 
 @_tool
