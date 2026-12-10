@@ -32,7 +32,7 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
-from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RenameRefusedError, RevisionConflictError, SoleEditorRefusedError
+from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RenameRefusedError, RevisionConflictError, SoleEditorRefusedError, TargetNotFoundError
 
 
 def _make_mock_client(handler) -> GoogleDocsClient:
@@ -2858,3 +2858,60 @@ def test_rename_doc_missing_file_raises_api_not_found() -> None:
     client = _make_mock_client(lambda request: httpx.Response(404, json={"error": {"message": "File not found"}}))
     with pytest.raises(ApiNotFoundError):
         client.rename_doc("DOC1", title="New")
+
+
+def _title_client(files: list[dict[str, Any]] | Exception) -> tuple[GoogleDocsClient, list[str]]:
+    listed: list[str] = []
+    client = GoogleDocsClient.__new__(GoogleDocsClient)
+
+    def list_folder(folder: str) -> list[dict[str, Any]]:
+        listed.append(folder)
+        if isinstance(files, Exception):
+            raise files
+        return files
+
+    client.list_folder = list_folder  # type: ignore[method-assign]
+    return client, listed
+
+
+_DOC_MIME = "application/vnd.google-apps.document"
+
+
+def test_resolve_doc_title_passes_ids_and_urls_through_without_listing() -> None:
+    client, listed = _title_client([])
+    doc_id = "1u8w3yuX_UMCTFVzVf_F_ldr-xXxpOmq8pCixBHuv6O0"
+    assert client.resolve_doc_title(doc_id, "FOLDER") == (doc_id, None)
+    url = f"https://docs.google.com/document/d/{doc_id}/edit"
+    assert client.resolve_doc_title(url, "FOLDER") == (url, None)
+    assert listed == []
+
+
+def test_resolve_doc_title_finds_one_exact_doc_title() -> None:
+    files = [
+        {"id": "ID_GLOSSARY", "name": "NN Glossary", "mimeType": _DOC_MIME},
+        {"id": "ID_HLD", "name": "NN Glossary__hld", "mimeType": _DOC_MIME},
+        {"id": "ID_FOLDER", "name": "NN Glossary", "mimeType": "application/vnd.google-apps.folder"},
+    ]
+    client, listed = _title_client(files)
+    assert client.resolve_doc_title(" NN Glossary ", "FOLDER") == ("ID_GLOSSARY", "NN Glossary")
+    assert listed == ["FOLDER"]
+
+
+def test_resolve_doc_title_refuses_no_match_and_several_matches() -> None:
+    client, _ = _title_client([{"id": "A", "name": "NN Glossary__hld", "mimeType": _DOC_MIME}])
+    with pytest.raises(TargetNotFoundError, match="no Google Doc in the NN folder has exactly that title"):
+        client.resolve_doc_title("NN Glossary", "FOLDER")
+    twins = [{"id": i, "name": "NN Glossary", "mimeType": _DOC_MIME} for i in ("A", "B")]
+    client, _ = _title_client(twins)
+    with pytest.raises(ValueError, match=r"2 Google Docs in the NN folder are titled 'NN Glossary' \(A, B\)"):
+        client.resolve_doc_title("NN Glossary", "FOLDER")
+
+
+def test_resolve_doc_title_needs_a_folder_and_surfaces_listing_errors() -> None:
+    client, listed = _title_client([])
+    with pytest.raises(ValueError, match="set NN_GDOCS_DEFAULT_FOLDER"):
+        client.resolve_doc_title("NN Glossary", None)
+    assert listed == []
+    client, _ = _title_client(RuntimeError("Google API drive.files.list failed (HTTP 500)"))
+    with pytest.raises(RuntimeError, match="drive.files.list failed"):
+        client.resolve_doc_title("NN Glossary", "FOLDER")
