@@ -446,3 +446,26 @@ def test_round_trip_through_render_document_markdown_and_watch(monkeypatch: pyte
             sleep=_stop_after_three,
         )
     assert out_self.getvalue() == ""
+
+
+FOUR_AGENTS = "agy,codex,tools-manager,maintenance-manager"
+
+
+def test_more_than_three_recipients_need_all_must_act(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # Every addressed agent wakes, so a fan-out must say that each recipient has work in the entry.
+    with pytest.raises(ValueError, match="4 recipients, and each one wakes"):
+        format_entry(sender="nn-leader", recipients=FOUR_AGENTS, body="Hi.")
+    assert format_entry(sender="nn-leader", recipients=FOUR_AGENTS, body="Hi.", all_must_act=True)[3][3] == "maintenance-manager"
+    assert format_entry(sender="nn-leader", recipients="agy,codex,tools-manager", body="Hi.")[3] == ("agy", "codex", "tools-manager")
+
+    fake = _FakeDocStoreClient(account="claude")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: fake)
+    assert cli.run_nn_gdocs_cli(["-a", "claude", "entry-post", "DOC_1", "--to", FOUR_AGENTS, "Hi."]) == 2
+    assert "--all-must-act" in capsys.readouterr().out and fake.calls == []
+    assert cli.run_nn_gdocs_cli(["-a", "claude", "entry-post", "DOC_1", "--to", FOUR_AGENTS, "--all-must-act", "Hi."]) == 0
+    assert json.loads(capsys.readouterr().out)["recipients"][3] == "maintenance-manager"
+
+    monkeypatch.setattr(mcp_server, "_client", lambda: fake)
+    with pytest.raises(ValueError, match="each one wakes"):
+        mcp_server.gdocs_entry_post("DOC_MCP", to=FOUR_AGENTS, text="Hi.")
+    assert len(mcp_server.gdocs_entry_post("DOC_MCP", to=FOUR_AGENTS, text="Hi.", all_must_act=True)["recipients"]) == 4

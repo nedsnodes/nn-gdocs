@@ -27,6 +27,9 @@ from nn_gdocs.google_docs_client import WriteResult, doc_url, extract_doc_id
 
 _VALID_TZ_RE = re.compile(r"^[A-Za-z]{2,5}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Every addressed agent wakes, and a parked agent's wake is a whole new session, so an entry for more agents than this
+# must say that each of them has work in it (all_must_act / --all-must-act).
+MAX_RECIPIENTS_WITHOUT_ALL_MUST_ACT = 3
 
 
 class _AppendClient(Protocol):
@@ -82,6 +85,16 @@ def normalize_recipients(recipients: str | Sequence[str]) -> tuple[str, ...]:
     return tuple(parsed)
 
 
+def check_recipient_count(recipients: Sequence[str], *, all_must_act: bool) -> None:
+    """Refuse more than MAX_RECIPIENTS_WITHOUT_ALL_MUST_ACT recipients unless all_must_act is set."""
+    if len(recipients) > MAX_RECIPIENTS_WITHOUT_ALL_MUST_ACT and not all_must_act:
+        raise ValueError(
+            f"{len(recipients)} recipients, and each one wakes. Address only the agents who must act on this entry "
+            "(information for everyone goes to nn-leader, or to nobody), or pass --all-must-act (MCP all_must_act=true) "
+            f"if all {len(recipients)} have work in it."
+        )
+
+
 def normalize_entry_body(body: str) -> str:
     """Normalize line endings, strip stray control chars, and refuse empty or header-like bodies."""
     if not isinstance(body, str):
@@ -117,10 +130,12 @@ def format_entry(
     recipients: str | Sequence[str],
     body: str,
     now: datetime | None = None,
+    all_must_act: bool = False,
 ) -> tuple[str, str, str, tuple[str, ...], str]:
     """Build ``(header, timestamp, sender, recipients, full_entry_text)`` for a coordination post."""
     clean_sender = validate_sender(sender)
     clean_recipients = normalize_recipients(recipients)
+    check_recipient_count(clean_recipients, all_must_act=all_must_act)
     clean_body = normalize_entry_body(body)
     timestamp = format_entry_timestamp(now)
     header = f"[{timestamp} — {clean_sender} → {', '.join(clean_recipients)}]"
@@ -138,6 +153,7 @@ def post_entry(
     tab_id: str | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
+    all_must_act: bool = False,
 ) -> dict[str, Any]:
     """Build a dated addressed entry and append it to ``doc_id_or_url`` (or preview if ``dry_run``)."""
     effective_sender = client.account if sender is None else sender
@@ -146,6 +162,7 @@ def post_entry(
         recipients=recipients,
         body=body,
         now=now,
+        all_must_act=all_must_act,
     )
     if dry_run:
         doc_id = extract_doc_id(doc_id_or_url)

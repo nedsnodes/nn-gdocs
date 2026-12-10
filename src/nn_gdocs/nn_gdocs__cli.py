@@ -24,6 +24,7 @@ from nn_gdocs.change_list_apply import apply_change_list
 from nn_gdocs.coordination_doc_entries_watch import WatchState, watch
 from nn_gdocs.coordination_doc_entries_watch import default_state_file_path as default_watch_state_file_path
 from nn_gdocs.coordination_doc_entry_post import (
+    check_recipient_count,
     normalize_entry_body,
     normalize_recipients,
     post_entry,
@@ -303,6 +304,7 @@ def _run_human_edits_watch(args: argparse.Namespace) -> int:
 def _run_entry_post(args: argparse.Namespace) -> int:
     """Append a dated addressed coordination entry and print one JSON line."""
     recipients = normalize_recipients(args.recipients)
+    check_recipient_count(recipients, all_must_act=args.all_must_act)
     sender = validate_sender(args.sender) if args.sender is not None else None
     if args.text is None or args.text == "-":
         if args.text is None and sys.stdin.isatty():
@@ -320,6 +322,7 @@ def _run_entry_post(args: argparse.Namespace) -> int:
             sender=sender,
             tab_id=args.tab,
             dry_run=args.dry_run,
+            all_must_act=args.all_must_act,
         )
     _print_json(_with_output_state(result), compact=True)
     return 0
@@ -573,6 +576,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional lowercase sender handle override for named agents sharing one Docs account (defaults to the signed-in account).",
     )
     ep.add_argument("--tab", help="Optional tab ID or title.")
+    ep.add_argument(
+        "--all-must-act",
+        action="store_true",
+        help=(
+            "Allow more than 3 recipients: says each of them has work in this entry. Every addressed agent wakes, so without it entry-post refuses more than 3."
+        ),
+    )
     ep.add_argument(
         "--dry-run",
         action="store_true",
