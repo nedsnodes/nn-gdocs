@@ -974,3 +974,41 @@ def test_read_cli_reads_a_doc_by_its_exact_title(monkeypatch: pytest.MonkeyPatch
     assert stub.resolved == ("NN Glossary", "FOLDER_ID") and stub.read_docs == ["DOC_TITLED"]
     assert cli.run_nn_gdocs_cli(["read", "DOC_1"]) == 0
     assert "resolved_from_title" not in json.loads(capsys.readouterr().out)
+
+
+def test_mcp_edit_tools_follow_the_tag_unless_mode_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
+
+    sent: list[tuple[str, str]] = []
+
+    class _ModeStub(_StubClient):
+        def _record(self, name: str, kw: dict[str, Any]) -> WriteResult:
+            sent.append((name, kw["write_mode"]))
+            return WriteResult(document_id="DOC_1", url="https://docs.google.com/document/d/DOC_1/edit", write_mode="EDIT")
+
+        def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("replace_text", kw)
+
+        def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("insert_after", kw)
+
+        def append_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("append_text", kw)
+
+    monkeypatch.setattr(mcp_mod, "_client", lambda: _ModeStub())
+    mcp_mod.gdocs_edit_replace("D", find="a", replace="b")
+    mcp_mod.gdocs_edit_insert("D", after="a", text="b")
+    mcp_mod.gdocs_edit_append("D", text="b")
+    mcp_mod.gdocs_edit_replace("D", find="a", replace="b", mode="edit")
+    mcp_mod.gdocs_edit_insert("D", after="a", text="b", mode="edit")
+    mcp_mod.gdocs_edit_append("D", text="b", mode="edit")
+    mcp_mod.gdocs_edit_append("D", text="b", as_suggestion=True, mode="edit")
+    assert sent == [
+        ("replace_text", "AUTO"),
+        ("insert_after", "AUTO"),
+        ("append_text", "AUTO"),
+        ("replace_text", "EDIT"),
+        ("insert_after", "EDIT"),
+        ("append_text", "EDIT"),
+        ("append_text", "SUGGEST"),
+    ]
