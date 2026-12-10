@@ -1500,3 +1500,22 @@ def test_find_fallback_ignores_numbered_and_nested_items_that_read_shows_plain()
     for needle in ("- foo", "- bar"):
         with pytest.raises(ValueError, match="not found"):
             find_text_range(raw, needle)
+
+
+def test_find_fallback_ignores_bulleted_table_cells_and_headings() -> None:
+    raw = _list_doc(("Title\n", True), ("x\n", False))
+    tab = raw["tabs"][0]["documentTab"]
+    tab["body"]["content"][0]["paragraph"]["paragraphStyle"] = {"namedStyleType": "HEADING_1"}
+    cell_para = {
+        "startIndex": 10,
+        "endIndex": 14,
+        "paragraph": {"bullet": {"listId": "kix.l1"}, "elements": [{"startIndex": 10, "endIndex": 14, "textRun": {"content": "foo\n"}}]},
+    }
+    tab["body"]["content"].append(
+        {"startIndex": 8, "endIndex": 16, "table": {"tableRows": [{"tableCells": [{"startIndex": 9, "endIndex": 15, "content": [cell_para]}]}]}}
+    )
+    with pytest.raises(ValueError, match="not found"):
+        find_text_range(raw, "- Title")
+    with pytest.raises(ValueError, match="not found"):
+        find_text_range(raw, "- foo")
+    assert (find_text_range(raw, "foo").start_index, find_text_range(raw, "Title").start_index) == (10, 1)

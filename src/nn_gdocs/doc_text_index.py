@@ -395,11 +395,17 @@ def _iter_paragraph_elements(content: list[dict[str, Any]]) -> Any:
 
 
 def bulleted_paragraph_starts(content: list[dict[str, Any]], lists_map: dict[str, Any]) -> frozenset[int]:
-    """Start indices of the list items ``read`` shows as ``- item``: top-level bulleted items outside tables."""
+    """Start indices of the list items ``read`` shows as ``- item``: top-level bulleted items outside tables.
+
+    A bulleted heading reads as ``# text``, so it is not one.
+    """
     return frozenset(
         int(el["startIndex"])
         for el in content
-        if "paragraph" in el and "startIndex" in el and _is_top_level_unordered(el["paragraph"].get("bullet"), lists_map)
+        if "paragraph" in el
+        and "startIndex" in el
+        and _is_top_level_unordered(el["paragraph"].get("bullet"), lists_map)
+        and (el["paragraph"].get("paragraphStyle") or {}).get("namedStyleType") not in _READ_HEADING_STYLES
     )
 
 
@@ -1197,6 +1203,10 @@ def _render_accepted_paragraph_runs(
     if escape_line_starts and rendered:
         rendered = "\n".join(_escape_line_start(line) for line in rendered.split("\n"))
     return rendered
+
+
+# Paragraph styles read renders with a "#" prefix (see _render_structural_content).
+_READ_HEADING_STYLES = frozenset({"TITLE", "HEADING_1", "HEADING_2", "HEADING_3", "HEADING_4"})
 
 
 def _is_top_level_unordered(bullet: Any, lists_map: dict[str, Any]) -> bool:
