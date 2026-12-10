@@ -395,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read doc text, inline suggestions, links, and comments.",
         description="Read a Google Doc. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
     )
-    rd.add_argument("doc", help="Document ID or URL, or a doc's exact title in the NN folder (NN_GDOCS_DEFAULT_FOLDER).")
+    rd.add_argument("doc", help="Document ID or URL, or a doc's exact title in the NN folder (NN_GDOCS_DEFAULT_FOLDER), such as 'NN Glossary'.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
     trim = rd.add_argument_group(
         "trimmed read",

@@ -2915,3 +2915,10 @@ def test_resolve_doc_title_needs_a_folder_and_surfaces_listing_errors() -> None:
     client, _ = _title_client(RuntimeError("Google API drive.files.list failed (HTTP 500)"))
     with pytest.raises(RuntimeError, match="drive.files.list failed"):
         client.resolve_doc_title("NN Glossary", "FOLDER")
+
+
+def test_resolve_doc_title_keeps_a_malformed_urls_own_error() -> None:
+    client, listed = _title_client([])
+    with pytest.raises(ValueError, match="Tab selector in URL must not be empty"):
+        client.resolve_doc_title("https://docs.google.com/document/d/1u8w3yuX_UMCTFVzVf_F_ldr-xXxpOmq8pCixBHuv6O0/edit?tab=", "FOLDER")
+    assert listed == []

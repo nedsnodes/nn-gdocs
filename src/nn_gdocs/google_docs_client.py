@@ -1871,13 +1871,15 @@ class GoogleDocsClient:
 
         A doc ID or URL passes through untouched, with no Drive call. Anything else is taken as a doc's exact
         title and looked up among the Google Docs directly in ``folder_id_or_url`` (the NN folder); no match or
-        more than one is refused, so a read never lands on a guess.
+        more than one is refused, so a read never lands on a guess. A title that is itself ID-shaped (only
+        letters, digits, ``_`` and ``-``, such as ``README``) is read as an ID; pass such a doc's real ID.
         """
         try:
             extract_doc_and_tab(doc_id_or_url)
             return doc_id_or_url, None
         except ValueError:
-            pass
+            if "/" in doc_id_or_url:
+                raise  # A malformed URL keeps its own error; only plain text is looked up as a title.
         title = doc_id_or_url.strip()
         if not folder_id_or_url:
             raise ValueError(f"Invalid Google Doc ID or URL: {doc_id_or_url!r}. To read a doc by its exact title, set NN_GDOCS_DEFAULT_FOLDER.")
