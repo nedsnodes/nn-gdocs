@@ -90,7 +90,7 @@ def check_recipient_count(recipients: Sequence[str], *, all_must_act: bool) -> N
     if len(recipients) > MAX_RECIPIENTS_WITHOUT_ALL_MUST_ACT and not all_must_act:
         raise ValueError(
             f"{len(recipients)} recipients, and each one wakes. Address only the agents who must act on this entry "
-            "(information for everyone goes to nn-leader, or to nobody), or pass --all-must-act (MCP all_must_act=true) "
+            "(information nobody must act on goes to nn-leader alone), or pass --all-must-act (MCP all_must_act=true) "
             f"if all {len(recipients)} have work in it."
         )
 
