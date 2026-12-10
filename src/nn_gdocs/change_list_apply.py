@@ -35,7 +35,10 @@ from nn_gdocs.doc_text_index import (
     _extract_header_elements,
     body_end_index,
     body_ends_in_link,
+    bulleted_paragraph_starts,
+    find_needle_positions,
     find_text_range,
+    paragraph_at,
     select_tab,
 )
 from nn_gdocs.google_docs_client import (
@@ -50,6 +53,7 @@ from nn_gdocs.google_docs_client import (
     doc_url,
     extract_doc_and_tab,
     parse_inline_links,
+    parse_write_text,
     plan_last_edit_stamp,
 )
 from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RevisionConflictError
@@ -125,15 +129,6 @@ def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return s1 < e2 and s2 < e1
 
 
-def _positions(text: str, needle: str) -> list[int]:
-    """Every start position of needle, overlapping ones included (the same count find_text_range's occurrence uses)."""
-    out, pos = [], text.find(needle)
-    while pos != -1:
-        out.append(pos)
-        pos = text.find(needle, pos + 1)
-    return out
-
-
 def _snippet(text: str, pos: int, length: int) -> str:
     return text[max(0, pos - _CONTEXT_CHARS) : pos + length + _CONTEXT_CHARS].replace("\n", " ⏎ ")
 
@@ -196,6 +191,7 @@ def plan_doc_changes(
     doc_tab, resolved_tab = select_tab(raw, tab_id=tab_id, id_only=tab_id_only)
     body = doc_tab.get("body", {}).get("content", [])
     full_text, char_starts, *_ = _build_char_index_map_with_links(body, skip_suggested_insertions=is_edit)
+    bullet_starts = bulleted_paragraph_starts(body)
     pending = _suggestion_spans(doc_tab)
     plan = ChangesPlan(write_mode, mode_reason, raw.get("revisionId"), full_text, results=[])
     replies: list[dict[str, Any]] = []
@@ -243,7 +239,8 @@ def plan_doc_changes(
                 if not isinstance(find, str) or not find:
                     plan.results.append(_refuse(i, op, "invalid", "find must be a non-empty string"))
                     continue
-                hits = _positions(full_text, find)
+                # The same positions find_text_range counts, a read's "- item" matching a real list item included.
+                hits = find_needle_positions(full_text, char_starts, find, bullet_starts)
                 occurrence = change.get("occurrence")
                 if occurrence is not None and (not isinstance(occurrence, int) or isinstance(occurrence, bool) or occurrence < 1):
                     plan.results.append(_refuse(i, op, "invalid", f"occurrence must be a whole number from 1 up, not {occurrence!r}"))
@@ -252,7 +249,7 @@ def plan_doc_changes(
                     plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} is not in the doc as it reads now"))
                     continue
                 if occurrence is None and len(hits) > 1:
-                    matches = [_snippet(full_text, p, len(find)) for p in hits[:3]]
+                    matches = [_snippet(full_text, p, n) for p, n in hits[:3]]
                     reason = f"find text {find!r} occurs {len(hits)} times; pass occurrence (1-based) or a longer find"
                     plan.results.append(_refuse(i, op, "ambiguous", reason, matches=matches))
                     continue
@@ -261,15 +258,29 @@ def plan_doc_changes(
                     plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} occurs {len(hits)} times, so occurrence {nth} does not exist"))
                     continue
                 target = find_text_range(raw, find, occurrence=nth, tab_id=tab_id, tab_id_only=tab_id_only, skip_suggested_insertions=is_edit)
-                pos = hits[nth - 1]
+                pos, match_len = hits[nth - 1]
                 if op == "insert_after":
                     span = (target.end_index, target.end_index)
-                    reqs = build_insert_after_requests(target, text, write_mode=write_mode)["requests"]
-                    loc = _Located([i], *span, reqs, text_pos=pos + len(find), new_text=parse_inline_links(text)[0])
+                    place = paragraph_at(raw, target.end_index, tab_id=tab_id, tab_id_only=tab_id_only)
+                    reqs = build_insert_after_requests(
+                        target, text, write_mode=write_mode, at_paragraph_start=place.at_start, at_paragraph_end=place.at_text_end
+                    )["requests"]
+                    new_text = parse_write_text(text, first_line_starts_paragraph=place.at_start)[0]
+                    loc = _Located([i], *span, reqs, text_pos=pos + match_len, new_text=new_text)
                 elif op == "replace":
                     span = (target.start_index, target.end_index)
-                    reqs = build_replace_requests(target, text, write_mode=write_mode, preserve_link=change.get("preserve_link", True))["requests"]
-                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=len(find), new_text=parse_inline_links(text)[0])
+                    at_start = paragraph_at(raw, target.start_index, tab_id=tab_id, tab_id_only=tab_id_only).at_start
+                    at_end = paragraph_at(raw, target.end_index, tab_id=tab_id, tab_id_only=tab_id_only).at_text_end
+                    reqs = build_replace_requests(
+                        target,
+                        text,
+                        write_mode=write_mode,
+                        preserve_link=change.get("preserve_link", True),
+                        at_paragraph_start=at_start,
+                        at_paragraph_end=at_end,
+                    )["requests"]
+                    new_text = parse_write_text(text, first_line_starts_paragraph=at_start)[0]
+                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=match_len, new_text=new_text)
                 elif op == "table_row_insert":
                     loc = _plan_table_row_insert(body, target.start_index, cells, i, tab=resolved_tab, char_starts=char_starts)
                     span = (loc.start, loc.end)
@@ -296,9 +307,28 @@ def plan_doc_changes(
         joined = "".join(t for _, t in appends)
         insert_idx, _ = body_end_index(raw, tab_id=tab_id, tab_id_only=tab_id_only)
         ends_in_link = body_ends_in_link(raw, tab_id=tab_id, tab_id_only=tab_id_only)
-        reqs = build_append_requests(joined, write_mode=write_mode, tab_id=resolved_tab, insert_index=insert_idx, ends_in_link=ends_in_link)["requests"]
+        place = paragraph_at(raw, insert_idx, tab_id=tab_id, tab_id_only=tab_id_only)
+        at_start, ends_in_list_item = place.at_start, place.bulleted
+        reqs = build_append_requests(
+            joined,
+            write_mode=write_mode,
+            tab_id=resolved_tab,
+            insert_index=insert_idx,
+            ends_in_link=ends_in_link,
+            at_paragraph_start=at_start,
+            ends_in_list_item=ends_in_list_item,
+        )["requests"]
         text_pos = max(0, len(full_text) - 1) if full_text.endswith("\n") else len(full_text)
-        plan.located.append(_Located([i for i, _ in appends], insert_idx, insert_idx, reqs, text_pos=text_pos, new_text=parse_inline_links(joined)[0]))
+        plan.located.append(
+            _Located(
+                [i for i, _ in appends],
+                insert_idx,
+                insert_idx,
+                reqs,
+                text_pos=text_pos,
+                new_text=parse_write_text(joined, first_line_starts_paragraph=at_start)[0],
+            )
+        )
 
     text_changes = [o for o in plan.located if o.text_pos is not None]
     if is_edit and text_changes:
@@ -363,7 +393,7 @@ def _plan_table_cell_set(
     new_plain, links = parse_inline_links(change["text"])
     if old_body:
         target = TextRange(start_index=starts[0], end_index=ends[len(old_body) - 1], tab_id=tab)
-        reqs = build_replace_requests(target, change["text"], write_mode=write_mode, preserve_link=False)["requests"]
+        reqs = build_replace_requests(target, change["text"], write_mode=write_mode, preserve_link=False, lists=False)["requests"]
         start, end = target.start_index, target.end_index
     else:
         start = end = int(cell["content"][0]["startIndex"])

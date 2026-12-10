@@ -7,10 +7,14 @@ from typing import Any
 import pytest
 
 from nn_gdocs.doc_text_index import (
+    ParagraphPlace,
     body_end_index,
+    find_needle_positions,
     find_text_range,
+    paragraph_at,
     render_document_markdown,
     select_tab,
+    split_list_markers,
     utf16_len,
 )
 
@@ -1410,3 +1414,78 @@ def test_find_header_last_edit_range_reads_a_ruleless_index_line_only() -> None:
     tbl = {"startIndex": 1, "endIndex": 6, "table": {"tableRows": []}}
     p1, _ = _para("Owner: alice · #last-edit: 2026-12-04\n", 6)
     assert find_header_last_edit_range(_doc_from_elements([tbl, p1])) is None
+
+
+def _list_doc(*paras: tuple[str, bool]) -> dict[str, Any]:
+    """A one-tab doc whose paragraphs are (text with its newline, is a real bullet)."""
+    content, idx = [], 1
+    for text, bulleted in paras:
+        n = utf16_len(text)
+        p: dict[str, Any] = {"elements": [{"startIndex": idx, "endIndex": idx + n, "textRun": {"content": text}}]}
+        if bulleted:
+            p["bullet"] = {"listId": "kix.l1"}
+        content.append({"startIndex": idx, "endIndex": idx + n, "paragraph": p})
+        idx += n
+    lists = {"kix.l1": {"listProperties": {"nestingLevels": [{"glyphSymbol": "●"}]}}}
+    return {"documentId": "d", "revisionId": "r", "tabs": [{"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": content}, "lists": lists}}]}
+
+
+def test_split_list_markers_strips_only_top_level_markers_outside_fences() -> None:
+    text = "- one\nplain\n-not\n- \n  - nested\n```\n- fenced\n```\n- two"
+    stripped, lines = split_list_markers(text)
+    assert stripped == "one\nplain\n-not\n- \n  - nested\n```\n- fenced\n```\ntwo"
+    assert lines == frozenset({0, 8})
+
+
+def test_read_shows_real_list_items_with_their_marker_and_no_doubled_dash() -> None:
+    raw = _list_doc(("Intro\n", False), ("alpha\n", True), ("- beta\n", True), ("Tail\n", False))
+    assert render_document_markdown(raw)["text"] == "Intro\n- alpha\n- beta\nTail"
+
+
+def test_find_falls_back_to_a_real_list_item_only_where_one_starts() -> None:
+    raw = _list_doc(("kung foo\n", False), ("foo\n", True))
+    target = find_text_range(raw, "- foo")
+    assert (target.start_index, target.end_index) == (10, 13)
+    with pytest.raises(ValueError, match="occurrence 2"):
+        find_text_range(raw, "- foo", occurrence=2)
+    raw_no_list = _list_doc(("kung foo\n", False), ("foo\n", False))
+    with pytest.raises(ValueError, match="not found"):
+        find_text_range(raw_no_list, "- foo")
+
+
+def test_find_needle_positions_prefers_a_literal_dash_and_checks_every_marked_line() -> None:
+    starts = list(range(1, 30))
+    assert find_needle_positions("x - foo\n", starts, "- foo", frozenset()) == [(2, 5)]
+    # "a\nb": line 0 starts at doc index 1 (a bullet), line 1 at index 3 (not one).
+    assert find_needle_positions("a\nb\n", starts, "- a\n- b", frozenset({1})) == []
+    assert find_needle_positions("a\nb\n", starts, "- a\n- b", frozenset({1, 3})) == [(0, 3)]
+    # An old literal "- foo" paragraph and a real list item "foo" both count, in document order.
+    assert find_needle_positions("- foo\nfoo\n", starts, "- foo", frozenset({7})) == [(0, 5), (6, 3)]
+
+
+def test_paragraph_at_reports_paragraph_start_and_bullet() -> None:
+    raw = _list_doc(("Intro\n", False), ("alpha\n", True))
+    assert paragraph_at(raw, 1) == ParagraphPlace(at_start=True, at_text_end=False, bulleted=False)
+    assert paragraph_at(raw, 3) == ParagraphPlace(at_start=False, at_text_end=False, bulleted=False)
+    assert paragraph_at(raw, 6) == ParagraphPlace(at_start=False, at_text_end=True, bulleted=False)
+    assert paragraph_at(raw, 7) == ParagraphPlace(at_start=True, at_text_end=False, bulleted=True)
+    assert paragraph_at(raw, 12) == ParagraphPlace(at_start=False, at_text_end=True, bulleted=True)
+    assert paragraph_at(raw, 99) == ParagraphPlace()
+
+
+def test_find_prefers_a_list_item_over_a_mid_line_dash_but_keeps_mid_line_finds() -> None:
+    raw = _list_doc(("well - foo\n", False), ("foo\n", True))
+    target = find_text_range(raw, "- foo")
+    assert (target.start_index, target.end_index) == (12, 15)
+    prose = _list_doc(("a - b\n", False))
+    target = find_text_range(prose, "- b")
+    assert (target.start_index, target.end_index) == (3, 6)
+
+
+def test_read_shows_numbered_and_nested_items_as_plain_text() -> None:
+    raw = _list_doc(("top\n", True), ("deep\n", True), ("one\n", True))
+    content = raw["tabs"][0]["documentTab"]["body"]["content"]
+    content[1]["paragraph"]["bullet"]["nestingLevel"] = 1
+    content[2]["paragraph"]["bullet"] = {"listId": "kix.num"}
+    raw["tabs"][0]["documentTab"]["lists"]["kix.num"] = {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}}
+    assert render_document_markdown(raw)["text"] == "- top\ndeep\none"

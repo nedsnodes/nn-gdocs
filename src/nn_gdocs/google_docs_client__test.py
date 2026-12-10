@@ -20,6 +20,8 @@ from nn_gdocs.google_docs_client import (
     build_insert_after_requests,
     build_insert_comment_requests,
     build_link_requests,
+    build_list_restyle_requests,
+    build_list_spacing_requests,
     build_pageless_and_table_width_requests,
     build_reject_suggestion_requests,
     build_replace_all_requests,
@@ -1291,18 +1293,20 @@ def test_build_replace_all_requests_handles_headings_fences_links_and_empty_body
     assert reqs[0] == {"deleteContentRange": {"range": {"startIndex": 1, "endIndex": 42, "tabId": "t.0"}}}
     inserted = reqs[1]["insertText"]["text"]
     assert inserted.startswith("1. Status\nSee NN Home 🚀.\n```\n# not a heading\n```\nDetails\nDone.")
-    # Third resets paragraph style to NORMAL_TEXT; fourth clears stale links with textStyle={}
+    # Third resets paragraph style to NORMAL_TEXT and spacing; fourth clears old bullets; fifth clears stale links with textStyle={}
     assert reqs[2]["updateParagraphStyle"]["paragraphStyle"] == {"namedStyleType": "NORMAL_TEXT"}
-    assert reqs[3]["updateTextStyle"]["textStyle"] == {}
-    assert reqs[3]["updateTextStyle"]["fields"] == "link"
+    assert reqs[2]["updateParagraphStyle"]["fields"] == "namedStyleType,spaceBelow"
+    assert "deleteParagraphBullets" in reqs[3]
+    assert reqs[4]["updateTextStyle"]["textStyle"] == {}
+    assert reqs[4]["updateTextStyle"]["fields"] == "link"
 
     # Headings: only "## 1. Status" (HEADING_2) and "### Details" (HEADING_3); "# not a heading" inside fence ignored!
-    heading_ops = [r["updateParagraphStyle"] for r in reqs[4:] if "updateParagraphStyle" in r]
+    heading_ops = [r["updateParagraphStyle"] for r in reqs[5:] if "updateParagraphStyle" in r]
     assert [h["paragraphStyle"]["namedStyleType"] for h in heading_ops] == ["HEADING_2", "HEADING_3"]
     assert heading_ops[0]["range"] == {"startIndex": 1, "endIndex": 1 + len("1. Status") + 1, "tabId": "t.0"}
 
     # Link span for "NN Home" starts after "1. Status\nSee "
-    link_ops = [r["updateTextStyle"] for r in reqs[4:] if "updateTextStyle" in r]
+    link_ops = [r["updateTextStyle"] for r in reqs[5:] if "updateTextStyle" in r]
     assert len(link_ops) == 1
     expected_start = 1 + len("1. Status\nSee ")
     assert link_ops[0]["range"] == {"startIndex": expected_start, "endIndex": expected_start + len("NN Home"), "tabId": "t.0"}
@@ -2927,3 +2931,273 @@ def test_resolve_doc_title_keeps_a_malformed_urls_own_error() -> None:
 def test_resolve_doc_title_looks_up_a_title_containing_a_slash() -> None:
     client, _ = _title_client([{"id": "ID_CICD", "name": "CI/CD notes", "mimeType": _DOC_MIME}])
     assert client.resolve_doc_title("CI/CD notes", "FOLDER") == ("ID_CICD", "CI/CD notes")
+
+
+def _kinds(reqs: list[dict[str, Any]]) -> list[str]:
+    return [next(iter(r)) for r in reqs]
+
+
+def _bullet_ranges(reqs: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    return [
+        (r["createParagraphBullets"]["range"]["startIndex"], r["createParagraphBullets"]["range"]["endIndex"]) for r in reqs if "createParagraphBullets" in r
+    ]
+
+
+def test_replace_turns_dash_lines_into_real_bullets_with_half_line_spacing_before_the_delete() -> None:
+    target = TextRange(start_index=10, end_index=20, tab_id="t.0", segment_end_index=40)
+    reqs = build_replace_requests(target, "- alpha\nplain\n- beta", write_mode="SUGGEST", at_paragraph_start=True, at_paragraph_end=True)["requests"]
+    assert reqs[0]["insertText"]["text"] == "alpha\nplain\nbeta"
+    # Lines sit at 20 (alpha), 26 (plain), 32 (beta); paragraph requests come before the delete.
+    assert _bullet_ranges(reqs) == [(20, 25), (32, 36)]
+    spacing = [r["updateParagraphStyle"] for r in reqs if "updateParagraphStyle" in r and r["updateParagraphStyle"]["paragraphStyle"]]
+    assert all(s["paragraphStyle"] == {"spaceBelow": {"magnitude": 6, "unit": "PT"}} for s in spacing) and len(spacing) == 2
+    cleared = [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r]
+    assert cleared == [26]
+    assert _kinds(reqs)[-1] == "deleteContentRange"
+    assert all(r.get("createParagraphBullets", {}).get("bulletPreset", "BULLET_DISC_CIRCLE_SQUARE") == "BULLET_DISC_CIRCLE_SQUARE" for r in reqs)
+
+
+def test_replace_leaves_a_mid_paragraph_first_line_and_dashless_text_alone() -> None:
+    target = TextRange(start_index=10, end_index=20, segment_end_index=40)
+    reqs = build_replace_requests(target, "- alpha\n- beta", write_mode="EDIT")["requests"]
+    # Mid-paragraph, the first line's dash stays literal: it would not start a line in the doc.
+    assert reqs[0]["insertText"]["text"] == "- alpha\nbeta"
+    assert _bullet_ranges(reqs) == [(28, 32)]
+    single = build_replace_requests(target, "- b", write_mode="EDIT")["requests"]
+    assert single[0]["insertText"]["text"] == "- b" and _bullet_ranges(single) == []
+    plain = build_replace_requests(target, "one\ntwo", write_mode="EDIT")["requests"]
+    assert _kinds(plain) == ["insertText", "deleteContentRange"]
+    literal = build_replace_requests(target, "- cell", write_mode="EDIT", lists=False, at_paragraph_start=True)["requests"]
+    assert literal[0]["insertText"]["text"] == "- cell" and _bullet_ranges(literal) == []
+
+
+def test_insert_after_makes_new_dash_lines_bullets() -> None:
+    anchor = TextRange(start_index=5, end_index=9, segment_end_index=40)
+    reqs = build_insert_after_requests(anchor, "\n- gamma", write_mode="EDIT")["requests"]
+    assert reqs[0]["insertText"]["text"] == "\ngamma"
+    assert _bullet_ranges(reqs) == [(10, 15)]
+
+
+def test_append_pins_an_index_for_list_lines_and_clears_bullets_inherited_from_a_last_list_item() -> None:
+    assert _kinds(build_append_requests("\nplain", write_mode="EDIT")["requests"]) == ["insertText"]
+    with pytest.raises(ValueError, match="list lines"):
+        build_append_requests("\n- x", write_mode="EDIT")
+    reqs = build_append_requests("\n- x\n[header] next", write_mode="EDIT", insert_index=50)["requests"]
+    assert _bullet_ranges(reqs) == [(51, 52)]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [53]
+    after_list = build_append_requests("\n\n[header] entry", write_mode="EDIT", insert_index=50, ends_in_list_item=True)["requests"]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in after_list if "deleteParagraphBullets" in r] == [51, 52]
+    assert _bullet_ranges(after_list) == []
+
+
+def test_replace_all_makes_bullets_and_clears_old_ones_first() -> None:
+    reqs = build_replace_all_requests("# Head\n- a\n- b\nTail", body_end=30)["requests"]
+    assert reqs[1]["insertText"]["text"] == "Head\na\nb\nTail"
+    assert _kinds(reqs)[2:4] == ["updateParagraphStyle", "deleteParagraphBullets"]
+    assert _bullet_ranges(reqs) == [(6, 7), (8, 9)]
+
+
+def test_list_spacing_requests_cover_only_list_items_missing_the_spacing() -> None:
+    raw = {
+        "body": {
+            "content": [
+                {"startIndex": 1, "endIndex": 4, "paragraph": {"elements": [], "bullet": {"listId": "l"}}},
+                {
+                    "startIndex": 4,
+                    "endIndex": 7,
+                    "paragraph": {"elements": [], "bullet": {"listId": "l"}, "paragraphStyle": {"spaceBelow": {"magnitude": 6, "unit": "PT"}}},
+                },
+                {"startIndex": 7, "endIndex": 9, "paragraph": {"elements": []}},
+            ]
+        }
+    }
+    reqs = build_list_spacing_requests(raw)
+    assert [r["updateParagraphStyle"]["range"]["startIndex"] for r in reqs] == [1]
+
+
+def test_create_doc_from_markdown_spaces_its_list_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    batches: list[dict[str, Any]] = []
+    raw = {
+        "documentId": "NEWDOC12345678901234",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 3,
+                    "paragraph": {"elements": [{"startIndex": 1, "endIndex": 3, "textRun": {"content": "a\n"}}], "bullet": {"listId": "l"}},
+                },
+            ]
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "drive/v3/files" in str(request.url):
+            return httpx.Response(200, json={"id": "NEWDOC12345678901234", "name": "Test"})
+        if request.method == "GET" and "/documents/" in str(request.url):
+            return httpx.Response(200, json=raw)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            batches.append(json.loads(request.content))
+            return httpx.Response(200, json={"replies": [{}]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    class _FakeCreds:
+        token = "tok"
+        valid = True
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda a: "agy")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda a, force_refresh=False: _FakeCreds())
+    with GoogleDocsClient("agy", http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        client.create_doc("Test", markdown="- a\n", pageless=False)
+    assert len(batches) == 1
+    assert batches[0]["requests"] == [
+        {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 2}}},
+        {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 2}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
+        {
+            "updateParagraphStyle": {
+                "range": {"startIndex": 1, "endIndex": 3},
+                "paragraphStyle": {"spaceBelow": {"magnitude": 6, "unit": "PT"}},
+                "fields": "spaceBelow",
+            }
+        },
+    ]
+
+
+def test_writes_never_clear_the_bullet_of_the_paragraph_they_land_in() -> None:
+    # insert "- new\n" at the start of an existing list item: the trailing segment is that item.
+    anchor = TextRange(start_index=5, end_index=10, segment_end_index=40)
+    reqs = build_insert_after_requests(anchor, "- new\n", write_mode="EDIT", at_paragraph_start=True)["requests"]
+    assert _bullet_ranges(reqs) == [(10, 13)]
+    assert not any("deleteParagraphBullets" in r for r in reqs)
+    # replace a list item's whole text "foo" with "foo\n- bar": the first segment is still the item itself.
+    target = TextRange(start_index=20, end_index=23, segment_end_index=40)
+    reqs = build_replace_requests(target, "foo\n- bar", write_mode="EDIT", at_paragraph_start=True, at_paragraph_end=True)["requests"]
+    assert _bullet_ranges(reqs) == [(27, 30)]
+    assert not any("deleteParagraphBullets" in r for r in reqs)
+    # A plain line between two list lines is a paragraph the write creates, so it is cleared.
+    reqs = build_replace_requests(target, "- a\nplain\n- b", write_mode="EDIT", at_paragraph_start=True, at_paragraph_end=False)["requests"]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [25]
+
+
+def _bullet_doc(*paras: tuple[str, bool]) -> dict[str, Any]:
+    content, idx = [], 1
+    for text, bulleted in paras:
+        n = len(text.encode("utf-16-le")) // 2
+        p: dict[str, Any] = {"elements": [{"startIndex": idx, "endIndex": idx + n, "textRun": {"content": text}}]}
+        if bulleted:
+            p["bullet"] = {"listId": "kix.l1"}
+        content.append({"startIndex": idx, "endIndex": idx + n, "paragraph": p})
+        idx += n
+    return {"documentId": "DOC12345678901234567", "revisionId": "rev-1", "body": {"content": content}}
+
+
+def _sending_client(doc: dict[str, Any], sent: list[dict[str, Any]]) -> GoogleDocsClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-2"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    return _make_mock_client(handler)
+
+
+def test_client_replace_and_insert_pass_paragraph_bounds_to_the_builders() -> None:
+    sent: list[dict[str, Any]] = []
+    client = _sending_client(_bullet_doc(("Intro\n", False), ("- old item\n", False)), sent)
+    client.replace_text("DOC12345678901234567", find="- old item", replace="- new item", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "new item"
+    assert _bullet_ranges(reqs) == [(17, 25)]
+    client.insert_after("DOC12345678901234567", after="Intro", text="\n- added", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "\nadded"
+    assert _bullet_ranges(reqs) == [(7, 12)]
+
+
+def test_client_append_pins_an_index_after_a_list_item_and_for_list_lines() -> None:
+    sent: list[dict[str, Any]] = []
+    client = _sending_client(_bullet_doc(("Intro\n", False), ("last item\n", True)), sent)
+    client.append_text("DOC12345678901234567", text="\n\n[header] entry", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["location"] == {"index": 16}
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [17, 18]
+    client = _sending_client(_bullet_doc(("Intro\n", False)), sent)
+    client.append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"] == {"location": {"index": 6}, "text": "\nx"}
+    assert _bullet_ranges(reqs) == [(7, 8)]
+    client.append_text("DOC12345678901234567", text=" - tail", write_mode="EDIT")
+    assert sent[-1]["requests"][0]["insertText"]["text"] == " - tail"
+
+
+def test_list_restyle_gives_imported_lists_disc_glyphs_and_keeps_nesting_and_numbers() -> None:
+    def para(start: int, end: int, list_id: str | None, level: int = 0) -> dict[str, Any]:
+        p: dict[str, Any] = {"elements": []}
+        if list_id:
+            p["bullet"] = {"listId": list_id, "nestingLevel": level}
+        return {"startIndex": start, "endIndex": end, "paragraph": p}
+
+    raw = {
+        "body": {
+            "content": [
+                para(1, 4, "dash"),
+                para(4, 7, "dash", 1),
+                para(7, 10, "dash", 2),
+                para(10, 12, None),
+                para(12, 15, "num"),
+                para(15, 18, "disc"),
+            ]
+        },
+        "lists": {
+            "dash": {"listProperties": {"nestingLevels": [{"glyphSymbol": "-"}]}},
+            "num": {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}},
+            "disc": {"listProperties": {"nestingLevels": [{"glyphSymbol": "\u25cf"}]}},
+        },
+    }
+    assert build_list_restyle_requests(raw) == [
+        {"deleteParagraphBullets": {"range": {"startIndex": 12, "endIndex": 14}}},
+        {"createParagraphBullets": {"range": {"startIndex": 12, "endIndex": 14}, "bulletPreset": "NUMBERED_DECIMAL_ALPHA_ROMAN"}},
+        {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}}},
+        {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
+    ]
+
+
+def test_client_append_after_a_list_item_retries_a_revision_conflict_at_the_new_end() -> None:
+    docs = [
+        _bullet_doc(("Intro\n", False), ("last item\n", True)),
+        _bullet_doc(("Intro\n", False), ("last item\n", True), ("posted meanwhile\n", False)),
+    ]
+    posts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=docs[min(len(posts), 1)])
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            posts.append(json.loads(request.content.decode("utf-8")))
+            if len(posts) == 1:
+                return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-3"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+    client.append_text("DOC12345678901234567", text="\n[header] entry", write_mode="EDIT")
+    assert len(posts) == 2
+    assert posts[0]["requests"][0]["insertText"]["location"] == {"index": 16}
+    # Rebuilt from the re-read: the last paragraph is now plain, so the retry appends unpinned at the end.
+    assert "endOfSegmentLocation" in posts[1]["requests"][0]["insertText"]
+    assert not any("deleteParagraphBullets" in r for r in posts[1]["requests"])
+
+
+def test_client_append_gives_up_after_repeated_revision_conflicts() -> None:
+    posts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_bullet_doc(("Intro\n", False), ("last item\n", True)))
+        posts.append(1)
+        return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+
+    with pytest.raises(RevisionConflictError):
+        _make_mock_client(handler).append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
+    assert len(posts) == 3
