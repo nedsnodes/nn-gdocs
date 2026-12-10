@@ -261,16 +261,26 @@ def plan_doc_changes(
                 pos = hits[nth - 1]
                 if op == "insert_after":
                     span = (target.end_index, target.end_index)
-                    at_start = paragraph_at(raw, target.end_index, tab_id=tab_id, tab_id_only=tab_id_only)[0]
-                    reqs = build_insert_after_requests(target, text, write_mode=write_mode, at_paragraph_start=at_start)["requests"]
-                    loc = _Located([i], *span, reqs, text_pos=pos + len(matched), new_text=parse_write_text(text)[0])
+                    place = paragraph_at(raw, target.end_index, tab_id=tab_id, tab_id_only=tab_id_only)
+                    reqs = build_insert_after_requests(
+                        target, text, write_mode=write_mode, at_paragraph_start=place.at_start, at_paragraph_end=place.at_text_end
+                    )["requests"]
+                    new_text = parse_write_text(text, first_line_starts_paragraph=place.at_start)[0]
+                    loc = _Located([i], *span, reqs, text_pos=pos + len(matched), new_text=new_text)
                 elif op == "replace":
                     span = (target.start_index, target.end_index)
-                    at_start = paragraph_at(raw, target.start_index, tab_id=tab_id, tab_id_only=tab_id_only)[0]
+                    at_start = paragraph_at(raw, target.start_index, tab_id=tab_id, tab_id_only=tab_id_only).at_start
+                    at_end = paragraph_at(raw, target.end_index, tab_id=tab_id, tab_id_only=tab_id_only).at_text_end
                     reqs = build_replace_requests(
-                        target, text, write_mode=write_mode, preserve_link=change.get("preserve_link", True), at_paragraph_start=at_start
+                        target,
+                        text,
+                        write_mode=write_mode,
+                        preserve_link=change.get("preserve_link", True),
+                        at_paragraph_start=at_start,
+                        at_paragraph_end=at_end,
                     )["requests"]
-                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=len(matched), new_text=parse_write_text(text)[0])
+                    new_text = parse_write_text(text, first_line_starts_paragraph=at_start)[0]
+                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=len(matched), new_text=new_text)
                 elif op == "table_row_insert":
                     loc = _plan_table_row_insert(body, target.start_index, cells, i, tab=resolved_tab, char_starts=char_starts)
                     span = (loc.start, loc.end)
@@ -297,7 +307,8 @@ def plan_doc_changes(
         joined = "".join(t for _, t in appends)
         insert_idx, _ = body_end_index(raw, tab_id=tab_id, tab_id_only=tab_id_only)
         ends_in_link = body_ends_in_link(raw, tab_id=tab_id, tab_id_only=tab_id_only)
-        at_start, ends_in_list_item = paragraph_at(raw, insert_idx, tab_id=tab_id, tab_id_only=tab_id_only)
+        place = paragraph_at(raw, insert_idx, tab_id=tab_id, tab_id_only=tab_id_only)
+        at_start, ends_in_list_item = place.at_start, place.bulleted
         reqs = build_append_requests(
             joined,
             write_mode=write_mode,
@@ -308,7 +319,16 @@ def plan_doc_changes(
             ends_in_list_item=ends_in_list_item,
         )["requests"]
         text_pos = max(0, len(full_text) - 1) if full_text.endswith("\n") else len(full_text)
-        plan.located.append(_Located([i for i, _ in appends], insert_idx, insert_idx, reqs, text_pos=text_pos, new_text=parse_write_text(joined)[0]))
+        plan.located.append(
+            _Located(
+                [i for i, _ in appends],
+                insert_idx,
+                insert_idx,
+                reqs,
+                text_pos=text_pos,
+                new_text=parse_write_text(joined, first_line_starts_paragraph=at_start)[0],
+            )
+        )
 
     text_changes = [o for o in plan.located if o.text_pos is not None]
     if is_edit and text_changes:

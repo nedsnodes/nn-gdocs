@@ -2944,7 +2944,7 @@ def _bullet_ranges(reqs: list[dict[str, Any]]) -> list[tuple[int, int]]:
 
 def test_replace_turns_dash_lines_into_real_bullets_with_half_line_spacing_before_the_delete() -> None:
     target = TextRange(start_index=10, end_index=20, tab_id="t.0", segment_end_index=40)
-    reqs = build_replace_requests(target, "- alpha\nplain\n- beta", write_mode="SUGGEST", at_paragraph_start=True)["requests"]
+    reqs = build_replace_requests(target, "- alpha\nplain\n- beta", write_mode="SUGGEST", at_paragraph_start=True, at_paragraph_end=True)["requests"]
     assert reqs[0]["insertText"]["text"] == "alpha\nplain\nbeta"
     # Lines sit at 20 (alpha), 26 (plain), 32 (beta); paragraph requests come before the delete.
     assert _bullet_ranges(reqs) == [(20, 25), (32, 36)]
@@ -2959,8 +2959,11 @@ def test_replace_turns_dash_lines_into_real_bullets_with_half_line_spacing_befor
 def test_replace_leaves_a_mid_paragraph_first_line_and_dashless_text_alone() -> None:
     target = TextRange(start_index=10, end_index=20, segment_end_index=40)
     reqs = build_replace_requests(target, "- alpha\n- beta", write_mode="EDIT")["requests"]
-    assert reqs[0]["insertText"]["text"] == "alpha\nbeta"
-    assert _bullet_ranges(reqs) == [(26, 30)]
+    # Mid-paragraph, the first line's dash stays literal: it would not start a line in the doc.
+    assert reqs[0]["insertText"]["text"] == "- alpha\nbeta"
+    assert _bullet_ranges(reqs) == [(28, 32)]
+    single = build_replace_requests(target, "- b", write_mode="EDIT")["requests"]
+    assert single[0]["insertText"]["text"] == "- b" and _bullet_ranges(single) == []
     plain = build_replace_requests(target, "one\ntwo", write_mode="EDIT")["requests"]
     assert _kinds(plain) == ["insertText", "deleteContentRange"]
     literal = build_replace_requests(target, "- cell", write_mode="EDIT", lists=False, at_paragraph_start=True)["requests"]
@@ -3054,3 +3057,72 @@ def test_create_doc_from_markdown_spaces_its_list_items(monkeypatch: pytest.Monk
             }
         }
     ]
+
+
+def test_writes_never_clear_the_bullet_of_the_paragraph_they_land_in() -> None:
+    # insert "- new\n" at the start of an existing list item: the trailing segment is that item.
+    anchor = TextRange(start_index=5, end_index=10, segment_end_index=40)
+    reqs = build_insert_after_requests(anchor, "- new\n", write_mode="EDIT", at_paragraph_start=True)["requests"]
+    assert _bullet_ranges(reqs) == [(10, 13)]
+    assert not any("deleteParagraphBullets" in r for r in reqs)
+    # replace a list item's whole text "foo" with "foo\n- bar": the first segment is still the item itself.
+    target = TextRange(start_index=20, end_index=23, segment_end_index=40)
+    reqs = build_replace_requests(target, "foo\n- bar", write_mode="EDIT", at_paragraph_start=True, at_paragraph_end=True)["requests"]
+    assert _bullet_ranges(reqs) == [(27, 30)]
+    assert not any("deleteParagraphBullets" in r for r in reqs)
+    # A plain line between two list lines is a paragraph the write creates, so it is cleared.
+    reqs = build_replace_requests(target, "- a\nplain\n- b", write_mode="EDIT", at_paragraph_start=True, at_paragraph_end=False)["requests"]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [25]
+
+
+def _bullet_doc(*paras: tuple[str, bool]) -> dict[str, Any]:
+    content, idx = [], 1
+    for text, bulleted in paras:
+        n = len(text.encode("utf-16-le")) // 2
+        p: dict[str, Any] = {"elements": [{"startIndex": idx, "endIndex": idx + n, "textRun": {"content": text}}]}
+        if bulleted:
+            p["bullet"] = {"listId": "kix.l1"}
+        content.append({"startIndex": idx, "endIndex": idx + n, "paragraph": p})
+        idx += n
+    return {"documentId": "DOC12345678901234567", "revisionId": "rev-1", "body": {"content": content}}
+
+
+def _sending_client(doc: dict[str, Any], sent: list[dict[str, Any]]) -> GoogleDocsClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-2"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    return _make_mock_client(handler)
+
+
+def test_client_replace_and_insert_pass_paragraph_bounds_to_the_builders() -> None:
+    sent: list[dict[str, Any]] = []
+    client = _sending_client(_bullet_doc(("Intro\n", False), ("- old item\n", False)), sent)
+    client.replace_text("DOC12345678901234567", find="- old item", replace="- new item", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "new item"
+    assert _bullet_ranges(reqs) == [(17, 25)]
+    client.insert_after("DOC12345678901234567", after="Intro", text="\n- added", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "\nadded"
+    assert _bullet_ranges(reqs) == [(7, 12)]
+
+
+def test_client_append_pins_an_index_after_a_list_item_and_for_list_lines() -> None:
+    sent: list[dict[str, Any]] = []
+    client = _sending_client(_bullet_doc(("Intro\n", False), ("last item\n", True)), sent)
+    client.append_text("DOC12345678901234567", text="\n\n[header] entry", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["location"] == {"index": 16}
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [17, 18]
+    client = _sending_client(_bullet_doc(("Intro\n", False)), sent)
+    client.append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"] == {"location": {"index": 6}, "text": "\nx"}
+    assert _bullet_ranges(reqs) == [(7, 8)]
+    client.append_text("DOC12345678901234567", text=" - tail", write_mode="EDIT")
+    assert sent[-1]["requests"][0]["insertText"]["text"] == " - tail"

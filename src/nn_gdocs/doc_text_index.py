@@ -401,36 +401,48 @@ def bulleted_paragraph_starts(content: list[dict[str, Any]]) -> frozenset[int]:
     )
 
 
+@dataclass(frozen=True)
+class ParagraphPlace:
+    """Where a body index sits in its paragraph."""
+
+    at_start: bool = False
+    at_text_end: bool = False
+    bulleted: bool = False
+
+
 def paragraph_at(
     doc: dict[str, Any],
     index: int,
     *,
     tab_id: str | None = None,
     tab_id_only: bool = False,
-) -> tuple[bool, bool]:
-    """Return (index starts its paragraph, that paragraph is a real list item) for a body index."""
+) -> ParagraphPlace:
+    """Say whether ``index`` starts its paragraph, sits on its closing newline, and whether it is a real list item."""
     doc_tab, _ = select_tab(doc, tab_id=tab_id, id_only=tab_id_only)
     for el in _iter_paragraph_elements(doc_tab.get("body", {}).get("content", [])):
         start, end = el.get("startIndex"), el.get("endIndex")
         if isinstance(start, int) and isinstance(end, int) and start <= index < end:
-            return start == index, isinstance(el["paragraph"].get("bullet"), dict)
-    return False, False
+            return ParagraphPlace(start == index, index == end - 1, isinstance(el["paragraph"].get("bullet"), dict))
+    return ParagraphPlace()
 
 
 def find_needle_positions(full_text: str, starts: list[int], needle: str, bullet_starts: frozenset[int]) -> tuple[list[int], str]:
     """Every start position of ``needle`` in ``full_text`` (overlaps included), and the needle that matched.
 
     ``read`` shows a real list item as ``- item`` although the doc text holds only
-    ``item``. When the literal needle has no hit, line-start ``- `` markers are dropped
-    from it and a hit counts only if every marked line begins a real list item, so
-    ``- foo`` never lands on the ``foo`` in ``kung foo``.
+    ``item``. A literal hit for a needle that opens with ``- `` counts only at a line
+    start, so prose such as ``well - foo`` never shadows the list item. When no literal
+    hit counts, line-start ``- `` markers are dropped from the needle and a hit counts
+    only if every marked line begins a real list item, so ``- foo`` never lands on the
+    ``foo`` in ``kung foo``. Only when neither form hits does a mid-line literal count.
     """
-    literal = _all_positions(full_text, needle)
+    stripped, marked = split_list_markers(needle)
+    every_literal = _all_positions(full_text, needle)
+    literal = [pos for pos in every_literal if pos == 0 or full_text[pos - 1] == "\n"] if 0 in marked else every_literal
     if literal:
         return literal, needle
-    stripped, marked = split_list_markers(needle)
     if not marked or not stripped:
-        return [], needle
+        return every_literal, needle
     line_offsets, off = [], 0
     for line in stripped.split("\n"):
         line_offsets.append(off)
@@ -440,7 +452,9 @@ def find_needle_positions(full_text: str, starts: list[int], needle: str, bullet
         for pos in _all_positions(full_text, stripped)
         if all(pos + line_offsets[n] < len(starts) and starts[pos + line_offsets[n]] in bullet_starts for n in marked)
     ]
-    return hits, stripped
+    if hits:
+        return hits, stripped
+    return every_literal, needle  # a mid-line literal, such as "- b" in "a - b", still counts last
 
 
 def _all_positions(text: str, needle: str) -> list[int]:
@@ -578,13 +592,12 @@ def _render_structural_content(
 ) -> list[str]:
     """Recursively render paragraphs and tables (including nested tables inside cells).
 
-    A real list item outside a table reads with its marker (``- item``, ``1. item``,
-    indented by nesting level), the way a heading reads with ``#``, so text read from
-    a doc can be written back without losing its lists.
+    A real top-level bulleted list item outside a table reads as ``- item``, the way a
+    heading reads with ``#``, so text read from a doc can be written back without
+    losing its lists. Numbered and nested items read as plain text, since the write
+    paths cannot make them.
     """
     lines: list[str] = []
-    ordered_counters: dict[tuple[str, int], int] = {}
-    level_marker_widths: dict[int, int] = {}
     for structural in content:
         if "paragraph" in structural:
             p = structural["paragraph"]
@@ -601,13 +614,9 @@ def _render_structural_content(
                     "HEADING_4": "#### ",
                 }.get(style, "")
             rendered = _render_paragraph_runs(p.get("elements", []), links, suggestions, inherited_deletion_ids=p_del_ids)
-            if not inline and not prefix and isinstance(bullet, dict) and rendered:
-                prefix = _list_item_prefix(bullet, lists_map or {}, ordered_counters, level_marker_widths)
-                if prefix.endswith(LIST_MARKER) and rendered.startswith(LIST_MARKER):
-                    rendered = rendered[len(LIST_MARKER) :]
-            elif not isinstance(bullet, dict):
-                ordered_counters.clear()
-                level_marker_widths.clear()
+            if not inline and not prefix and rendered and _is_top_level_unordered(bullet, lists_map or {}):
+                prefix = LIST_MARKER
+                rendered = rendered.removeprefix(LIST_MARKER)
             if inline:
                 if rendered:
                     lines.append(rendered)
@@ -1187,6 +1196,16 @@ def _render_accepted_paragraph_runs(
     if escape_line_starts and rendered:
         rendered = "\n".join(_escape_line_start(line) for line in rendered.split("\n"))
     return rendered
+
+
+def _is_top_level_unordered(bullet: Any, lists_map: dict[str, Any]) -> bool:
+    """True for a real list item at nesting level 0 whose list is bulleted, not numbered."""
+    if not isinstance(bullet, dict) or int(bullet.get("nestingLevel") or 0) != 0:
+        return False
+    list_def = lists_map.get(str(bullet.get("listId") or ""))
+    levels = ((list_def or {}).get("listProperties") or {}).get("nestingLevels") or [] if isinstance(list_def, dict) else []
+    glyph_type = str(levels[0].get("glyphType") or "") if levels and isinstance(levels[0], dict) else ""
+    return glyph_type not in _ORDERED_GLYPH_TYPES
 
 
 def _list_item_prefix(
