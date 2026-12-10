@@ -68,6 +68,11 @@ def _with_output_state(data: dict[str, Any], state: str = "ok") -> dict[str, Any
     return {"output_state": state, **data}
 
 
+def _edit_write_mode(mode: str) -> str:
+    """Map an edit command's --mode to the client's write mode: auto follows the doc's tag, edit forces EDIT."""
+    return "AUTO" if mode == "auto" else "EDIT"
+
+
 def _default_folder(explicit: str | None) -> str | None:
     return explicit or os.environ.get("NN_GDOCS_DEFAULT_FOLDER")
 
@@ -641,7 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     # suggest-replace / edit-replace
     for name, mode_desc in [
         ("suggest-replace", "Submit a native Suggested Edit replacing text."),
-        ("edit-replace", "Directly replace live text (writeMode=EDIT)."),
+        ("edit-replace", "Replace live text directly (a Suggested Edit on a #suggest doc unless --mode edit)."),
     ]:
         rp = sub.add_parser(
             name,
@@ -653,6 +658,13 @@ def build_parser() -> argparse.ArgumentParser:
         rp.add_argument("--replace", required=True, help="Replacement text.")
         rp.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
         rp.add_argument("--tab", help="Optional tab ID or title.")
+        if name == "edit-replace":
+            rp.add_argument(
+                "--mode",
+                choices=("auto", "edit"),
+                default="auto",
+                help="auto (default): a Suggested Edit if the doc's header carries #suggest, else a direct edit. edit: always direct; only for a direct edit the user approved on a #suggest doc.",
+            )
         rp.add_argument(
             "--no-preserve-link",
             action="store_true",
@@ -667,7 +679,7 @@ def build_parser() -> argparse.ArgumentParser:
     # suggest-insert / edit-insert
     for name, mode_desc in [
         ("suggest-insert", "Submit a native Suggested Insertion after anchor text."),
-        ("edit-insert", "Directly insert text after anchor text (writeMode=EDIT)."),
+        ("edit-insert", "Insert text after anchor text directly (a Suggested Edit on a #suggest doc unless --mode edit)."),
     ]:
         ins = sub.add_parser(
             name,
@@ -679,6 +691,13 @@ def build_parser() -> argparse.ArgumentParser:
         ins.add_argument("--text", required=True, help="Text to insert.")
         ins.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
         ins.add_argument("--tab", help="Optional tab ID or title.")
+        if name == "edit-insert":
+            ins.add_argument(
+                "--mode",
+                choices=("auto", "edit"),
+                default="auto",
+                help="auto (default): a Suggested Edit if the doc's header carries #suggest, else a direct edit. edit: always direct; only for a direct edit the user approved on a #suggest doc.",
+            )
         ins.add_argument(
             "--dry-run",
             action="store_true",
@@ -695,6 +714,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--text", required=True, help="Text to append.")
     ap.add_argument("--suggest", action="store_true", help="Append as a Suggested Edit instead of live edit.")
     ap.add_argument("--tab", help="Optional tab ID or title.")
+    ap.add_argument(
+        "--mode",
+        choices=("auto", "edit"),
+        default="auto",
+        help="auto (default): a Suggested Edit if the doc's header carries #suggest, else a direct edit. edit: always direct; only for a direct edit the user approved on a #suggest doc.",
+    )
     ap.add_argument(
         "--dry-run",
         action="store_true",
@@ -999,7 +1024,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 )
             )
         elif args.command in ("suggest-replace", "edit-replace"):
-            mode = "SUGGEST" if args.command == "suggest-replace" else "EDIT"
+            mode = "SUGGEST" if args.command == "suggest-replace" else _edit_write_mode(args.mode)
             res = client.replace_text(
                 args.doc,
                 find=args.find,
@@ -1012,7 +1037,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command in ("suggest-insert", "edit-insert"):
-            mode = "SUGGEST" if args.command == "suggest-insert" else "EDIT"
+            mode = "SUGGEST" if args.command == "suggest-insert" else _edit_write_mode(args.mode)
             res = client.insert_after(
                 args.doc,
                 after=args.after,
@@ -1027,7 +1052,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             res = client.append_text(
                 args.doc,
                 text=args.text,
-                write_mode="SUGGEST" if args.suggest else "EDIT",
+                write_mode="SUGGEST" if args.suggest else _edit_write_mode(args.mode),
                 tab_id=args.tab,
                 dry_run=args.dry_run,
             )

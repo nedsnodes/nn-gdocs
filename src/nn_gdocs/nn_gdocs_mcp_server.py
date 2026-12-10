@@ -313,9 +313,14 @@ def gdocs_edit_replace(
     occurrence: int = 1,
     tab_id: str | None = None,
     preserve_link: bool = True,
+    mode: Literal["auto", "edit"] = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Directly replace live text (writeMode=EDIT) and stamp the header ``#last-edit`` date when present.
+    """Replace live text directly and stamp the header ``#last-edit`` date when present.
+
+    ``mode="auto"`` (default) follows the doc's header tag: on a #suggest doc the change is made as a
+    Suggested Edit, and ``write_mode`` and ``mode_reason`` in the result say so. Pass ``mode="edit"`` only
+    for a direct edit the user approved on a #suggest doc.
 
     Supports inline ``[Title](https://...)`` links. When ``preserve_link=True`` (default),
     replacing a uniformly linked span keeps its existing URL—pass ``preserve_link=False``
@@ -326,7 +331,7 @@ def gdocs_edit_replace(
             doc_id_or_url,
             find=find,
             replace=replace,
-            write_mode="EDIT",
+            write_mode="AUTO" if mode == "auto" else "EDIT",
             occurrence=occurrence,
             tab_id=tab_id,
             preserve_link=preserve_link,
@@ -341,15 +346,21 @@ def gdocs_edit_insert(
     text: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    mode: Literal["auto", "edit"] = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Directly insert live text after ``after`` (writeMode=EDIT; stamps header ``#last-edit`` when present)."""
+    """Insert live text directly after ``after`` (stamps header ``#last-edit`` when present).
+
+    ``mode="auto"`` (default) follows the doc's header tag: on a #suggest doc the change is made as a
+    Suggested Edit, and ``write_mode`` and ``mode_reason`` in the result say so. Pass ``mode="edit"`` only
+    for a direct edit the user approved on a #suggest doc.
+    """
     with _client() as client:
         return client.insert_after(
             doc_id_or_url,
             after=after,
             text=text,
-            write_mode="EDIT",
+            write_mode="AUTO" if mode == "auto" else "EDIT",
             occurrence=occurrence,
             tab_id=tab_id,
             dry_run=dry_run,
@@ -362,14 +373,20 @@ def gdocs_edit_append(
     text: str,
     as_suggestion: bool = False,
     tab_id: str | None = None,
+    mode: Literal["auto", "edit"] = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Append text to the end of a doc/tab (live edit stamps header ``#last-edit`` when present; ``as_suggestion=True`` leaves it untouched)."""
+    """Append text to the end of a doc/tab (live edit stamps header ``#last-edit`` when present; ``as_suggestion=True`` leaves it untouched).
+
+    ``mode="auto"`` (default) follows the doc's header tag: on a #suggest doc the change is made as a
+    Suggested Edit, and ``write_mode`` and ``mode_reason`` in the result say so. Pass ``mode="edit"`` only
+    for a direct edit the user approved on a #suggest doc.
+    """
     with _client() as client:
         return client.append_text(
             doc_id_or_url,
             text=text,
-            write_mode="SUGGEST" if as_suggestion else "EDIT",
+            write_mode="SUGGEST" if as_suggestion else ("AUTO" if mode == "auto" else "EDIT"),
             tab_id=tab_id,
             dry_run=dry_run,
         ).model_dump()

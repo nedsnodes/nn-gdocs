@@ -12,7 +12,7 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from nn_gdocs.nn_gdocs_errors import TargetNotFoundError
 
@@ -757,6 +757,42 @@ def _header_line_without_rule(body_content: list[dict[str, Any]]) -> list[dict[s
         if _HEADER_LINE_START_RE.match(text) and _HEADER_TAG_RE.search(text):
             return [el]
     return []
+
+
+ChangeMode = Literal["auto", "edit", "suggest"]
+_SUGGEST_TAG_RE = re.compile(r"(?<![\w-])#suggest(?![\w-])")
+
+
+def resolve_write_mode(raw: dict[str, Any], mode: ChangeMode, tab_id: str | None, tab_id_only: bool) -> tuple[str, str]:
+    """Pick EDIT or SUGGEST: an explicit mode wins; "auto" reads the doc's header line for #suggest (else #edit)."""
+    if mode == "edit":
+        return "EDIT", "mode=edit was passed"
+    if mode == "suggest":
+        return "SUGGEST", "mode=suggest was passed"
+    doc_tab, _ = select_tab(raw, tab_id=tab_id, id_only=tab_id_only)
+    body = doc_tab.get("body", {}).get("content", [])
+    # The header block ends at the first horizontal rule. Without one, the header is the doc's metadata line: the
+    # first of the first few paragraphs that starts with "Index:" or "Owner:" and carries a #tag. Body prose never
+    # counts, even near the top, since it may mention #suggest (as an instructions doc's rules or a checkpoint
+    # doc's notes do). Accepted text only, so a pending suggestion can neither add nor hide the tag.
+    header_block = _extract_header_elements(body)
+    if header_block:
+        text, *_ = _build_char_index_map_with_links(header_block, skip_suggested_insertions=True)
+    else:
+        text = _header_line_text([el for el in body if "paragraph" in el][:_MAX_HEADER_PARAGRAPHS])
+    if _SUGGEST_TAG_RE.search(text):
+        return "SUGGEST", "the doc's header carries #suggest"
+    return "EDIT", "the doc's header has no #suggest tag, so #edit (the default) applies"
+
+
+def _header_line_text(paragraphs: list[dict[str, Any]]) -> str:
+    """Return the accepted text of the first "Index:"/"Owner:" line carrying a #tag, or "" when there is none."""
+    for el in paragraphs:
+        text, *_ = _build_char_index_map_with_links([el], skip_suggested_insertions=True)
+        text = text.strip()
+        if _HEADER_LINE_START_RE.match(text) and _HEADER_TAG_RE.search(text):
+            return text
+    return ""
 
 
 def _has_rule_near_top(body_content: list[dict[str, Any]]) -> bool:
