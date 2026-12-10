@@ -240,7 +240,7 @@ def plan_doc_changes(
                     plan.results.append(_refuse(i, op, "invalid", "find must be a non-empty string"))
                     continue
                 # The same positions find_text_range counts, a read's "- item" matching a real list item included.
-                hits, matched = find_needle_positions(full_text, char_starts, find, bullet_starts)
+                hits = find_needle_positions(full_text, char_starts, find, bullet_starts)
                 occurrence = change.get("occurrence")
                 if occurrence is not None and (not isinstance(occurrence, int) or isinstance(occurrence, bool) or occurrence < 1):
                     plan.results.append(_refuse(i, op, "invalid", f"occurrence must be a whole number from 1 up, not {occurrence!r}"))
@@ -249,7 +249,7 @@ def plan_doc_changes(
                     plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} is not in the doc as it reads now"))
                     continue
                 if occurrence is None and len(hits) > 1:
-                    matches = [_snippet(full_text, p, len(matched)) for p in hits[:3]]
+                    matches = [_snippet(full_text, p, n) for p, n in hits[:3]]
                     reason = f"find text {find!r} occurs {len(hits)} times; pass occurrence (1-based) or a longer find"
                     plan.results.append(_refuse(i, op, "ambiguous", reason, matches=matches))
                     continue
@@ -258,7 +258,7 @@ def plan_doc_changes(
                     plan.results.append(_refuse(i, op, "not_found", f"find text {find!r} occurs {len(hits)} times, so occurrence {nth} does not exist"))
                     continue
                 target = find_text_range(raw, find, occurrence=nth, tab_id=tab_id, tab_id_only=tab_id_only, skip_suggested_insertions=is_edit)
-                pos = hits[nth - 1]
+                pos, match_len = hits[nth - 1]
                 if op == "insert_after":
                     span = (target.end_index, target.end_index)
                     place = paragraph_at(raw, target.end_index, tab_id=tab_id, tab_id_only=tab_id_only)
@@ -266,7 +266,7 @@ def plan_doc_changes(
                         target, text, write_mode=write_mode, at_paragraph_start=place.at_start, at_paragraph_end=place.at_text_end
                     )["requests"]
                     new_text = parse_write_text(text, first_line_starts_paragraph=place.at_start)[0]
-                    loc = _Located([i], *span, reqs, text_pos=pos + len(matched), new_text=new_text)
+                    loc = _Located([i], *span, reqs, text_pos=pos + match_len, new_text=new_text)
                 elif op == "replace":
                     span = (target.start_index, target.end_index)
                     at_start = paragraph_at(raw, target.start_index, tab_id=tab_id, tab_id_only=tab_id_only).at_start
@@ -280,7 +280,7 @@ def plan_doc_changes(
                         at_paragraph_end=at_end,
                     )["requests"]
                     new_text = parse_write_text(text, first_line_starts_paragraph=at_start)[0]
-                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=len(matched), new_text=new_text)
+                    loc = _Located([i], *span, reqs, text_pos=pos, old_len=match_len, new_text=new_text)
                 elif op == "table_row_insert":
                     loc = _plan_table_row_insert(body, target.start_index, cells, i, tab=resolved_tab, char_starts=char_starts)
                     span = (loc.start, loc.end)

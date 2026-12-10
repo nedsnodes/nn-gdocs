@@ -2733,9 +2733,9 @@ class GoogleDocsClient:
         by others and is not a safety guarantee on its own.
 
         Preserves everything up to and including the first horizontal rule (keeping the
-        header block intact) and replaces only the body below it. Note: ``- `` list items
-        stay literal text (no native bullets), tables are not supported, and comments
-        anchored in the old body become orphaned.
+        header block intact) and replaces only the body below it. Line-start ``- `` lines
+        become real bullets with 6 pt below (nested and numbered list lines stay literal),
+        tables are not supported, and comments anchored in the old body become orphaned.
         """
         if not isinstance(expected_revision_id, str) or not expected_revision_id.strip():
             raise ValueError("replace_all requires a non-empty expected_revision_id from a recent read.")

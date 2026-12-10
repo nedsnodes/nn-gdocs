@@ -1455,10 +1455,12 @@ def test_find_falls_back_to_a_real_list_item_only_where_one_starts() -> None:
 
 def test_find_needle_positions_prefers_a_literal_dash_and_checks_every_marked_line() -> None:
     starts = list(range(1, 30))
-    assert find_needle_positions("x - foo\n", starts, "- foo", frozenset()) == ([2], "- foo")
+    assert find_needle_positions("x - foo\n", starts, "- foo", frozenset()) == [(2, 5)]
     # "a\nb": line 0 starts at doc index 1 (a bullet), line 1 at index 3 (not one).
-    assert find_needle_positions("a\nb\n", starts, "- a\n- b", frozenset({1})) == ([], "- a\n- b")
-    assert find_needle_positions("a\nb\n", starts, "- a\n- b", frozenset({1, 3})) == ([0], "a\nb")
+    assert find_needle_positions("a\nb\n", starts, "- a\n- b", frozenset({1})) == []
+    assert find_needle_positions("a\nb\n", starts, "- a\n- b", frozenset({1, 3})) == [(0, 3)]
+    # An old literal "- foo" paragraph and a real list item "foo" both count, in document order.
+    assert find_needle_positions("- foo\nfoo\n", starts, "- foo", frozenset({7})) == [(0, 5), (6, 3)]
 
 
 def test_paragraph_at_reports_paragraph_start_and_bullet() -> None:

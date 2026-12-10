@@ -325,21 +325,21 @@ def find_text_range(
         skip_suggested_insertions=skip_suggested_insertions,
     )
 
-    hits, needle = find_needle_positions(full_text, starts, needle, bulleted_paragraph_starts(body_content))
-    found_pos = hits[occurrence - 1] if occurrence <= len(hits) else -1
+    hits = find_needle_positions(full_text, starts, needle, bulleted_paragraph_starts(body_content))
+    found_pos, needle_len = hits[occurrence - 1] if occurrence <= len(hits) else (-1, len(needle))
 
     tab_note = f" tab {resolved_tab_id!r}" if resolved_tab_id else ""
     if found_pos == -1:
         raise TargetNotFoundError(f"Text {needle!r} (occurrence {occurrence}) not found in document{tab_note}.")
 
-    if not _is_contiguous_span(found_pos, len(needle), starts, ends, containers):
+    if not _is_contiguous_span(found_pos, needle_len, starts, ends, containers):
         raise ValueError(
             f"Text {needle!r} (occurrence {occurrence}) in document{tab_note} is not a contiguous "
             "span (it crosses a pending deletion, inline object, or table-cell boundary) and was "
             "rejected to avoid modifying unselected content."
         )
 
-    last_char_idx = found_pos + len(needle) - 1
+    last_char_idx = found_pos + needle_len - 1
     span_objs = link_objs[found_pos : last_char_idx + 1]
     first_link = span_objs[0]
     uniform_link = dict(first_link) if first_link is not None and all(obj == first_link for obj in span_objs) else None
@@ -426,35 +426,34 @@ def paragraph_at(
     return ParagraphPlace()
 
 
-def find_needle_positions(full_text: str, starts: list[int], needle: str, bullet_starts: frozenset[int]) -> tuple[list[int], str]:
-    """Every start position of ``needle`` in ``full_text`` (overlaps included), and the needle that matched.
+def find_needle_positions(full_text: str, starts: list[int], needle: str, bullet_starts: frozenset[int]) -> list[tuple[int, int]]:
+    """Every match of ``needle`` in ``full_text`` as (start position, length), in document order, overlaps included.
 
     ``read`` shows a real list item as ``- item`` although the doc text holds only
-    ``item``. A literal hit for a needle that opens with ``- `` counts only at a line
-    start, so prose such as ``well - foo`` never shadows the list item. When no literal
-    hit counts, line-start ``- `` markers are dropped from the needle and a hit counts
-    only if every marked line begins a real list item, so ``- foo`` never lands on the
-    ``foo`` in ``kung foo``. Only when neither form hits does a mid-line literal count.
+    ``item``. So a needle with line-start ``- `` markers matches two ways, counted
+    together: literally, where it begins a line (an old literal ``- item`` paragraph),
+    and with the markers dropped, where every marked line begins a real list item (so
+    ``- foo`` never lands on the ``foo`` in ``kung foo``). Only when neither form hits
+    does a mid-line literal count, so prose such as ``well - foo`` never shadows a
+    list item while ``- b`` in ``a - b`` is still found.
     """
     stripped, marked = split_list_markers(needle)
     every_literal = _all_positions(full_text, needle)
-    literal = [pos for pos in every_literal if pos == 0 or full_text[pos - 1] == "\n"] if 0 in marked else every_literal
-    if literal:
-        return literal, needle
     if not marked or not stripped:
-        return every_literal, needle
+        return [(pos, len(needle)) for pos in every_literal]
+    hits = [(pos, len(needle)) for pos in every_literal if 0 not in marked or pos == 0 or full_text[pos - 1] == "\n"]
     line_offsets, off = [], 0
     for line in stripped.split("\n"):
         line_offsets.append(off)
         off += len(line) + 1
-    hits = [
-        pos
+    hits += [
+        (pos, len(stripped))
         for pos in _all_positions(full_text, stripped)
         if all(pos + line_offsets[n] < len(starts) and starts[pos + line_offsets[n]] in bullet_starts for n in marked)
     ]
     if hits:
-        return hits, stripped
-    return every_literal, needle  # a mid-line literal, such as "- b" in "a - b", still counts last
+        return sorted(hits)
+    return [(pos, len(needle)) for pos in every_literal]
 
 
 def _all_positions(text: str, needle: str) -> list[int]:
