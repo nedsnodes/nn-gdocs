@@ -558,3 +558,11 @@ def test_plan_append_after_a_list_item_does_not_leave_the_new_paragraphs_bullete
     assert [r["status"] for r in plan.results] == ["would_apply"]
     assert any("deleteParagraphBullets" in r for r in plan.requests)
     assert not any("createParagraphBullets" in r for r in plan.requests)
+
+
+def test_table_cell_set_keeps_a_leading_dash_literal() -> None:
+    raw = _table_doc()  # | Tool | Status | / | alpha | live |
+    plan = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "expect": "live", "text": "- x"}])
+    assert plan.results[0]["status"] == "would_apply"
+    assert any(r.get("insertText", {}).get("text") == "- x" for r in plan.requests)
+    assert not any("createParagraphBullets" in r for r in plan.requests)

@@ -3161,3 +3161,43 @@ def test_list_restyle_gives_imported_lists_disc_glyphs_and_keeps_nesting_and_num
         {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}}},
         {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
     ]
+
+
+def test_client_append_after_a_list_item_retries_a_revision_conflict_at_the_new_end() -> None:
+    docs = [
+        _bullet_doc(("Intro\n", False), ("last item\n", True)),
+        _bullet_doc(("Intro\n", False), ("last item\n", True), ("posted meanwhile\n", False)),
+    ]
+    posts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=docs[min(len(posts), 1)])
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            posts.append(json.loads(request.content.decode("utf-8")))
+            if len(posts) == 1:
+                return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-3"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+    client.append_text("DOC12345678901234567", text="\n[header] entry", write_mode="EDIT")
+    assert len(posts) == 2
+    assert posts[0]["requests"][0]["insertText"]["location"] == {"index": 16}
+    # Rebuilt from the re-read: the last paragraph is now plain, so the retry appends unpinned at the end.
+    assert "endOfSegmentLocation" in posts[1]["requests"][0]["insertText"]
+    assert not any("deleteParagraphBullets" in r for r in posts[1]["requests"])
+
+
+def test_client_append_gives_up_after_repeated_revision_conflicts() -> None:
+    posts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_bullet_doc(("Intro\n", False), ("last item\n", True)))
+        posts.append(1)
+        return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+
+    with pytest.raises(RevisionConflictError):
+        _make_mock_client(handler).append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
+    assert len(posts) == 3

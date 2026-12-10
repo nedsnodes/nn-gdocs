@@ -55,6 +55,7 @@ TRASH_APPROVED_BY_USER_LOG = Path.home() / ".local" / "state" / "nn-gdocs" / "tr
 _MAX_FOLDER_DEPTH = 32
 # The user's list style: real bullets with half a line (6 pt) below each item.
 LIST_BULLET_PRESET = "BULLET_DISC_CIRCLE_SQUARE"
+APPEND_REVISION_CONFLICT_ATTEMPTS = 3
 LIST_NUMBERED_PRESET = "NUMBERED_DECIMAL_ALPHA_ROMAN"
 _DISC_GLYPH = "\u25cf"
 _ORDERED_GLYPH_TYPES = frozenset({"DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"})
@@ -2364,7 +2365,7 @@ class GoogleDocsClient:
         effective_tab: str | None,
         tab_id_only: bool,
         dry_run: bool,
-    ) -> tuple[dict[str, Any], LastEditStamp | None, bool]:
+    ) -> tuple[dict[str, Any], LastEditStamp | None]:
         end_idx, _ = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)
         place = paragraph_at(raw, end_idx, tab_id=effective_tab, tab_id_only=tab_id_only)
         at_start, ends_in_list_item = place.at_start, place.bulleted
@@ -2387,7 +2388,6 @@ class GoogleDocsClient:
             _, resolved_tab = select_tab(raw, tab_id=effective_tab, id_only=tab_id_only)
             payload = build_append_requests(text, write_mode=write_mode, tab_id=resolved_tab)
         stamp_info: LastEditStamp | None = None
-        pinned_only_for_stamp = False
         if write_mode == "EDIT":
             stamp_info, stamp_range, stamp_reqs = plan_last_edit_stamp(
                 raw,
@@ -2405,8 +2405,7 @@ class GoogleDocsClient:
                 )
                 if raw.get("revisionId"):
                     payload.setdefault("writeControl", {})["requiredRevisionId"] = raw["revisionId"]
-                    pinned_only_for_stamp = not base_pinned
-        return payload, stamp_info, pinned_only_for_stamp
+        return payload, stamp_info
 
     def append_text(
         self,
@@ -2420,7 +2419,7 @@ class GoogleDocsClient:
         """Append text to the end of a doc/tab (supports inline ``[label](https://...)`` links)."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
-        payload, stamp_info, pinned_only_for_stamp = self._build_append_payload(
+        payload, stamp_info = self._build_append_payload(
             raw,
             text=text,
             write_mode=write_mode,
@@ -2438,21 +2437,25 @@ class GoogleDocsClient:
                 revision_id=raw.get("revisionId"),
                 last_edit=stamp_info,
             )
-        try:
-            result = self.batch_update(doc_id, payload, map_revision_conflict=pinned_only_for_stamp)
-        except RevisionConflictError:
-            # A plain append only pinned requiredRevisionId for the header #last-edit stamp;
-            # re-read and retry once if a concurrent writer bumped the revision.
-            raw = self.get_raw_doc(doc_id, include_comments=False)
-            payload, stamp_info, _ = self._build_append_payload(
-                raw,
-                text=text,
-                write_mode=write_mode,
-                effective_tab=effective_tab,
-                tab_id_only=tab_id_only,
-                dry_run=False,
-            )
-            result = self.batch_update(doc_id, payload)
+        # An append pins requiredRevisionId whenever it needs indices (links, list lines, a
+        # last list item, the #last-edit stamp). Appends from several agents must not block
+        # one another, so a revision conflict re-reads, rebuilds at the new end and retries.
+        for attempt in range(APPEND_REVISION_CONFLICT_ATTEMPTS):
+            try:
+                result = self.batch_update(doc_id, payload, map_revision_conflict=True)
+                break
+            except RevisionConflictError:
+                if attempt == APPEND_REVISION_CONFLICT_ATTEMPTS - 1:
+                    raise
+                raw = self.get_raw_doc(doc_id, include_comments=False)
+                payload, stamp_info = self._build_append_payload(
+                    raw,
+                    text=text,
+                    write_mode=write_mode,
+                    effective_tab=effective_tab,
+                    tab_id_only=tab_id_only,
+                    dry_run=False,
+                )
         return result.model_copy(update={"last_edit": stamp_info})
 
     def _verify_sole_editor(self, doc_id: str, *, action: str = "replace_all") -> None:
