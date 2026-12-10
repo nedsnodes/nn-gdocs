@@ -3131,7 +3131,7 @@ def test_client_append_pins_an_index_after_a_list_item_and_for_list_lines() -> N
     assert sent[-1]["requests"][0]["insertText"]["text"] == " - tail"
 
 
-def test_list_restyle_gives_imported_lists_disc_glyphs_and_keeps_nesting_and_numbers() -> None:
+def test_list_restyle_gives_bulleted_lists_disc_glyphs_and_leaves_numbered_lists_alone() -> None:
     def para(start: int, end: int, list_id: str | None, level: int = 0) -> dict[str, Any]:
         p: dict[str, Any] = {"elements": []}
         if list_id:
@@ -3155,9 +3155,8 @@ def test_list_restyle_gives_imported_lists_disc_glyphs_and_keeps_nesting_and_num
             "disc": {"listProperties": {"nestingLevels": [{"glyphSymbol": "\u25cf"}]}},
         },
     }
+    # The numbered list is left alone: re-creating it run by run would restart its numbering.
     assert build_list_restyle_requests(raw) == [
-        {"deleteParagraphBullets": {"range": {"startIndex": 12, "endIndex": 14}}},
-        {"createParagraphBullets": {"range": {"startIndex": 12, "endIndex": 14}, "bulletPreset": "NUMBERED_DECIMAL_ALPHA_ROMAN"}},
         {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}}},
         {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
     ]
