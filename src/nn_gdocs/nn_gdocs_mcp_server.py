@@ -513,6 +513,7 @@ def gdocs_entry_post(
     sender: str | None = None,
     tab_id: str | None = None,
     dry_run: bool = False,
+    all_must_act: bool = False,
 ) -> dict[str, Any]:
     """Append a dated addressed entry (``[YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]``) to a coordination doc.
 
@@ -521,7 +522,8 @@ def gdocs_entry_post(
     ``claude``), and required lowercase ``to`` recipient handle(s) (comma-separated string or list).
     Refuses empty bodies and any body line starting with a dated entry header. Pass ``dry_run=True``
     to validate and preview the header without writing. Supports inline ``[Title](https://...)``
-    links in ``text``.
+    links in ``text``. Refuses more than 3 recipients unless ``all_must_act=True``: every addressed
+    agent wakes, so address only the agents who must act on the entry.
     """
     with _client() as client:
         return post_entry(
@@ -532,6 +534,7 @@ def gdocs_entry_post(
             sender=sender,
             tab_id=tab_id,
             dry_run=dry_run,
+            all_must_act=all_must_act,
         )
 
 
