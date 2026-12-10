@@ -535,3 +535,26 @@ def test_several_rows_below_the_same_row_land_in_the_callers_order() -> None:
     assert first_cells == ["three", "two", "one"]  # each new row goes directly below alpha, so the last is written first
     text, _ = __import__("nn_gdocs.change_list_apply", fromlist=["_predict_text"])._predict_text(plan)
     assert "alpha\nlive\none\nnew\ntwo\nnew\nthree\nnew\nAfter." in text
+
+
+def _bulleted(raw: dict[str, Any], *paragraph_numbers: int) -> dict[str, Any]:
+    for n in paragraph_numbers:
+        raw["body"]["content"][n]["paragraph"]["bullet"] = {"listId": "kix.l1"}
+    return raw
+
+
+def test_plan_matches_a_read_list_item_and_keeps_it_a_bullet() -> None:
+    raw = _bulleted(_doc(HEADER_EDIT, "Intro\n", "foo item\n", "Tail\n"), 2)
+    plan = plan_doc_changes(raw, [{"op": "replace", "find": "- foo item", "text": "- bar item"}])
+    assert [r["status"] for r in plan.results] == ["would_apply"]
+    inserted = next(r["insertText"] for r in plan.requests if "insertText" in r and r["insertText"]["text"] == "bar item")
+    bullets = [r["createParagraphBullets"]["range"] for r in plan.requests if "createParagraphBullets" in r]
+    assert bullets and bullets[0]["startIndex"] == inserted["location"]["index"]
+
+
+def test_plan_append_after_a_list_item_does_not_leave_the_new_paragraphs_bulleted() -> None:
+    raw = _bulleted(_doc(HEADER_EDIT, "Intro\n", "last item\n"), 2)
+    plan = plan_doc_changes(raw, [{"op": "append", "text": "\n[header] next entry"}])
+    assert [r["status"] for r in plan.results] == ["would_apply"]
+    assert any("deleteParagraphBullets" in r for r in plan.requests)
+    assert not any("createParagraphBullets" in r for r in plan.requests)

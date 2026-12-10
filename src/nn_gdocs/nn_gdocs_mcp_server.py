@@ -114,6 +114,8 @@ def gdocs_read(
     with section (a heading's words), outline_only (headings only) or tail_chars (the end); outline_only
     with include_comments fetches the threads without re-reading the text. doc_id_or_url may also be a
     doc's exact title in the NN folder; the result then names it in resolved_from_title.
+    A real list item reads as ``- item`` (a heading as ``# ``); every write tool turns a line-start
+    ``- `` into a real bullet, so text you read can be written back as is.
     """
     with _client() as client:
         doc_ref, from_title = client.resolve_doc_title(doc_id_or_url, _folder(None))
@@ -280,6 +282,7 @@ def gdocs_change_list_apply(
     output_state: applied, partly_applied or refused (dry_run reports what a real run would).
     Skip dry_run as a rule: a real run writes only the changes it can place, so fix and resend the refused
     ones. Dry-run only when the changes must land all together or not at all.
+    In text, a line starting ``- `` becomes a real bullet (table cells keep it literal).
     """
     with _client() as client:
         return apply_change_list(client, changes, default_doc=doc_id_or_url, mode=mode, tab_id=tab_id, dry_run=dry_run)
@@ -363,7 +366,7 @@ def gdocs_replace_all(
     tab_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Requires `expected_revision_id` from a recent read and pins `batchUpdate` with `requiredRevisionId`; also runs Drive `revisions.list` as an extra sole-editor check (note: Drive merges Google Docs revisions, so `revisions.list` can miss recent edits by others)."""
+    """Replace body content below the first horizontal rule in one live edit (Markdown headings, `- ` bullets and inline links; nested or numbered list lines stay literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Requires `expected_revision_id` from a recent read and pins `batchUpdate` with `requiredRevisionId`; also runs Drive `revisions.list` as an extra sole-editor check (note: Drive merges Google Docs revisions, so `revisions.list` can miss recent edits by others)."""
     with _client() as client:
         return client.replace_all(
             doc_id_or_url,
