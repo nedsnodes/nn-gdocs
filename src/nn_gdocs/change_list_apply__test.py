@@ -61,12 +61,20 @@ def test_resolve_write_mode_reads_the_whole_header_block_in_accepted_text_only()
     assert resolve_write_mode(_doc("Index: x · #suggest-later\n", HR), "auto", None, False)[0] == "EDIT"
 
 
-def test_resolve_write_mode_without_a_rule_reads_only_the_first_tagged_paragraph() -> None:
+def test_resolve_write_mode_without_a_rule_reads_only_the_index_or_owner_line() -> None:
     header = "Index: NN Working Docs · Status: #placeholder · #edit (Drive only) · #last-edit: 2026-12-08\n"
     rules = "A doc's header tag alone sets edit mode: #edit = direct edits; #suggest = Suggested Edits.\n"
     assert resolve_write_mode(_doc(header, "## Role\n", rules), "auto", None, False)[0] == "EDIT"
     titled = _doc("NN Naming Rules\n", "Index: x · #placeholder · #suggest\n", "Body.\n")
     assert resolve_write_mode(titled, "auto", None, False)[0] == "SUGGEST"
+    owner_first = _doc("Owner: tools-manager · Status: #placeholder · #suggest\n", "Body.\n")
+    assert resolve_write_mode(owner_first, "auto", None, False)[0] == "SUGGEST"
+    # A checkpoint doc with no metadata line: body notes near the top that mention #suggest must not set the mode.
+    no_header = _doc("Last updated: 16:24 · Status: active\n", "0. First Actions\n", "3. DONE as Suggested Edits (both docs #suggest)\n")
+    assert resolve_write_mode(no_header, "auto", None, False) == (
+        "EDIT",
+        "the doc's header has no #suggest tag, so #edit (the default) applies",
+    )
 
 
 def test_plan_orders_writes_from_the_end_so_earlier_indices_stay_valid() -> None:
