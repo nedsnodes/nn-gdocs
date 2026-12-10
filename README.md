@@ -78,6 +78,7 @@ OAuth token JSON files are OS-independent. On a headless Linux server:
 Each agent runs the same local MCP server binary, locked to its own Gmail identity via `NN_GDOCS_ACCOUNT` (and defaulting folder listing / doc creation to `NN_GDOCS_DEFAULT_FOLDER`). Optional env vars:
 - `NN_GDOCS_CONFIG_DIR`: custom config/token directory (default `~/.config/nn-gdocs`).
 - `NN_GDOCS_EXPORT_DIR`: enables writing exported Markdown files over MCP strictly inside this directory (when unset, `gdocs_export_md` returns Markdown inline only).
+- `NN_GDOCS_INSTRUCTIONS_IN_FIRST_RESULT`: `1` adds the server instructions (`src/nn_gdocs/nn_gdocs_mcp__instructions.md`) to the first tool result of each session, as `server_instructions`. Set it only for clients that keep MCP server instructions out of the model's context: Antigravity does; Claude Code and Codex don't.
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`)
 ```json
@@ -87,7 +88,8 @@ Each agent runs the same local MCP server binary, locked to its own Gmail identi
       "command": "/path/to/nn-gdocs-venv/bin/nn-gdocs-mcp",
       "env": {
         "NN_GDOCS_ACCOUNT": "agy",
-        "NN_GDOCS_DEFAULT_FOLDER": "<YOUR_SHARED_FOLDER_ID>"
+        "NN_GDOCS_DEFAULT_FOLDER": "<YOUR_SHARED_FOLDER_ID>",
+        "NN_GDOCS_INSTRUCTIONS_IN_FIRST_RESULT": "1"
       }
     }
   }
