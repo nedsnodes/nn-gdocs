@@ -3200,3 +3200,44 @@ def test_client_append_gives_up_after_repeated_revision_conflicts() -> None:
     with pytest.raises(RevisionConflictError):
         _make_mock_client(handler).append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
     assert len(posts) == 3
+
+
+def test_auto_write_mode_follows_the_header_tag_and_explicit_edit_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    docs = {
+        "suggest": _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #suggest\n"),
+        "edit": _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n"),
+        "untagged": _build_header_doc("Plain first line\n", with_hr=False),
+    }
+    current = {"doc": docs["suggest"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=current["doc"])
+        sent.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+
+    client = _make_mock_client(handler)
+
+    # A #suggest doc: every AUTO write becomes a Suggested Edit, with no #last-edit stamp, and says why.
+    for call in (
+        lambda: client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="AUTO"),
+        lambda: client.insert_after("DOC12345678901234567", after="alpha", text=" gamma", write_mode="AUTO"),
+        lambda: client.append_text("DOC12345678901234567", text="tail", write_mode="AUTO"),
+    ):
+        res = call()
+        assert res.write_mode == "SUGGEST"
+        assert res.mode_reason == "the doc's header carries #suggest"
+        assert res.last_edit is None
+    assert [body["writeControl"]["writeMode"] for body in sent] == ["SUGGEST"] * 3
+    # An explicit EDIT is the user-approved override: it stays direct on a #suggest doc and has no mode_reason.
+    res = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT")
+    assert res.mode_reason is None
+    assert res.last_edit is not None and res.last_edit.action == "stamp"
+    # #edit and untagged docs: AUTO edits directly and stamps #last-edit where the header has one.
+    for key in ("edit", "untagged"):
+        current["doc"] = docs[key]
+        res = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="AUTO", dry_run=True)
+        assert res.write_mode == "EDIT"
+        assert res.mode_reason == "the doc's header has no #suggest tag, so #edit (the default) applies"

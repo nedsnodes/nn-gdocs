@@ -344,6 +344,11 @@ def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path,
     assert payload["output_state"] == "error"
 
 
+def _untagged(write_mode: str) -> str:
+    """Resolve the client's AUTO mode as a doc with no #suggest tag would."""
+    return "EDIT" if write_mode == "AUTO" else write_mode
+
+
 def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from nn_gdocs.google_docs_client import LastEditStamp
 
@@ -372,13 +377,13 @@ def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.
             )
 
         def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
-            return self._stamp_result("replace_text", kw, write_mode=kw.get("write_mode", "EDIT"))
+            return self._stamp_result("replace_text", kw, write_mode=_untagged(kw.get("write_mode", "EDIT")))
 
         def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
-            return self._stamp_result("insert_after", kw, write_mode=kw.get("write_mode", "EDIT"))
+            return self._stamp_result("insert_after", kw, write_mode=_untagged(kw.get("write_mode", "EDIT")))
 
         def append_text(self, _doc: str, **kw: Any) -> WriteResult:
-            return self._stamp_result("append_text", kw, write_mode=kw.get("write_mode", "EDIT"))
+            return self._stamp_result("append_text", kw, write_mode=_untagged(kw.get("write_mode", "EDIT")))
 
         def replace_all(self, _doc: str, **kw: Any) -> WriteResult:
             return self._stamp_result("replace_all", kw, write_mode="EDIT")
@@ -414,13 +419,54 @@ def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.
     assert all(kw.get("dry_run") is True for _, kw in recorded)
 
 
+def test_cli_edit_commands_follow_the_tag_unless_mode_edit(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    sent: list[tuple[str, str]] = []
+
+    class _ModeStub(_StubClient):
+        def _record(self, name: str, kw: dict[str, Any]) -> WriteResult:
+            sent.append((name, kw["write_mode"]))
+            return WriteResult(document_id="DOC_1", url="https://docs.google.com/document/d/DOC_1/edit", write_mode="EDIT")
+
+        def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("replace_text", kw)
+
+        def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("insert_after", kw)
+
+        def append_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("append_text", kw)
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", _ModeStub)
+    for argv in (
+        ["edit-replace", "D", "--find", "a", "--replace", "b"],
+        ["edit-insert", "D", "--after", "a", "--text", "b"],
+        ["edit-append", "D", "--text", "b"],
+        ["edit-replace", "D", "--find", "a", "--replace", "b", "--mode", "edit"],
+        ["edit-insert", "D", "--after", "a", "--text", "b", "--mode", "edit"],
+        ["edit-append", "D", "--text", "b", "--mode", "edit"],
+        ["suggest-replace", "D", "--find", "a", "--replace", "b"],
+    ):
+        assert cli.run_nn_gdocs_cli(["-a", "agy", *argv]) == 0
+        capsys.readouterr()
+    assert sent == [
+        ("replace_text", "AUTO"),
+        ("insert_after", "AUTO"),
+        ("append_text", "AUTO"),
+        ("replace_text", "EDIT"),
+        ("insert_after", "EDIT"),
+        ("append_text", "EDIT"),
+        ("replace_text", "SUGGEST"),
+    ]
+
+
 def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pytest.MonkeyPatch) -> None:
     from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
     from nn_gdocs.google_docs_client import LastEditStamp
 
     class _McpStub(_StubClient):
         def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
-            mode = kw.get("write_mode", "EDIT")
+            sent_modes.append(kw["write_mode"])
+            mode = _untagged(kw.get("write_mode", "EDIT"))
             dry = bool(kw.get("dry_run", False))
             return WriteResult(
                 document_id="DOC_1",
@@ -434,6 +480,7 @@ def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pyt
                 ),
             )
 
+    sent_modes: list[str] = []
     monkeypatch.setattr(mcp_mod, "_client", lambda: _McpStub())
     out_edit = mcp_mod.gdocs_edit_replace("DOC_1", find="a", replace="b", dry_run=True)
     assert out_edit["dry_run"] is True
@@ -442,6 +489,8 @@ def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pyt
     out_suggest = mcp_mod.gdocs_suggest_replace("DOC_1", find="a", replace="b", dry_run=True)
     assert out_suggest["dry_run"] is True
     assert out_suggest["last_edit"] is None
+    mcp_mod.gdocs_edit_replace("DOC_1", find="a", replace="b", mode="edit", dry_run=True)
+    assert sent_modes == ["AUTO", "SUGGEST", "EDIT"]
 
 
 def test_export_incompatible_flags_refused_in_cli_and_mcp(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

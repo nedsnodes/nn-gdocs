@@ -31,6 +31,7 @@ from nn_gdocs.doc_text_index import (
     paragraph_at,
     render_accepted_markdown,
     render_document_markdown,
+    resolve_write_mode,
     select_tab,
     split_list_markers,
     utf16_len,
@@ -99,6 +100,8 @@ _ALLOWLISTED_API_REASONS: set[str] = {
 }
 
 WriteMode = Literal["EDIT", "SUGGEST"]
+# "AUTO" reads the doc's header tag on the write's own read: #suggest gives SUGGEST, anything else EDIT.
+RequestedWriteMode = Literal["EDIT", "SUGGEST", "AUTO"]
 
 
 def extract_doc_and_tab(doc_id_or_url: str) -> tuple[str, str | None]:
@@ -192,6 +195,14 @@ class LastEditStamp(BaseModel):
     stamped: bool = False
 
 
+def _pick_write_mode(raw: dict[str, Any], requested: RequestedWriteMode, tab_id: str | None, tab_id_only: bool) -> tuple[WriteMode, str | None]:
+    """Return the write mode to use and, for AUTO, why: AUTO follows the doc's #edit/#suggest header tag."""
+    if requested != "AUTO":
+        return requested, None
+    mode, reason = resolve_write_mode(raw, "auto", tab_id, tab_id_only)
+    return ("SUGGEST" if mode == "SUGGEST" else "EDIT"), reason
+
+
 class WriteResult(BaseModel):
     output_state: str = "ok"
     changed: bool = True
@@ -203,6 +214,7 @@ class WriteResult(BaseModel):
     comment_update_state: str | None = None
     replies: list[dict[str, Any]] = []
     last_edit: LastEditStamp | None = None
+    mode_reason: str | None = None  # set when the mode was picked from the doc's tag (AUTO)
 
 
 def _local_today_iso() -> str:
@@ -2242,7 +2254,7 @@ class GoogleDocsClient:
         *,
         find: str,
         replace: str,
-        write_mode: WriteMode = "SUGGEST",
+        write_mode: RequestedWriteMode = "SUGGEST",
         occurrence: int = 1,
         tab_id: str | None = None,
         preserve_link: bool = True,
@@ -2251,6 +2263,7 @@ class GoogleDocsClient:
         """Replace text either as a native Suggested Edit (default) or direct Edit."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
+        write_mode, mode_reason = _pick_write_mode(raw, write_mode, effective_tab, tab_id_only)
         target = find_text_range(
             raw,
             find,
@@ -2293,9 +2306,10 @@ class GoogleDocsClient:
                 write_mode=write_mode,
                 revision_id=raw.get("revisionId"),
                 last_edit=stamp_info,
+                mode_reason=mode_reason,
             )
         result = self.batch_update(doc_id, payload)
-        return result.model_copy(update={"last_edit": stamp_info})
+        return result.model_copy(update={"last_edit": stamp_info, "mode_reason": mode_reason})
 
     def insert_after(
         self,
@@ -2303,7 +2317,7 @@ class GoogleDocsClient:
         *,
         after: str,
         text: str,
-        write_mode: WriteMode = "SUGGEST",
+        write_mode: RequestedWriteMode = "SUGGEST",
         occurrence: int = 1,
         tab_id: str | None = None,
         dry_run: bool = False,
@@ -2311,6 +2325,7 @@ class GoogleDocsClient:
         """Insert text immediately after ``after`` as a Suggested Edit (default) or direct Edit."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
+        write_mode, mode_reason = _pick_write_mode(raw, write_mode, effective_tab, tab_id_only)
         anchor = find_text_range(
             raw,
             after,
@@ -2352,9 +2367,10 @@ class GoogleDocsClient:
                 write_mode=write_mode,
                 revision_id=raw.get("revisionId"),
                 last_edit=stamp_info,
+                mode_reason=mode_reason,
             )
         result = self.batch_update(doc_id, payload)
-        return result.model_copy(update={"last_edit": stamp_info})
+        return result.model_copy(update={"last_edit": stamp_info, "mode_reason": mode_reason})
 
     def _build_append_payload(
         self,
@@ -2412,13 +2428,14 @@ class GoogleDocsClient:
         doc_id_or_url: str,
         *,
         text: str,
-        write_mode: WriteMode = "EDIT",
+        write_mode: RequestedWriteMode = "EDIT",
         tab_id: str | None = None,
         dry_run: bool = False,
     ) -> WriteResult:
         """Append text to the end of a doc/tab (supports inline ``[label](https://...)`` links)."""
         doc_id, effective_tab, tab_id_only = self._resolve_doc_and_tab(doc_id_or_url, tab_id)
         raw = self.get_raw_doc(doc_id, include_comments=False)
+        write_mode, mode_reason = _pick_write_mode(raw, write_mode, effective_tab, tab_id_only)
         payload, stamp_info = self._build_append_payload(
             raw,
             text=text,
@@ -2436,6 +2453,7 @@ class GoogleDocsClient:
                 write_mode=write_mode,
                 revision_id=raw.get("revisionId"),
                 last_edit=stamp_info,
+                mode_reason=mode_reason,
             )
         # An append pins requiredRevisionId whenever it needs indices (links, list lines, a
         # last list item, the #last-edit stamp). Appends from several agents must not block
@@ -2456,7 +2474,7 @@ class GoogleDocsClient:
                     tab_id_only=tab_id_only,
                     dry_run=False,
                 )
-        return result.model_copy(update={"last_edit": stamp_info})
+        return result.model_copy(update={"last_edit": stamp_info, "mode_reason": mode_reason})
 
     def _verify_sole_editor(self, doc_id: str, *, action: str = "replace_all") -> None:
         """Extra check: refuse if Drive ``revisions.list`` names another account on ``doc_id``.
