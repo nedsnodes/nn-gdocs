@@ -1878,7 +1878,7 @@ class GoogleDocsClient:
             extract_doc_and_tab(doc_id_or_url)
             return doc_id_or_url, None
         except ValueError:
-            if "/" in doc_id_or_url:
+            if "://" in doc_id_or_url or "docs.google.com" in doc_id_or_url:
                 raise  # A malformed URL keeps its own error; only plain text is looked up as a title.
         title = doc_id_or_url.strip()
         if not folder_id_or_url:

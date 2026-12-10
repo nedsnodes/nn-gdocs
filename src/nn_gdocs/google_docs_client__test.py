@@ -2879,7 +2879,7 @@ _DOC_MIME = "application/vnd.google-apps.document"
 
 def test_resolve_doc_title_passes_ids_and_urls_through_without_listing() -> None:
     client, listed = _title_client([])
-    doc_id = "1u8w3yuX_UMCTFVzVf_F_ldr-xXxpOmq8pCixBHuv6O0"
+    doc_id = "DOC_ID_FOR_TEST_0123456789"
     assert client.resolve_doc_title(doc_id, "FOLDER") == (doc_id, None)
     url = f"https://docs.google.com/document/d/{doc_id}/edit"
     assert client.resolve_doc_title(url, "FOLDER") == (url, None)
@@ -2920,5 +2920,10 @@ def test_resolve_doc_title_needs_a_folder_and_surfaces_listing_errors() -> None:
 def test_resolve_doc_title_keeps_a_malformed_urls_own_error() -> None:
     client, listed = _title_client([])
     with pytest.raises(ValueError, match="Tab selector in URL must not be empty"):
-        client.resolve_doc_title("https://docs.google.com/document/d/1u8w3yuX_UMCTFVzVf_F_ldr-xXxpOmq8pCixBHuv6O0/edit?tab=", "FOLDER")
+        client.resolve_doc_title("https://docs.google.com/document/d/DOC_ID_FOR_TEST_0123456789/edit?tab=", "FOLDER")
     assert listed == []
+
+
+def test_resolve_doc_title_looks_up_a_title_containing_a_slash() -> None:
+    client, _ = _title_client([{"id": "ID_CICD", "name": "CI/CD notes", "mimeType": _DOC_MIME}])
+    assert client.resolve_doc_title("CI/CD notes", "FOLDER") == ("ID_CICD", "CI/CD notes")
