@@ -1319,12 +1319,12 @@ def test_build_replace_all_requests_handles_headings_fences_links_and_empty_body
 
 def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revision() -> None:
     sent_payloads: list[dict[str, Any]] = []
-    rev_editors = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
+    rev_editors = [{"id": "1", "lastModifyingUser": {"displayName": "agy Agent", "emailAddress": "agy@example.com"}}]
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if request.method == "GET" and "userinfo" in url:
-            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Lerner"})
+            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Agent"})
         if request.method == "GET" and "/revisions" in url:
             return httpx.Response(200, json={"revisions": rev_editors})
         if request.method == "GET":
@@ -1366,8 +1366,8 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
     assert sent_payloads == []
 
     # 1. Fail closed when another account edited any revision
-    rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "Ned Lerner", "emailAddress": "ned@example.com"}})
-    with pytest.raises(PermissionError, match="Ned Lerner <ned@example.com>"):
+    rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "The User", "emailAddress": "user@example.com"}})
+    with pytest.raises(PermissionError, match="The User <user@example.com>"):
         client.replace_all("DOC12345678901234567", text="Wipe attempt", expected_revision_id="rev-current")
     assert sent_payloads == []
 
@@ -1379,7 +1379,7 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
 
     # 3. Sole-editor revisions.list shows ONLY caller (simulating Drive merged revision),
     #    yet documents.get revisionId has moved -> refused with RevisionConflictError (including --dry-run)!
-    rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
+    rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Agent", "emailAddress": "agy@example.com"}}]
     with pytest.raises(RevisionConflictError, match="Revision mismatch"):
         client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
     with pytest.raises(RevisionConflictError, match="Revision mismatch"):
@@ -2605,7 +2605,7 @@ def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
 @pytest.mark.parametrize(
     ("meta", "revisions", "reason"),
     [
-        ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, _MY_REVS, "does not own it (owner: ned@example.com)"),
+        ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "user@example.com"}]}, _MY_REVS, "does not own it (owner: user@example.com)"),
         ({**_MINE, "driveId": "0AShared"}, _MY_REVS, "shared drive"),
         ({**_MINE, "mimeType": "application/vnd.google-apps.folder"}, _MY_REVS, "not a Google Doc"),
         ({**_MINE, "mimeType": None}, _MY_REVS, "not a Google Doc"),
@@ -2614,8 +2614,8 @@ def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
         ({**_MINE, "capabilities": {}}, _MY_REVS, "cannot trash it"),
         (
             _MINE,
-            [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "Ned", "emailAddress": "ned@example.com"}}],
-            "edited by other account(s) (Ned <ned@example.com>)",
+            [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "User", "emailAddress": "user@example.com"}}],
+            "edited by other account(s) (User <user@example.com>)",
         ),
         (_MINE, [{"id": "1", "lastModifyingUser": {"emailAddress": "agy@example.com"}}, *_MY_REVS], "edited by other account(s)"),
         (_MINE, [], "no revision history"),
@@ -2658,7 +2658,7 @@ def test_trash_doc_refuses_a_doc_in_the_nn_folder_without_a_throwaway_title(pare
     sent: list[httpx.Request] = []
     with pytest.raises(SoleEditorRefusedError, match="it is in the NN folder and its title does not start with") as exc:
         _trash_client({**_MINE, "name": name, "parents": parents}, _MY_REVS, sent, folders).trash_doc("DOC1")
-    assert "Ask Ned to trash it through NN User Tasks." in str(exc.value)
+    assert "Ask the user to trash it through NN User Tasks." in str(exc.value)
     assert not [r for r in sent if r.method == "PATCH"]
 
 
@@ -2709,35 +2709,35 @@ def test_trash_doc_refuses_an_invalid_nn_folder_setting(monkeypatch: pytest.Monk
     assert not [r for r in sent if r.method == "PATCH"]
 
 
-_NED_DOC = {**_MINE, "name": "User Tasks", "parents": [_NN]}
-_SHARED_REVS = [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "Ned", "emailAddress": "ned@example.com"}}]
+_USER_DOC = {**_MINE, "name": "User Tasks", "parents": [_NN]}
+_SHARED_REVS = [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "User", "emailAddress": "user@example.com"}}]
 
 
 @pytest.fixture
 def _approved_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    log = tmp_path / "state" / "trash-approved-by-ned.jsonl"
-    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_NED_LOG", log)
+    log = tmp_path / "state" / "trash-approved-by-user.jsonl"
+    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_USER_LOG", log)
     return log
 
 
-def test_trash_doc_approved_by_ned_trashes_an_nn_folder_doc_others_edited_and_logs_first(_approved_log: Path) -> None:
+def test_trash_doc_approved_by_user_trashes_an_nn_folder_doc_others_edited_and_logs_first(_approved_log: Path) -> None:
     sent: list[httpx.Request] = []
-    out = _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="  Yes, trash it  ", expect_title="User Tasks")
+    out = _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="  Yes, trash it  ", expect_title="User Tasks")
     assert out["output_state"] == "trashed" and out["changed"] is True
-    assert out["approved_by_ned"] == "Yes, trash it" and out["log"] == str(_approved_log)
+    assert out["approved_by_user"] == "Yes, trash it" and out["log"] == str(_approved_log)
     assert len([r for r in sent if r.method == "PATCH"]) == 1
     assert not any(r.url.path.endswith("/revisions") for r in sent)
     (line,) = _approved_log.read_text(encoding="utf-8").splitlines()
     entry = json.loads(line)
-    assert entry["document_id"] == "DOC1" and entry["name"] == "User Tasks" and entry["approved_by_ned"] == "Yes, trash it"
+    assert entry["document_id"] == "DOC1" and entry["name"] == "User Tasks" and entry["approved_by_user"] == "Yes, trash it"
     assert entry["account"] and entry["time"].endswith("+00:00")
 
 
-def test_trash_doc_approved_by_ned_dry_run_and_repeat_run_write_nothing(_approved_log: Path) -> None:
+def test_trash_doc_approved_by_user_dry_run_and_repeat_run_write_nothing(_approved_log: Path) -> None:
     sent: list[httpx.Request] = []
-    out = _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", dry_run=True, approved_by_ned="Yes", expect_title="User Tasks")
+    out = _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", dry_run=True, approved_by_user="Yes", expect_title="User Tasks")
     assert out["output_state"] == "would_trash"
-    again = _trash_client({**_NED_DOC, "trashed": True}, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title="User Tasks")
+    again = _trash_client({**_USER_DOC, "trashed": True}, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="Yes", expect_title="User Tasks")
     assert again["output_state"] == "trashed" and again["changed"] is False
     assert not [r for r in sent if r.method == "PATCH"]
     assert not _approved_log.exists()
@@ -2746,18 +2746,18 @@ def test_trash_doc_approved_by_ned_dry_run_and_repeat_run_write_nothing(_approve
 @pytest.mark.parametrize(
     ("meta", "title", "reason"),
     [
-        (_NED_DOC, "User Tasks (old)", "not the expected 'User Tasks (old)'"),
-        (_NED_DOC, "user tasks", "not the expected"),
-        ({**_NED_DOC, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, "User Tasks", "does not own it"),
-        ({**_NED_DOC, "driveId": "0AShared"}, "User Tasks", "shared drive"),
-        ({**_NED_DOC, "mimeType": "application/vnd.google-apps.folder"}, "User Tasks", "not a Google Doc"),
-        ({**_NED_DOC, "capabilities": {"canTrash": False}}, "User Tasks", "cannot trash it"),
+        (_USER_DOC, "User Tasks (old)", "not the expected 'User Tasks (old)'"),
+        (_USER_DOC, "user tasks", "not the expected"),
+        ({**_USER_DOC, "ownedByMe": False, "owners": [{"emailAddress": "user@example.com"}]}, "User Tasks", "does not own it"),
+        ({**_USER_DOC, "driveId": "0AShared"}, "User Tasks", "shared drive"),
+        ({**_USER_DOC, "mimeType": "application/vnd.google-apps.folder"}, "User Tasks", "not a Google Doc"),
+        ({**_USER_DOC, "capabilities": {"canTrash": False}}, "User Tasks", "cannot trash it"),
     ],
 )
-def test_trash_doc_approved_by_ned_still_refuses_on_title_and_owner_rules(_approved_log: Path, meta: dict, title: str, reason: str) -> None:
+def test_trash_doc_approved_by_user_still_refuses_on_title_and_owner_rules(_approved_log: Path, meta: dict, title: str, reason: str) -> None:
     sent: list[httpx.Request] = []
     with pytest.raises(SoleEditorRefusedError, match=re.escape(reason)):
-        _trash_client(meta, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title=title)
+        _trash_client(meta, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="Yes", expect_title=title)
     assert not [r for r in sent if r.method == "PATCH"]
     assert not _approved_log.exists()
 
@@ -2765,25 +2765,25 @@ def test_trash_doc_approved_by_ned_still_refuses_on_title_and_owner_rules(_appro
 @pytest.mark.parametrize(
     ("kwargs", "reason"),
     [
-        ({"approved_by_ned": "Yes"}, "go together"),
+        ({"approved_by_user": "Yes"}, "go together"),
         ({"expect_title": "User Tasks"}, "go together"),
-        ({"approved_by_ned": "   ", "expect_title": "User Tasks"}, "is empty"),
+        ({"approved_by_user": "   ", "expect_title": "User Tasks"}, "is empty"),
     ],
 )
-def test_trash_doc_approved_by_ned_rejects_bad_arguments_before_any_request(kwargs: dict, reason: str) -> None:
+def test_trash_doc_approved_by_user_rejects_bad_arguments_before_any_request(kwargs: dict, reason: str) -> None:
     sent: list[httpx.Request] = []
     with pytest.raises(ValueError, match=reason):
-        _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", **kwargs)
+        _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", **kwargs)
     assert sent == []
 
 
-def test_trash_doc_approved_by_ned_fails_without_trashing_when_the_log_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_trash_doc_approved_by_user_fails_without_trashing_when_the_log_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x", encoding="utf-8")
-    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_NED_LOG", blocker / "log.jsonl")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_USER_LOG", blocker / "log.jsonl")
     sent: list[httpx.Request] = []
     with pytest.raises(OSError):
-        _trash_client(_NED_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_ned="Yes", expect_title="User Tasks")
+        _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="Yes", expect_title="User Tasks")
     assert not [r for r in sent if r.method == "PATCH"]
 
 

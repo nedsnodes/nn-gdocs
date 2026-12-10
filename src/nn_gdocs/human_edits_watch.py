@@ -7,7 +7,7 @@ Claude Code's ``Monitor`` spend zero model tokens and print nothing when quiet.
 On every Drive version change the watcher reads ``SUGGESTIONS_INLINE`` so each
 ``Answer:`` line gets its own change timestamp and concurrent human+agent edits are
 never silently swallowed. Comments and replies emit immediately (settled at once);
-``Answer:`` edits follow Ned's settled rule: an answer settles once a later
+``Answer:`` edits follow the user's settled rule: an answer settles once a later
 ``Answer:`` line below it changes strictly after this answer stopped changing, or the
 doc has been quiet for ``settle_seconds``. Non-answer prose and suggestions flush after
 ``quiet_seconds`` of quiet.
@@ -1268,7 +1268,7 @@ def watch_human_edits(
             prose_dirty = False
             state_changed = True
 
-        # 5. Evaluate Ned's settled rule on all pending answers.
+        # 5. Evaluate the user's settled rule on all pending answers.
         if pending_answers:
             doc_quiet_for_settle = (last_human_change_at is not None) and ((tick_now - last_human_change_at) >= settle_seconds)
             ordered_pending = sorted(pending_answers.values(), key=lambda p: p.index)

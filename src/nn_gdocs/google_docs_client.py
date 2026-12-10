@@ -46,8 +46,8 @@ DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 USERINFO_API = "https://www.googleapis.com/oauth2/v2/userinfo"
 # Inside the NN folder, trash accepts only docs whose titles mark them as an agent's throwaway.
 NN_FOLDER_TRASHABLE_TITLE_PREFIXES = ("NN Test \u2014", "[EXP COPY]")
-# trash's Ned-approved path appends one JSON line here before each trash it makes.
-TRASH_APPROVED_BY_NED_LOG = Path.home() / ".local" / "state" / "nn-gdocs" / "trash-approved-by-ned.jsonl"
+# trash's user-approved path appends one JSON line here before each trash it makes.
+TRASH_APPROVED_BY_USER_LOG = Path.home() / ".local" / "state" / "nn-gdocs" / "trash-approved-by-user.jsonl"
 _MAX_FOLDER_DEPTH = 32
 
 _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
@@ -2346,7 +2346,7 @@ class GoogleDocsClient:
             raise RenameRefusedError(f"Refusing rename of {doc_id} ({old!r}): it is in the trash. Its owner can restore it from Drive Trash first.")
         if (meta.get("capabilities") or {}).get("canRename") is not True:
             raise RenameRefusedError(
-                f"Refusing rename of {doc_id} ({old!r}): Drive says the calling account cannot rename it. Ask its owner (or Ned) to rename it or give this account edit access."
+                f"Refusing rename of {doc_id} ({old!r}): Drive says the calling account cannot rename it. Ask its owner (or the user) to rename it or give this account edit access."
             )
         if not dry_run:
             self._request(
@@ -2363,7 +2363,7 @@ class GoogleDocsClient:
         doc_id_or_url: str,
         *,
         dry_run: bool = False,
-        approved_by_ned: str | None = None,
+        approved_by_user: str | None = None,
         expect_title: str | None = None,
     ) -> dict[str, Any]:
         """Move a doc the calling account created, and only it has edited, to Drive Trash.
@@ -2378,16 +2378,16 @@ class GoogleDocsClient:
         one of ``NN_FOLDER_TRASHABLE_TITLE_PREFIXES``: every Claude agent shares one account,
         so the title stands in for "an agent made it as a throwaway".
 
-        Ned-approved path: pass ``approved_by_ned`` (Ned's words approving the trash, quoted) and
+        user-approved path: pass ``approved_by_user`` (The user's words approving the trash, quoted) and
         ``expect_title`` (the doc's exact current title) together. The doc must still be a Google Doc in
         My Drive that the caller owns and can trash, and its title must match exactly; the NN-folder
-        title rule and the sole-editor check are skipped, since Ned may have edited it. Each real trash
-        on this path first appends a line to ``TRASH_APPROVED_BY_NED_LOG``.
+        title rule and the sole-editor check are skipped, since the user may have edited it. Each real trash
+        on this path first appends a line to ``TRASH_APPROVED_BY_USER_LOG``.
         """
-        if (approved_by_ned is None) != (expect_title is None):
-            raise ValueError("approved_by_ned and expect_title go together: pass both or neither.")
-        if approved_by_ned is not None and not approved_by_ned.strip():
-            raise ValueError("approved_by_ned must quote Ned's approval; it is empty.")
+        if (approved_by_user is None) != (expect_title is None):
+            raise ValueError("approved_by_user and expect_title go together: pass both or neither.")
+        if approved_by_user is not None and not approved_by_user.strip():
+            raise ValueError("approved_by_user must quote the user's approval; it is empty.")
         doc_id = extract_doc_id(doc_id_or_url)
         meta = self._request(
             "GET",
@@ -2409,7 +2409,7 @@ class GoogleDocsClient:
         if expect_title is not None:
             if name != expect_title:
                 raise SoleEditorRefusedError(f"Refusing trash on {doc_id}: its title is {name!r}, not the expected {expect_title!r}.")
-            return self._trash_approved_by_ned(doc_id, meta, approved_by_ned=str(approved_by_ned).strip(), dry_run=dry_run)
+            return self._trash_approved_by_user(doc_id, meta, approved_by_user=str(approved_by_user).strip(), dry_run=dry_run)
         nn_folder = os.environ.get("NN_GDOCS_DEFAULT_FOLDER", "").strip()
         if not nn_folder:
             raise SoleEditorRefusedError(
@@ -2419,7 +2419,7 @@ class GoogleDocsClient:
             raise SoleEditorRefusedError(
                 f"Refusing trash on {doc_id} ({name!r}): it is in the NN folder and its title does not start with "
                 + " or ".join(repr(p) for p in NN_FOLDER_TRASHABLE_TITLE_PREFIXES)
-                + ". Ask Ned to trash it through NN User Tasks."
+                + ". Ask the user to trash it through NN User Tasks."
             )
         result = self._trash_result(doc_id, meta, dry_run=dry_run)
         if meta.get("trashed"):
@@ -2454,25 +2454,25 @@ class GoogleDocsClient:
             json={"trashed": True},
         )
 
-    def _trash_approved_by_ned(self, doc_id: str, meta: dict[str, Any], *, approved_by_ned: str, dry_run: bool) -> dict[str, Any]:
-        """Trash a doc Ned approved trashing: owner rules only, logged before the write."""
+    def _trash_approved_by_user(self, doc_id: str, meta: dict[str, Any], *, approved_by_user: str, dry_run: bool) -> dict[str, Any]:
+        """Trash a doc the user approved trashing: owner rules only, logged before the write."""
         name = meta.get("name")
-        result = {**self._trash_result(doc_id, meta, dry_run=dry_run), "approved_by_ned": approved_by_ned, "log": str(TRASH_APPROVED_BY_NED_LOG)}
+        result = {**self._trash_result(doc_id, meta, dry_run=dry_run), "approved_by_user": approved_by_user, "log": str(TRASH_APPROVED_BY_USER_LOG)}
         if meta.get("trashed"):
             return {**result, "output_state": "trashed", "changed": False}
         if (meta.get("capabilities") or {}).get("canTrash") is not True:
             raise SoleEditorRefusedError(f"Refusing trash on {doc_id} ({name!r}): Drive says the calling account cannot trash it.")
         if dry_run:
             return result
-        TRASH_APPROVED_BY_NED_LOG.parent.mkdir(parents=True, exist_ok=True)
+        TRASH_APPROVED_BY_USER_LOG.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "time": datetime.now(UTC).isoformat(timespec="seconds"),
             "account": self.account,
             "document_id": doc_id,
             "name": name,
-            "approved_by_ned": approved_by_ned,
+            "approved_by_user": approved_by_user,
         }
-        with TRASH_APPROVED_BY_NED_LOG.open("a", encoding="utf-8") as log:
+        with TRASH_APPROVED_BY_USER_LOG.open("a", encoding="utf-8") as log:
             log.write(json.dumps(entry, ensure_ascii=False) + "\n")
         self._patch_trashed(doc_id)
         return result
