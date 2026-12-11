@@ -19,6 +19,7 @@ from nn_gdocs.nn_gdocs_errors import (
     RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 
@@ -115,6 +116,12 @@ class _StubClient:
     def reject_suggestion(self, _doc: str, **_kw: Any) -> WriteResult:
         return self._write("EDIT")
 
+    def accept_suggestions(self, _doc: str, **kw: Any) -> WriteResult:
+        if "suggest.human" in kw["suggestion_ids"]:
+            raise SuggestionAcceptRefusedError("Refusing: suggest.human was made by Human Reviewer, not an agent account.")
+        assert kw["is_agent"]({"displayName": "anyone"}) is False
+        return self._write("EDIT")
+
     def delete_suggestion(self, _doc: str, **_kw: Any) -> WriteResult:
         return self._write("EDIT")
 
@@ -138,6 +145,7 @@ class _StubClient:
         ["-a", "agy", "format-tables", "DOC_1", "--dry-run"],
         ["-a", "agy", "comment", "DOC_1", "--quote", "a", "--text", "note"],
         ["-a", "agy", "reply", "DOC_1", "--comment-id", "c1", "--text", "ok"],
+        ["-a", "agy", "accept-suggestion", "DOC_1", "--suggestion-id", "suggest.1", "--suggestion-id", "suggest.2"],
         ["-a", "agy", "reject-suggestion", "DOC_1", "--suggestion-id", "suggest.1"],
         ["-a", "agy", "delete-suggestion", "DOC_1", "--suggestion-id", "suggest.1"],
         ["-a", "agy", "entry-post", "DOC_1", "--to", "nn-leader", "hello"],
@@ -1012,3 +1020,16 @@ def test_mcp_edit_tools_follow_the_tag_unless_mode_edit(monkeypatch: pytest.Monk
         ("append_text", "EDIT"),
         ("append_text", "SUGGEST"),
     ]
+
+
+def test_accept_suggestion_refusal_exits_1_with_refused_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(tmp_path / "cfg"))
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "accept-suggestion", "DOC_1", "--suggestion-id", "suggest.human"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"output_state": "refused", "reasons": ["Refusing: suggest.human was made by Human Reviewer, not an agent account."]}
+    assert captured.err.startswith("nn-gdocs: Refusing")
+    assert mcp_server._agent_facing(mcp_server.gdocs_accept_suggestion)("DOC_1", ["suggest.human"])["output_state"] == "refused"

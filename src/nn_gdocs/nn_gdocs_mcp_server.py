@@ -19,13 +19,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from nn_gdocs.change_list_apply import apply_change_list
 from nn_gdocs.coordination_doc_entry_post import post_entry
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient
+from nn_gdocs.google_docs_client import GoogleDocsClient, agent_account_matcher
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
     RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 
@@ -52,7 +53,7 @@ mcp = MCPServer("nn-gdocs", instructions=load_server_instructions())
 _REFUSALS: tuple[tuple[tuple[type[Exception], ...], str], ...] = (
     ((TargetNotFoundError, ApiNotFoundError), "not_found"),
     ((RevisionConflictError,), "conflict"),
-    ((SoleEditorRefusedError, RenameRefusedError, ExportTargetExistsError), "refused"),
+    ((SoleEditorRefusedError, RenameRefusedError, SuggestionAcceptRefusedError, ExportTargetExistsError), "refused"),
 )
 
 
@@ -511,6 +512,21 @@ def gdocs_trash(
     """
     with _client() as client:
         return client.trash_doc(doc_id_or_url, dry_run=dry_run, approved_by_user=approved_by_user, expect_title=expect_title)
+
+
+@_tool
+def gdocs_accept_suggestion(
+    doc_id_or_url: str,
+    suggestion_ids: list[str],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Accept agents' pending suggestions via Google Docs API v1 ``acceptSuggestion``, all or none.
+
+    Refused on a #suggest doc (only the user accepts there) and when any suggestion isn't pending or wasn't
+    made by an agent account (the accounts human-edits-watch ignores). dry_run runs every check without accepting.
+    """
+    with _client() as client:
+        return client.accept_suggestions(doc_id_or_url, suggestion_ids=suggestion_ids, is_agent=agent_account_matcher().matches, dry_run=dry_run).model_dump()
 
 
 @_tool
