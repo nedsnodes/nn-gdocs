@@ -1266,6 +1266,8 @@ def watch_human_edits(
 
             emitted_baseline = last_read
             prose_dirty = False
+            # The next window names its own editor; never carry this one's over.
+            last_human_author = None
             state_changed = True
 
         # 5. Evaluate the user's settled rule on all pending answers.
