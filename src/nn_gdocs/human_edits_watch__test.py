@@ -781,3 +781,23 @@ def test_mixed_delta_ge_2_agent_modifier_tags_coalesced_with_agent_edit() -> Non
     assert len(ans_events) == 1
     assert ans_events[0]["answer"] == "Approved"
     assert ans_events[0].get("coalesced_with_agent_edit") is True
+
+
+def test_agent_multi_bump_write_is_never_credited_to_the_previous_human() -> None:
+    """One agent write can bump the Drive version twice; that window must not reuse the last human's label."""
+    init = _user_tasks_doc()
+    human = _user_tasks_doc(extra_prose="Human note")
+    agent = _user_tasks_doc(extra_prose="Human note", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": human},
+            {"at": 100.0},
+            {"at": 300.0, "version": "4", "user": _agent_user(), "doc": agent},
+            {"at": 500.0},
+        ],
+        init_doc=init,
+    )
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [
+        ("Human Reviewer", ["+ Human note"]),
+        ("unknown", ["+ Task: read the messaging design"]),
+    ]
