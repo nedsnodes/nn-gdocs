@@ -3061,11 +3061,6 @@ class GoogleDocsClient:
         }
 
 
-if __name__ == "__main__":
-    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
-    sys.exit(2)
-
-
 def agent_account_matcher() -> IgnoredAccounts:
     """Return NN's agent accounts: the ones human-edits-watch ignores (its config file, else every local account)."""
 
@@ -3074,3 +3069,8 @@ def agent_account_matcher() -> IgnoredAccounts:
             return c.get_drive_user_identity()
 
     return resolve_ignored_accounts(None, resolve_identity=_resolve_identity)
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs --help\n")
+    sys.exit(2)

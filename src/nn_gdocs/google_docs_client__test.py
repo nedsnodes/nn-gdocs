@@ -3306,3 +3306,26 @@ def test_accept_suggestions_accepts_agent_suggestions_and_refuses_the_rest(
             assert batches == []
         with pytest.raises(ValueError, match="non-empty"):
             client.accept_suggestions("DOC12345678901234567", suggestion_ids=[" "], is_agent=is_agent)
+
+
+def test_agent_account_matcher_reads_the_watch_config_else_local_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nn_gdocs import google_docs_client as gdc
+    from nn_gdocs import human_edits_watch as hew
+
+    cfg = tmp_path / "human-edits-watch.json"
+    cfg.write_text(json.dumps({"ignore_display_names": ["agy Lerner"], "ignore_user_ids": ["users/42"]}), encoding="utf-8")
+    monkeypatch.setattr(hew, "DEFAULT_IGNORE_CONFIG_PATH", cfg)
+    monkeypatch.setattr(hew, "list_accounts", list)
+    agents = gdc.agent_account_matcher()
+    assert agents.matches({"displayName": "agy Lerner"}) and agents.matches({"displayName": "Someone", "user": "users/42"})
+    assert not agents.matches({"displayName": "Human Reviewer", "user": "users/7"})
+
+    # No config file: every locally configured account, by its Drive identity.
+    monkeypatch.setattr(hew, "DEFAULT_IGNORE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(hew, "list_accounts", lambda: ["claude"])
+    monkeypatch.setattr(gdc, "resolve_account", lambda a: a)
+    monkeypatch.setattr(gdc, "load_credentials", lambda a, force_refresh=False: type("C", (), {"token": "t", "valid": True})())
+    monkeypatch.setattr(gdc.GoogleDocsClient, "get_drive_user_identity", lambda self: {"display_name": "Hearo Live", "email": "claude@example.com"})
+    local = gdc.agent_account_matcher()
+    assert local.matches({"displayName": "Hearo Live"})
+    assert not local.matches({"displayName": "agy Lerner"})
