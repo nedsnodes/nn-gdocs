@@ -3241,3 +3241,91 @@ def test_auto_write_mode_follows_the_header_tag_and_explicit_edit_wins(monkeypat
         res = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="AUTO", dry_run=True)
         assert res.write_mode == "EDIT"
         assert res.mode_reason == "the doc's header has no #suggest tag, so #edit (the default) applies"
+
+
+def _accept_doc(header: str, threads: list[dict[str, Any]]) -> dict[str, Any]:
+    para = {"paragraph": {"elements": [{"startIndex": 1, "textRun": {"content": header + "\n"}}]}}
+    body = {"paragraph": {"elements": [{"startIndex": 2 + len(header), "textRun": {"content": "Body text.\n"}}]}}
+    return {
+        "documentId": "DOC12345678901234567",
+        "revisionId": "rev-7",
+        "tabs": [{"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": [para, body]}}}],
+        "suggestions": threads,
+    }
+
+
+def _thread(sid: str, name: str, status: str = "OPEN") -> dict[str, Any]:
+    return {"suggestionId": sid, "status": status, "headPost": {"author": {"displayName": name, "user": f"users/{name}"}}}
+
+
+@pytest.mark.parametrize(
+    ("header", "sids", "refusal"),
+    [
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.agent"], None),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #suggest", ["suggest.agent"], "carries #suggest"),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.agent", "suggest.human"], "made by Human Reviewer, not an agent"),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.gone"], "not a pending suggestion"),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.done"], "not a pending suggestion"),
+    ],
+)
+def test_accept_suggestions_accepts_agent_suggestions_and_refuses_the_rest(
+    monkeypatch: pytest.MonkeyPatch, header: str, sids: list[str], refusal: str | None
+) -> None:
+    from nn_gdocs.nn_gdocs_errors import SuggestionAcceptRefusedError
+
+    raw = _accept_doc(
+        header, [_thread("suggest.agent", "Agent Beta"), _thread("suggest.human", "Human Reviewer"), _thread("suggest.done", "Agent Beta", "RESOLVED")]
+    )
+    batches: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET":
+            return httpx.Response(200, json=raw)
+        batches.append(json.loads(req.content))
+        return httpx.Response(200, json={"documentId": "DOC12345678901234567", "writeControl": {"requiredRevisionId": "rev-8"}})
+
+    class _FakeCreds:
+        token = "tok"
+        valid = True
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda a: "claude")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda a, force_refresh=False: _FakeCreds())
+
+    def is_agent(author: dict[str, Any]) -> bool:
+        return author.get("displayName") == "Agent Beta"
+
+    with GoogleDocsClient("claude", http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        if refusal is None:
+            assert client.accept_suggestions("DOC12345678901234567", suggestion_ids=sids, is_agent=is_agent, dry_run=True).dry_run is True
+            assert batches == []
+            client.accept_suggestions("DOC12345678901234567", suggestion_ids=sids, is_agent=is_agent)
+            assert batches == [{"requests": [{"acceptSuggestion": {"suggestionId": "suggest.agent"}}], "writeControl": {"requiredRevisionId": "rev-7"}}]
+        else:
+            with pytest.raises(SuggestionAcceptRefusedError, match=refusal):
+                client.accept_suggestions("DOC12345678901234567", suggestion_ids=sids, is_agent=is_agent)
+            assert batches == []
+        with pytest.raises(ValueError, match="non-empty"):
+            client.accept_suggestions("DOC12345678901234567", suggestion_ids=[" "], is_agent=is_agent)
+
+
+def test_agent_account_matcher_reads_the_watch_config_else_local_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nn_gdocs import google_docs_client as gdc
+    from nn_gdocs import human_edits_watch as hew
+
+    cfg = tmp_path / "human-edits-watch.json"
+    cfg.write_text(json.dumps({"ignore_display_names": ["agy Lerner"], "ignore_user_ids": ["users/42"]}), encoding="utf-8")
+    monkeypatch.setattr(hew, "DEFAULT_IGNORE_CONFIG_PATH", cfg)
+    monkeypatch.setattr(hew, "list_accounts", list)
+    agents = gdc.agent_account_matcher()
+    assert agents.matches({"displayName": "agy Lerner"}) and agents.matches({"displayName": "Someone", "user": "users/42"})
+    assert not agents.matches({"displayName": "Human Reviewer", "user": "users/7"})
+
+    # No config file: every locally configured account, by its Drive identity.
+    monkeypatch.setattr(hew, "DEFAULT_IGNORE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(hew, "list_accounts", lambda: ["claude"])
+    monkeypatch.setattr(gdc, "resolve_account", lambda a: a)
+    monkeypatch.setattr(gdc, "load_credentials", lambda a, force_refresh=False: type("C", (), {"token": "t", "valid": True})())
+    monkeypatch.setattr(gdc.GoogleDocsClient, "get_drive_user_identity", lambda self: {"display_name": "Hearo Live", "email": "claude@example.com"})
+    local = gdc.agent_account_matcher()
+    assert local.matches({"displayName": "Hearo Live"})
+    assert not local.matches({"displayName": "agy Lerner"})

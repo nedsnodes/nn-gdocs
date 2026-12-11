@@ -10,6 +10,7 @@ import re
 import sys
 import unicodedata
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,12 +37,14 @@ from nn_gdocs.doc_text_index import (
     split_list_markers,
     utf16_len,
 )
+from nn_gdocs.human_edits_watch import IgnoredAccounts, resolve_ignored_accounts
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
     RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 
@@ -2807,6 +2810,46 @@ class GoogleDocsClient:
         result = self.batch_update(doc_id, payload, map_revision_conflict=True)
         return result.model_copy(update={"last_edit": stamp_info})
 
+    def accept_suggestions(
+        self,
+        doc_id_or_url: str,
+        *,
+        suggestion_ids: list[str],
+        is_agent: Callable[[dict[str, Any]], bool],
+        dry_run: bool = False,
+    ) -> WriteResult:
+        """Accept agent suggestions via Google Docs API v1 ``acceptSuggestion``, all or none.
+
+        Refuses (``SuggestionAcceptRefusedError``) on a #suggest doc, where only the user accepts,
+        and when any ID isn't pending or its author fails ``is_agent``. Pinned to the read's revision.
+        """
+        sids = list(dict.fromkeys(s.strip() for s in suggestion_ids))
+        if not sids or "" in sids:
+            raise ValueError("Pass one or more non-empty suggestion IDs.")
+        doc_id = extract_doc_id(doc_id_or_url)
+        raw = self.get_raw_doc(doc_id, include_comments=True)
+        mode, _reason = resolve_write_mode(raw, "auto", None, False)
+        if mode == "SUGGEST":
+            raise SuggestionAcceptRefusedError(f"Refusing to accept suggestions on {doc_id}: its header carries #suggest, so only the user accepts them.")
+        authors = {
+            str(t.get("suggestionId")): (t.get("headPost") or {}).get("author") or {}
+            for t in raw.get("suggestions") or []
+            if isinstance(t, dict) and t.get("status", "OPEN") == "OPEN"
+        }
+        for sid in sids:
+            if sid not in authors:
+                raise SuggestionAcceptRefusedError(f"Refusing: {sid} is not a pending suggestion on {doc_id}.")
+            if not is_agent(authors[sid]):
+                who = authors[sid].get("displayName") or "an unknown account"
+                raise SuggestionAcceptRefusedError(f"Refusing: {sid} was made by {who}, not an agent account; only its author or the user settles it.")
+        if dry_run:
+            return WriteResult(changed=False, dry_run=True, document_id=doc_id, url=doc_url(doc_id), write_mode="EDIT", revision_id=raw.get("revisionId"))
+        payload = {
+            "requests": [{"acceptSuggestion": {"suggestionId": sid}} for sid in sids],
+            "writeControl": {"requiredRevisionId": raw.get("revisionId")},
+        }
+        return self.batch_update(doc_id, payload, map_revision_conflict=True)
+
     def reject_suggestion(self, doc_id_or_url: str, *, suggestion_id: str) -> WriteResult:
         """Reject a pending suggestion via Google Docs API v1 ``rejectSuggestion``."""
         payload = build_reject_suggestion_requests(suggestion_id)
@@ -3016,6 +3059,16 @@ class GoogleDocsClient:
             "last_edit": stamp_info.model_dump(),
             "revision_id": revision_id,
         }
+
+
+def agent_account_matcher() -> IgnoredAccounts:
+    """Return NN's agent accounts: the ones human-edits-watch ignores (its config file, else every local account)."""
+
+    def _resolve_identity(acct: str) -> dict[str, Any]:
+        with GoogleDocsClient(account=acct) as c:
+            return c.get_drive_user_identity()
+
+    return resolve_ignored_accounts(None, resolve_identity=_resolve_identity)
 
 
 if __name__ == "__main__":

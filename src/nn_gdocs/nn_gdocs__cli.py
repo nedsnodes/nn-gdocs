@@ -33,7 +33,7 @@ from nn_gdocs.coordination_doc_entry_post import (
     validate_sender,
 )
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient, extract_doc_and_tab
+from nn_gdocs.google_docs_client import GoogleDocsClient, agent_account_matcher, extract_doc_and_tab
 from nn_gdocs.human_edits_watch import (
     build_state_snapshot,
     default_state_file_path,
@@ -47,6 +47,7 @@ from nn_gdocs.nn_gdocs_errors import (
     RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 
@@ -944,6 +945,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tr.add_argument("--expect-title", metavar="TITLE", help="The doc's exact current title; required with --approved-by-user.")
 
+    acc = sub.add_parser(
+        "accept-suggestion",
+        help="Accept agents' pending suggestions via Google Docs API acceptSuggestion.",
+        description=(
+            "Accept one or more pending suggestions, all or none, pinned to one read. Refused (exit 1) on a #suggest doc, "
+            "where only the user accepts, and when any suggestion isn't pending or wasn't made by an agent account. "
+            "Agent accounts are the ones human-edits-watch ignores: ~/.config/nedsnodes/human-edits-watch.json "
+            "(ignore_display_names, ignore_user_ids, ...) if present, else every locally configured nn-gdocs account."
+        ),
+    )
+    acc.add_argument("doc", help="Document ID or URL.")
+    acc.add_argument("--suggestion-id", required=True, action="append", dest="suggestion_ids", help="Suggestion ID (e.g. suggest.abc123); repeat for several.")
+    acc.add_argument("--dry-run", action="store_true", help="Run every check without accepting.")
+
     # reject-suggestion / delete-suggestion
     for name, desc in [
         ("reject-suggestion", "Reject a pending suggestion via Google Docs API rejectSuggestion."),
@@ -1155,6 +1170,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             if (args.approved_by_user is None) != (args.expect_title is None):
                 parser.error("--approved-by-user and --expect-title go together.")
             _print_json(client.trash_doc(args.doc, dry_run=args.dry_run, approved_by_user=args.approved_by_user, expect_title=args.expect_title))
+        elif args.command == "accept-suggestion":
+            res = client.accept_suggestions(args.doc, suggestion_ids=args.suggestion_ids, is_agent=agent_account_matcher().matches, dry_run=args.dry_run)
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "reject-suggestion":
             res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
             _print_json(_with_output_state(res.model_dump()))
@@ -1181,7 +1199,7 @@ def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "conflict", "reasons": [msg]}, compact=compact)
         return 1
-    except (SoleEditorRefusedError, RenameRefusedError, ExportTargetExistsError) as exc:
+    except (SoleEditorRefusedError, RenameRefusedError, SuggestionAcceptRefusedError, ExportTargetExistsError) as exc:
         msg = _one_line(exc)
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "refused", "reasons": [msg]}, compact=compact)
