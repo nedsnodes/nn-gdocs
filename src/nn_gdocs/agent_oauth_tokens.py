@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -285,6 +286,38 @@ def load_credentials(
         if refreshed:
             _write_private_json(path, creds.to_json())
         return creds
+
+
+def refresh_token_expires_in(account: str, *, http_client: httpx.Client | None = None) -> int | None:
+    """Return seconds until ``account``'s refresh token expires, or ``None`` if it has no fixed expiry.
+
+    Google sends ``refresh_token_expires_in`` in a refresh reply only for time-limited grants,
+    such as one minted while the OAuth app was in Testing mode (7 days). google-auth drops
+    that field, so this makes its own refresh request. Raises ``RuntimeError`` on failure.
+    """
+    path = token_path(account)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"Token file for account {account!r} at {path} must be a JSON object.")
+    _validate_token_fields(raw, account, path)
+    form = {"grant_type": "refresh_token", **{k: str(raw.get(k) or "") for k in ("refresh_token", "client_id", "client_secret")}}
+    client = http_client or httpx.Client(timeout=20)
+    try:
+        resp = client.post(str(raw.get("token_uri") or "https://oauth2.googleapis.com/token"), data=form)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Network error checking the refresh token expiry for account {account!r}: {type(exc).__name__}") from exc
+    finally:
+        if http_client is None:
+            client.close()
+    try:
+        reply = resp.json()
+    except ValueError:
+        reply = {}
+    if resp.status_code != 200 or not isinstance(reply, dict):
+        error = reply.get("error") if isinstance(reply, dict) and reply.get("error") in _ALLOWLISTED_OAUTH_ERRORS else None
+        raise RuntimeError(f"Refresh request for account {account!r} failed (HTTP {resp.status_code}{', ' + error if error else ''}).")
+    secs = reply.get("refresh_token_expires_in")
+    return int(secs) if isinstance(secs, (int, float, str)) and str(secs).strip().isdigit() else None
 
 
 def list_accounts() -> list[str]:

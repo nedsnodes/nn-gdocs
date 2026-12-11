@@ -323,6 +323,7 @@ def test_cli_auth_status_all_mixed_single_empty_and_no_secret_leaks(
         self.token = "REFRESHED_ACCESS_SECRET"
 
     monkeypatch.setattr(auth.Credentials, "refresh", ok_refresh)
+    monkeypatch.setattr(cli, "refresh_token_expires_in", lambda _acct: None)
 
     def make_transport(email: str) -> httpx.MockTransport:
         return httpx.MockTransport(lambda _r: httpx.Response(200, json={"email": email, "name": "Agent"}))
@@ -388,3 +389,65 @@ def test_cli_prints_clean_stderr_no_traceback_on_auth_error(tmp_path: Path, monk
     assert parsed["reasons"]
     assert captured.err.startswith("nn-gdocs: ")
     assert "Traceback" not in captured.err
+
+
+def test_refresh_token_expires_in_reads_googles_field_and_never_leaks_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    _write_token_file(cfg, "claude", _valid_token_payload(expired=False))
+    sent: list[str] = []
+
+    def client(status: int, body: object) -> httpx.Client:
+        def handler(req: httpx.Request) -> httpx.Response:
+            sent.append(req.content.decode())
+            return httpx.Response(status, json=body)
+
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    assert auth.refresh_token_expires_in("claude", http_client=client(200, {"access_token": "x", "refresh_token_expires_in": 1629})) == 1629
+    assert "grant_type=refresh_token" in sent[0] and "FIXTURE_REFRESH_SECRET" in sent[0]
+    assert auth.refresh_token_expires_in("claude", http_client=client(200, {"access_token": "x"})) is None
+
+    with pytest.raises(RuntimeError, match=r"HTTP 400, invalid_grant") as bad:
+        auth.refresh_token_expires_in("claude", http_client=client(400, {"error": "invalid_grant", "error_description": "FIXTURE_REFRESH_SECRET"}))
+    assert "SECRET" not in str(bad.value)
+    with pytest.raises(RuntimeError, match=r"HTTP 500\)"):
+        auth.refresh_token_expires_in("claude", http_client=client(500, {"error": "weird FIXTURE_CLIENT_SECRET"}))
+
+    def down(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("FIXTURE_REFRESH_SECRET unreachable")
+
+    with pytest.raises(RuntimeError, match="Network error") as net:
+        auth.refresh_token_expires_in("claude", http_client=httpx.Client(transport=httpx.MockTransport(down)))
+    assert "SECRET" not in str(net.value)
+
+
+def test_cli_auth_status_warns_two_days_before_a_testing_grant_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(cfg))
+    for acct in ("agy", "claude", "codex"):
+        _write_token_file(cfg, acct, _valid_token_payload(expired=False))
+    monkeypatch.setattr(auth.Credentials, "refresh", lambda self, _req: None)
+    expiry = {"agy": None, "claude": 1629, "codex": 5 * 24 * 3600}
+    monkeypatch.setattr(cli, "refresh_token_expires_in", lambda acct: expiry[acct])
+    orig_init = client_mod.GoogleDocsClient.__init__
+
+    def patched_init(self, account=None, *, http_client=None, force_refresh=False):
+        transport = httpx.MockTransport(lambda _r: httpx.Response(200, json={"email": f"{account}@example.com"}))
+        orig_init(self, account=account, http_client=httpx.Client(transport=transport), force_refresh=force_refresh)
+
+    monkeypatch.setattr(client_mod.GoogleDocsClient, "__init__", patched_init)
+
+    assert cli.run_nn_gdocs_cli(["auth", "status"]) == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    by_name = {a["account"]: a for a in parsed["accounts"]}
+    assert parsed["output_state"] == "ok"
+    assert "refresh_token_expires_at" not in by_name["agy"]
+    assert "refresh_token_expires_at" in by_name["codex"] and "warning" not in by_name["codex"]
+    assert by_name["claude"]["warning"].startswith("claude: refresh token expires in 0.5 h (")
+    assert "nn-gdocs auth login claude" in by_name["claude"]["warning"]
+    assert parsed["warnings"] == [by_name["claude"]["warning"]]
+    assert captured.err == f"nn-gdocs: {by_name['claude']['warning']}\n"
