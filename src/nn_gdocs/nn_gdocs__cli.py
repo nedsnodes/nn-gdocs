@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from nn_gdocs.agent_oauth_tokens import (
     list_accounts,
     login,
     read_token_metadata,
+    refresh_token_expires_in,
     token_path,
 )
 from nn_gdocs.change_list_apply import apply_change_list
@@ -75,6 +77,10 @@ def _edit_write_mode(mode: str) -> str:
 
 def _default_folder(explicit: str | None) -> str | None:
     return explicit or os.environ.get("NN_GDOCS_DEFAULT_FOLDER")
+
+
+# auth status warns when a refresh token has fewer hours left than this (two days' notice).
+REFRESH_TOKEN_WARN_HOURS = 48
 
 
 def _run_auth_status(explicit_account: str | None) -> int:
@@ -137,6 +143,7 @@ def _run_auth_status(explicit_account: str | None) -> int:
 
     results: list[dict[str, Any]] = []
     reasons: list[str] = []
+    warnings: list[str] = []
     all_ok = True
     for acct in accounts:
         entry: dict[str, Any] = {"account": acct}
@@ -160,6 +167,24 @@ def _run_auth_status(explicit_account: str | None) -> int:
             entry["status"] = "ok"
             entry["email"] = email
             entry["has_refresh_token"] = True
+            try:
+                expires_in = refresh_token_expires_in(acct)
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                # The token works; only the optional expiry lookup failed, so warn without failing the account.
+                expires_in = None
+                entry["refresh_token_expiry_error"] = _one_line(exc)
+                warnings.append(f"{acct}: could not check the refresh token expiry: {_one_line(exc)}")
+            if expires_in is not None:
+                expires_at = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=expires_in)
+                entry["refresh_token_expires_at"] = expires_at.isoformat(timespec="minutes").replace("+00:00", "Z")
+                hours = expires_in / 3600
+                warning = (
+                    f"{acct}: refresh token expires in {hours:.1f} h ({entry['refresh_token_expires_at']}): a 7-day grant from when "
+                    f"the OAuth app was in Testing. Publish the app In production, then run: nn-gdocs auth login {acct}"
+                )
+                if hours < REFRESH_TOKEN_WARN_HOURS:
+                    entry["warning"] = warning
+                    warnings.append(warning)
         except (RuntimeError, FileNotFoundError, ValueError, TypeError, OSError, httpx.HTTPError) as exc:
             err_text = _one_line(exc)
             entry["status"] = "error"
@@ -176,10 +201,12 @@ def _run_auth_status(explicit_account: str | None) -> int:
         "client_secret_exists": secret_exists,
         "accounts": results,
     }
+    if warnings:
+        payload["warnings"] = warnings
     if reasons:
         payload["reasons"] = reasons
-        for reason in reasons:
-            print(f"{_TOOL_NAME}: {reason}", file=sys.stderr)
+    for line in warnings + reasons:
+        print(f"{_TOOL_NAME}: {line}", file=sys.stderr)
     _print_json(payload)
     return 0 if all_ok else 1
 
