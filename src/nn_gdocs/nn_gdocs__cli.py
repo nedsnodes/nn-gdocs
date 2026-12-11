@@ -167,7 +167,13 @@ def _run_auth_status(explicit_account: str | None) -> int:
             entry["status"] = "ok"
             entry["email"] = email
             entry["has_refresh_token"] = True
-            expires_in = refresh_token_expires_in(acct)
+            try:
+                expires_in = refresh_token_expires_in(acct)
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                # The token works; only the optional expiry lookup failed, so warn without failing the account.
+                expires_in = None
+                entry["refresh_token_expiry_error"] = _one_line(exc)
+                warnings.append(f"{acct}: could not check the refresh token expiry: {_one_line(exc)}")
             if expires_in is not None:
                 expires_at = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=expires_in)
                 entry["refresh_token_expires_at"] = expires_at.isoformat(timespec="minutes").replace("+00:00", "Z")

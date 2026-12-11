@@ -451,3 +451,15 @@ def test_cli_auth_status_warns_two_days_before_a_testing_grant_expires(
     assert "nn-gdocs auth login claude" in by_name["claude"]["warning"]
     assert parsed["warnings"] == [by_name["claude"]["warning"]]
     assert captured.err == f"nn-gdocs: {by_name['claude']['warning']}\n"
+
+    # A failed expiry lookup warns but leaves a working account ok and the exit code 0.
+    def lookup_fails(acct: str) -> int | None:
+        raise RuntimeError(f"Refresh request for account {acct!r} failed (HTTP 500).")
+
+    monkeypatch.setattr(cli, "refresh_token_expires_in", lookup_fails)
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "auth", "status"]) == 0
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["output_state"] == "ok"
+    assert failed["accounts"][0]["status"] == "ok"
+    assert failed["accounts"][0]["refresh_token_expiry_error"] == "Refresh request for account 'agy' failed (HTTP 500)."
+    assert failed["warnings"] == ["agy: could not check the refresh token expiry: Refresh request for account 'agy' failed (HTTP 500)."]
