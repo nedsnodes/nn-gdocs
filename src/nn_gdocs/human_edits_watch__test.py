@@ -801,3 +801,20 @@ def test_agent_multi_bump_write_is_never_credited_to_the_previous_human() -> Non
         ("Human Reviewer", ["+ Human note"]),
         ("unknown", ["+ Task: read the messaging design"]),
     ]
+
+
+def test_agent_multi_bump_write_after_an_answer_is_not_credited_to_the_answering_human() -> None:
+    """An edit that only fills an Answer: line emits no text event, so its author must not wait for the next one."""
+    answered = _user_tasks_doc(ans1="Approved")
+    agent = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": answered},
+            {"at": 200.0},
+            {"at": 300.0, "version": "4", "user": _agent_user(), "doc": agent},
+            {"at": 500.0},
+        ],
+        init_doc=_user_tasks_doc(ans1=""),
+    )
+    assert [e["answer"] for e in events if e["kind"] == "answer" and e["settled"]] == ["Approved"]
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]

@@ -1214,6 +1214,9 @@ def watch_human_edits(
 
                 if current.non_answer_text_sha != emitted_baseline.non_answer_text_sha or current.suggestions_sha != emitted_baseline.suggestions_sha:
                     prose_dirty = True
+                else:
+                    # Only an Answer: line changed, and no text event will name this editor: don't carry them into the next one.
+                    last_human_author = None
 
             last_read = current
             answer_body_shas = {a.key: a.body_sha for a in current.answers}
