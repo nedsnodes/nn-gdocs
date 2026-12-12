@@ -858,3 +858,17 @@ def test_text_changed_while_the_watcher_was_down_has_no_known_author(tmp_path: P
     changed = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
     _rc, events, _ = _run_timeline([{"at": 100.0}, {"at": 300.0}], init_doc=changed, init_user=_human_user(), state_file=state_file)
     assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
+
+
+def test_one_human_saving_twice_before_the_flush_is_still_named() -> None:
+    first = _user_tasks_doc(extra_prose="Human note")
+    second = _user_tasks_doc(extra_prose="Human note, finished")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": first},
+            {"at": 20.0, "version": "3", "user": _human_user(), "doc": second},
+            {"at": 200.0},
+        ],
+        init_doc=_user_tasks_doc(),
+    )
+    assert [e["author"] for e in events if e["kind"] == "text"] == ["Human Reviewer"]
