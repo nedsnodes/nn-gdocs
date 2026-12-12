@@ -990,7 +990,6 @@ def watch_human_edits(
                 if not ignored_accounts.matches(init_meta.get("last_modifying_user")):
                     prose_dirty = True
                     last_human_change_at = startup_now
-                    last_human_author = _author_label(init_meta.get("last_modifying_user"))
                 else:
                     emitted_baseline = init_snapshot
 
@@ -1171,10 +1170,11 @@ def watch_human_edits(
                 is_mixed_agent_modifier = ignored_accounts.matches(modifier)
                 if current.text_sha != last_read.text_sha or current.suggestions_sha != last_read.suggestions_sha:
                     last_human_change_at = tick_now
-                # A text event names an editor only if their own read changed its text: filling in an Answer: line claims no
-                # other lines, and lines an agent may have written have no known author.
+                # A text event names an editor only if they alone changed the text it reports: filling in an Answer: line
+                # claims no other lines, and lines an agent may have written have no known author.
                 if current.non_answer_text_sha != last_read.non_answer_text_sha or current.suggestions_sha != last_read.suggestions_sha:
-                    last_human_author = None if is_mixed_agent_modifier else _author_label(modifier)
+                    label = None if is_mixed_agent_modifier else _author_label(modifier)
+                    last_human_author = label if not prose_dirty or label == last_human_author else None
 
                 current_keys = {a.key for a in current.answers}
                 for gone_key in [k for k in pending_answers if k not in current_keys]:

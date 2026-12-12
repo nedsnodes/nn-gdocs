@@ -124,6 +124,7 @@ def _run_timeline(
     steps: list[dict[str, Any]],
     *,
     init_doc: dict[str, Any],
+    init_user: dict[str, Any] | None = None,
     init_comments: list[dict[str, Any]] | None = None,
     interval: float = 10.0,
     quiet_seconds: float = 60.0,
@@ -140,7 +141,7 @@ def _run_timeline(
     reads = [0]
     current_state: dict[str, Any] = {
         "version": "1",
-        "user": _agent_user(),
+        "user": init_user or _agent_user(),
         "doc": init_doc,
         "comments": list(init_comments or []),
         "probe_error": None,
@@ -833,4 +834,27 @@ def test_an_answer_given_while_agent_lines_wait_does_not_claim_them() -> None:
         ],
         init_doc=_user_tasks_doc(ans1=""),
     )
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
+
+
+def test_a_human_edit_while_agent_lines_wait_does_not_claim_them() -> None:
+    agent = _user_tasks_doc(trailing_note="Task: read the messaging design")
+    both = _user_tasks_doc(extra_prose="Human note", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "3", "user": _agent_user(), "doc": agent},
+            {"at": 30.0, "version": "4", "user": _human_user(), "doc": both},
+            {"at": 200.0},
+        ],
+        init_doc=_user_tasks_doc(),
+    )
+    assert [e["author"] for e in events if e["kind"] == "text"] == ["unknown"]
+
+
+def test_text_changed_while_the_watcher_was_down_has_no_known_author(tmp_path: Path) -> None:
+    """The last editor isn't proof of who wrote every line, so a restart doesn't name them."""
+    state_file = tmp_path / "watch-state.json"
+    _run_timeline([{"at": 10.0}], init_doc=_user_tasks_doc(), state_file=state_file)
+    changed = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline([{"at": 100.0}, {"at": 300.0}], init_doc=changed, init_user=_human_user(), state_file=state_file)
     assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
