@@ -1171,8 +1171,10 @@ def watch_human_edits(
                 is_mixed_agent_modifier = ignored_accounts.matches(modifier)
                 if current.text_sha != last_read.text_sha or current.suggestions_sha != last_read.suggestions_sha:
                     last_human_change_at = tick_now
-                if not is_mixed_agent_modifier:
-                    last_human_author = _author_label(modifier)
+                # A text event names an editor only if their own read changed its text: filling in an Answer: line claims no
+                # other lines, and lines an agent may have written have no known author.
+                if current.non_answer_text_sha != last_read.non_answer_text_sha or current.suggestions_sha != last_read.suggestions_sha:
+                    last_human_author = None if is_mixed_agent_modifier else _author_label(modifier)
 
                 current_keys = {a.key for a in current.answers}
                 for gone_key in [k for k in pending_answers if k not in current_keys]:
@@ -1214,9 +1216,6 @@ def watch_human_edits(
 
                 if current.non_answer_text_sha != emitted_baseline.non_answer_text_sha or current.suggestions_sha != emitted_baseline.suggestions_sha:
                     prose_dirty = True
-                else:
-                    # Only an Answer: line changed, and no text event will name this editor: don't carry them into the next one.
-                    last_human_author = None
 
             last_read = current
             answer_body_shas = {a.key: a.body_sha for a in current.answers}

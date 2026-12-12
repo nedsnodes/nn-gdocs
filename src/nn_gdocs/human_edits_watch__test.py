@@ -818,3 +818,19 @@ def test_agent_multi_bump_write_after_an_answer_is_not_credited_to_the_answering
     )
     assert [e["answer"] for e in events if e["kind"] == "answer" and e["settled"]] == ["Approved"]
     assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
+
+
+def test_an_answer_given_while_agent_lines_wait_does_not_claim_them() -> None:
+    """The answer restarts the quiet timer, so the agent's lines are flushed after it, still without an author."""
+    agent = _user_tasks_doc(ans1="", trailing_note="Task: read the messaging design")
+    answered = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "3", "user": _agent_user(), "doc": agent},
+            {"at": 30.0, "version": "4", "user": _human_user(), "doc": answered},
+            {"at": 100.0},
+            {"at": 300.0},
+        ],
+        init_doc=_user_tasks_doc(ans1=""),
+    )
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
