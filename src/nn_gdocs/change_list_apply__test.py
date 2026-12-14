@@ -56,6 +56,24 @@ def test_resolve_write_mode_reads_the_whole_header_block_in_accepted_text_only()
     assert resolve_write_mode(title_first, "auto", None, False)[0] == "SUGGEST"
     pending_tag = _doc([("Index: x · ", {}), ("#suggest", {"suggestedInsertionIds": ["s1"]}), ("\n", {})], HR, "Body.\n")
     assert resolve_write_mode(pending_tag, "auto", None, False)[0] == "EDIT"
+    # A pending deletion or replacement covering #suggest has not been accepted yet, so the accepted header still carries #suggest.
+    pending_replace_with_hr = _doc(
+        [
+            ("Index: x · ", {}),
+            ("Status: #placeholder · #suggest", {"suggestedDeletionIds": ["s1"]}),
+            ("Status: #live · #suggest", {"suggestedInsertionIds": ["s1"]}),
+            ("\n", {}),
+        ],
+        HR,
+        "Body.\n",
+    )
+    assert resolve_write_mode(pending_replace_with_hr, "auto", None, False)[0] == "SUGGEST"
+    pending_delete_with_hr = _doc(
+        [("Index: x · ", {}), ("#suggest", {"suggestedDeletionIds": ["s1"]}), ("#edit", {"suggestedInsertionIds": ["s1"]}), ("\n", {})],
+        HR,
+        "Body.\n",
+    )
+    assert resolve_write_mode(pending_delete_with_hr, "auto", None, False)[0] == "SUGGEST"
     body_only = _doc("Index: x · #edit\n", HR, "The tags are #suggest and #edit.\n")
     assert resolve_write_mode(body_only, "auto", None, False)[0] == "EDIT"
     assert resolve_write_mode(_doc("Index: x · #suggest-later\n", HR), "auto", None, False)[0] == "EDIT"
@@ -67,6 +85,17 @@ def test_resolve_write_mode_without_a_rule_reads_only_the_index_or_owner_line() 
     assert resolve_write_mode(_doc(header, "## Role\n", rules), "auto", None, False)[0] == "EDIT"
     titled = _doc("NN Naming Rules\n", "Index: x · #placeholder · #suggest\n", "Body.\n")
     assert resolve_write_mode(titled, "auto", None, False)[0] == "SUGGEST"
+    pending_replace_ruleless = _doc(
+        "NN Naming Rules\n",
+        [
+            ("Index: x · ", {}),
+            ("Status: #placeholder · #suggest", {"suggestedDeletionIds": ["s1"]}),
+            ("Status: #live · #suggest", {"suggestedInsertionIds": ["s1"]}),
+            ("\n", {}),
+        ],
+        "Body.\n",
+    )
+    assert resolve_write_mode(pending_replace_ruleless, "auto", None, False)[0] == "SUGGEST"
     owner_first = _doc("Owner: tools-manager · Status: #placeholder · #suggest\n", "Body.\n")
     assert resolve_write_mode(owner_first, "auto", None, False)[0] == "SUGGEST"
     # A checkpoint doc with no metadata line: body notes near the top that mention #suggest must not set the mode.

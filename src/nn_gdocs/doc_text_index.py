@@ -747,7 +747,7 @@ def _header_line_without_rule(body_content: list[dict[str, Any]]) -> list[dict[s
             continue
         if "paragraph" not in el:
             return []
-        text, *_ = _build_char_index_map_with_links([el], skip_suggested_deletions=True, skip_suggested_insertions=True)
+        text, *_ = _build_char_index_map_with_links([el], skip_suggested_deletions=False, skip_suggested_insertions=True)
         text = text.strip()
         if not text:
             continue
@@ -777,7 +777,7 @@ def resolve_write_mode(raw: dict[str, Any], mode: ChangeMode, tab_id: str | None
     # doc's notes do). Accepted text only, so a pending suggestion can neither add nor hide the tag.
     header_block = _extract_header_elements(body)
     if header_block:
-        text, *_ = _build_char_index_map_with_links(header_block, skip_suggested_insertions=True)
+        text, *_ = _build_char_index_map_with_links(header_block, skip_suggested_deletions=False, skip_suggested_insertions=True)
     else:
         text = _header_line_text([el for el in body if "paragraph" in el][:_MAX_HEADER_PARAGRAPHS])
     if _SUGGEST_TAG_RE.search(text):
@@ -788,7 +788,7 @@ def resolve_write_mode(raw: dict[str, Any], mode: ChangeMode, tab_id: str | None
 def _header_line_text(paragraphs: list[dict[str, Any]]) -> str:
     """Return the accepted text of the first "Index:"/"Owner:" line carrying a #tag, or "" when there is none."""
     for el in paragraphs:
-        text, *_ = _build_char_index_map_with_links([el], skip_suggested_insertions=True)
+        text, *_ = _build_char_index_map_with_links([el], skip_suggested_deletions=False, skip_suggested_insertions=True)
         text = text.strip()
         if _HEADER_LINE_START_RE.match(text) and _HEADER_TAG_RE.search(text):
             return text

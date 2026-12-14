@@ -896,6 +896,21 @@ def test_find_header_last_edit_range_skips_pending_suggestions() -> None:
     hr_mid, _ = _hr(27)
     assert find_header_last_edit_range(_doc_from_elements([p_mid, hr_mid])) is None
 
+    # A pending deletion elsewhere on a ruleless header line still lets accepted header text match
+    p_ruleless = {
+        "startIndex": 1,
+        "endIndex": 46,
+        "paragraph": {
+            "elements": [
+                {"startIndex": 1, "endIndex": 12, "textRun": {"content": "Owner: old ", "suggestedDeletionIds": ["suggest.3"]}},
+                {"startIndex": 12, "endIndex": 23, "textRun": {"content": "Owner: new ", "suggestedInsertionIds": ["suggest.3"]}},
+                {"startIndex": 23, "endIndex": 46, "textRun": {"content": "· #last-edit: 2026-12-04\n"}},
+            ]
+        },
+    }
+    found = find_header_last_edit_range(_doc_from_elements([p_ruleless]))
+    assert found is not None and found[1] == "2026-12-04"
+
 
 def test_render_accepted_markdown_headings_lists_hr_tables_and_links() -> None:
     from nn_gdocs.doc_text_index import render_accepted_markdown
