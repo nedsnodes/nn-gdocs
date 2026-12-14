@@ -623,9 +623,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate inputs and print the formatted header JSON without appending to the doc.",
     )
 
-    # entries-archive
+    # archive-entries
     ea = sub.add_parser(
-        "entries-archive",
+        "archive-entries",
         help="Move a coordination doc's old dated entries to archive docs (previews unless --apply).",
         description=(
             "Move a coordination doc's oldest dated entries to the newest archive doc in a folder, titled 'PREFIX YYYY-MM-DD', starting a new "
@@ -1192,7 +1192,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "rename":
             _print_json(client.rename_doc(args.doc, title=args.title, expect_title=args.expect_title, dry_run=args.dry_run))
-        elif args.command == "entries-archive":
+        elif args.command == "archive-entries":
             folder = _default_folder(args.folder)
             if not folder:
                 parser.error("Pass --folder or set NN_GDOCS_DEFAULT_FOLDER.")

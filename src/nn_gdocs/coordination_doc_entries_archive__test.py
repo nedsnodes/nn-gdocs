@@ -304,7 +304,7 @@ def test_count_entries_already_copied_matches_only_the_archive_end() -> None:
 def test_cli_previews_by_default_and_reports_a_partial_stop(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     docs = _FakeDocs(_live_lines())
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: docs)
-    command = ["entries-archive", LIVE, "--folder", "FOLDER", "--archive-title-prefix", PREFIX, "--hold-header", OLD_3]
+    command = ["archive-entries", LIVE, "--folder", "FOLDER", "--archive-title-prefix", PREFIX, "--hold-header", OLD_3]
     assert cli.run_nn_gdocs_cli(command) == 0
     preview = json.loads(capsys.readouterr().out)
     assert (preview["dry_run"], preview["moved"], preview["stopped_at"]["reason"]) == (True, 2, "held")
@@ -318,7 +318,7 @@ def test_cli_needs_a_folder(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NN_GDOCS_DEFAULT_FOLDER", raising=False)
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: _FakeDocs(_live_lines()))
     with pytest.raises(SystemExit) as stop:
-        cli.run_nn_gdocs_cli(["entries-archive", LIVE, "--archive-title-prefix", PREFIX])
+        cli.run_nn_gdocs_cli(["archive-entries", LIVE, "--archive-title-prefix", PREFIX])
     assert stop.value.code == 2
 
 

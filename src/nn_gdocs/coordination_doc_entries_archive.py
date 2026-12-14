@@ -305,5 +305,5 @@ def archive_entries(
 
 
 if __name__ == "__main__":
-    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs entries-archive --help\n")
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs archive-entries --help\n")
     sys.exit(2)
