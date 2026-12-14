@@ -19,6 +19,18 @@ class ApiNotFoundError(RuntimeError):
     """Google Docs or Drive API returned HTTP 404 for the requested resource (exit 1)."""
 
 
+class ApiPreconditionError(RuntimeError):
+    """Google refused a request with FAILED_PRECONDITION for a reason other than a stale revision (exit 2)."""
+
+
+class DocFullError(RuntimeError):
+    """Google refused an append to a doc that is at its size limit (exit 2)."""
+
+
+class EntriesArchiveError(RuntimeError):
+    """Archiving a coordination doc's entries stopped before it finished; a rerun resumes it (exit 2)."""
+
+
 class RevisionConflictError(ValueError):
     """An expected_revision_id guard failed because the document changed (exit 1)."""
 

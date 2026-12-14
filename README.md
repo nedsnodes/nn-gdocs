@@ -225,6 +225,9 @@ nn-gdocs -a agy watch <DOC_ID> --to agy --once
 nn-gdocs -a agy entry-post <DOC_ID> --to nn-leader "PR is ready for review."
 printf "Multi-line body.\nLine 2.\n" | nn-gdocs -a claude entry-post <DOC_ID> --from nn-leader --to agy,codex
 
+# Move entries older than a day to archive docs titled "My Archive YYYY-MM-DD" (a preview until you add --apply):
+nn-gdocs -a claude entries-archive <DOC_ID> --archive-title-prefix "My Archive" --folder <FOLDER_ID> --min-age-hours 24
+
 # Legacy sender filter (matches all entries from claude, with or without recipients):
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
 
@@ -240,12 +243,14 @@ When Drive's `version` coalesces a human `Answer:` edit with a nearby ignored-ag
 
 Each read uses a fresh client, so the one-hour OAuth access token refreshes during long watches. If the first read fails (wrong doc ID, account or login), `watch` prints an error line and exits 1 at once; after that, it exits 1 with an error line once `--max-errors` reads in a row fail (default 5), so a dead watcher never looks like a quiet doc. Error lines go to stdout so watch-line harnesses see them.
 
+`entries-archive` keeps a coordination doc below Google's size limit; past it, Google refuses every append, and `entry-post` and `edit-append` then say the doc is full. It moves whole entries, oldest first, and stops at the first one that is too young, named by `--hold-header`, the doc's newest, or carries a pending suggestion or an open comment. Archives hold plain text; the live doc's revision history keeps the formatting. Every entry is read back from the archive before it is deleted from the live doc, so a run that stops partway loses nothing, and the next run resumes it.
+
 ### Output, Exit Codes, and Caller Migration (§3)
 
 Every non-streaming `nn-gdocs` subcommand (and every MCP tool) conforms to the NN tool output convention:
 
 - **Stdout is one JSON object with `output_state`:** `"ok"` on success; `"unhealthy"` (`auth status`), `"not_found"`, `"conflict"` (revision mismatch), or `"refused"` (sole-editor or `overwrite=False` target-exists refusal) on exit `1`; `"error"` on exit `2` (with `"reasons": [...]`). `--help` prints text on stdout (exit `0`). `argparse` syntax/usage errors print nothing on stdout (exit `2`), while post-parse input validation errors (e.g. invalid handle, empty body, bad `--interval`) emit `{"output_state": "error", "reasons": [...]}` on stdout and exit `2`. `entry-post` prints compact single-line JSON. `watch` keeps its streaming form (multi-line entries separated by blank lines, single-line errors on stdout, exit `1` on read failure, exit `130` on `Ctrl-C`).
-- **`--dry-run`:** currently supported on `entry-post` and `format-tables`; adding `--dry-run` to the remaining write commands is a separate follow-up.
+- **`--dry-run`:** currently supported on `entry-post` and `format-tables` (`entries-archive` previews by default and writes with `--apply`); adding `--dry-run` to the remaining write commands is a separate follow-up.
 - **Exit codes:** `0` succeeded, `1` clean refusal / target not found / `auth status` unhealthy, `2` usage error, bad arguments, missing account/token, API failure, or unexpected error (caught by a top-level handler so raw Python tracebacks never leak).
 - **Stderr prefix:** every diagnostic line written by `nn-gdocs` starts with `nn-gdocs: `.
 - **MCP tools:** return the same `dict` with `output_state` and raise on error.

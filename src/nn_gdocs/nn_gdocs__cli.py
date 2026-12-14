@@ -23,6 +23,7 @@ from nn_gdocs.agent_oauth_tokens import (
     token_path,
 )
 from nn_gdocs.change_list_apply import apply_change_list
+from nn_gdocs.coordination_doc_entries_archive import DEFAULT_ARCHIVE_MAX_CHARS, DEFAULT_MIN_AGE_HOURS, archive_entries
 from nn_gdocs.coordination_doc_entries_watch import WatchState, watch
 from nn_gdocs.coordination_doc_entries_watch import default_state_file_path as default_watch_state_file_path
 from nn_gdocs.coordination_doc_entry_post import (
@@ -622,6 +623,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate inputs and print the formatted header JSON without appending to the doc.",
     )
 
+    # entries-archive
+    ea = sub.add_parser(
+        "entries-archive",
+        help="Move a coordination doc's old dated entries to archive docs (previews unless --apply).",
+        description=(
+            "Move a coordination doc's oldest dated entries to the newest archive doc in a folder, titled 'PREFIX YYYY-MM-DD', starting a new "
+            "one when it is full. Entries are copied as plain text, read back, and only then deleted from the doc. Stops at the first entry that "
+            "is too young, held, the doc's newest, or has a pending suggestion or an open comment. Previews unless --apply. "
+            "Exit 0 if done (or nothing to move), 1 if the doc or folder was not found, 2 on usage, auth or API error or if it stopped partway."
+        ),
+    )
+    ea.add_argument("doc", help="Document ID or URL.")
+    ea.add_argument("--archive-title-prefix", required=True, help="Archive docs are titled 'PREFIX YYYY-MM-DD', by their first entry's date.")
+    ea.add_argument("--folder", help="Folder ID or URL of the archive docs (default: NN_GDOCS_DEFAULT_FOLDER).")
+    ea.add_argument("--min-age-hours", type=float, default=DEFAULT_MIN_AGE_HOURS, help="Move only entries older than this (default: %(default)g).")
+    ea.add_argument(
+        "--hold-header",
+        dest="hold_headers",
+        action="append",
+        default=[],
+        help="Keep the entry with this exact [header] and every later one (repeatable).",
+    )
+    ea.add_argument("--archive-max-chars", type=int, default=DEFAULT_ARCHIVE_MAX_CHARS, help="Start a new archive doc past this size (default: %(default)s).")
+    ea.add_argument("--apply", action="store_true", help="Move the entries (default: only print what would move).")
+
     # export
     ex = sub.add_parser(
         "export",
@@ -1166,6 +1192,22 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             _print_json(_with_output_state(res.model_dump()))
         elif args.command == "rename":
             _print_json(client.rename_doc(args.doc, title=args.title, expect_title=args.expect_title, dry_run=args.dry_run))
+        elif args.command == "entries-archive":
+            folder = _default_folder(args.folder)
+            if not folder:
+                parser.error("Pass --folder or set NN_GDOCS_DEFAULT_FOLDER.")
+            _print_json(
+                archive_entries(
+                    client,
+                    args.doc,
+                    folder=folder,
+                    title_prefix=args.archive_title_prefix,
+                    min_age_hours=args.min_age_hours,
+                    hold_headers=args.hold_headers,
+                    archive_max_chars=args.archive_max_chars,
+                    apply=args.apply,
+                )
+            )
         elif args.command == "trash":
             if (args.approved_by_user is None) != (args.expect_title is None):
                 parser.error("--approved-by-user and --expect-title go together.")
