@@ -40,6 +40,8 @@ from nn_gdocs.doc_text_index import (
 from nn_gdocs.human_edits_watch import IgnoredAccounts, resolve_ignored_accounts
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
+    ApiPreconditionError,
+    DocFullError,
     ExportTargetExistsError,
     RenameRefusedError,
     RevisionConflictError,
@@ -60,6 +62,9 @@ _MAX_FOLDER_DEPTH = 32
 # The user's list style: real bullets with half a line (6 pt) below each item.
 LIST_BULLET_PRESET = "BULLET_DISC_CIRCLE_SQUARE"
 APPEND_REVISION_CONFLICT_ATTEMPTS = 3
+# Google gives no reason when it refuses an insert into a full doc. NN's scratchpad was refused at 1.55 million
+# characters, so a precondition refusal on a doc past this size is reported as a full doc.
+FULL_DOC_MIN_CHARS = 1_000_000
 _DISC_GLYPH = "\u25cf"
 _ORDERED_GLYPH_TYPES = frozenset({"DECIMAL", "ZERO_DECIMAL", "UPPER_ALPHA", "ALPHA", "UPPER_ROMAN", "ROMAN"})
 LIST_ITEM_SPACE_BELOW_PT = 6
@@ -1698,6 +1703,18 @@ def _is_revision_mismatch_response(resp: httpx.Response) -> bool:
     return "required revision id" in msg and "does not match" in msg
 
 
+def _is_precondition_refusal(resp: httpx.Response) -> bool:
+    """Return True for HTTP 400 FAILED_PRECONDITION, which is how Google refuses an insert into a full doc."""
+    if resp.status_code != 400:
+        return False
+    try:
+        payload = resp.json()
+    except ValueError:
+        return False
+    err = payload.get("error") if isinstance(payload, dict) else None
+    return isinstance(err, dict) and err.get("status") == "FAILED_PRECONDITION"
+
+
 class GoogleDocsClient:
     """HTTP client for Google Docs v1 + Drive v3 authenticated as one named agent."""
 
@@ -1739,6 +1756,8 @@ class GoogleDocsClient:
             )
         if map_revision_conflict and _is_revision_mismatch_response(resp):
             raise RevisionConflictError(f"Revision changed during {operation} (HTTP 400); re-read the document before retrying.")
+        if _is_precondition_refusal(resp):
+            raise ApiPreconditionError(_safe_api_error_message(operation, resp))
         if resp.status_code >= 400:
             raise RuntimeError(_safe_api_error_message(operation, resp))
         return resp.json() if resp.content else {}
@@ -2465,6 +2484,16 @@ class GoogleDocsClient:
             try:
                 result = self.batch_update(doc_id, payload, map_revision_conflict=True)
                 break
+            except ApiPreconditionError as exc:
+                doc_chars = body_end_index(raw, tab_id=effective_tab, tab_id_only=tab_id_only)[0]
+                if doc_chars < FULL_DOC_MIN_CHARS:
+                    raise
+                raise DocFullError(
+                    f"Nothing was appended: {doc_url(doc_id)} is full. It holds {doc_chars:,} characters, and Google refuses appends to a doc "
+                    f"that large ({exc}) Retrying won't help until old text is moved out. For NN's scratchpad, run this on ned-box: "
+                    "uv run --project ~/NN python -m nn.maintenance.scratchpad_entries_archive --apply. For another coordination doc, see "
+                    "nn-gdocs archive-entries --help. Then append again."
+                ) from exc
             except RevisionConflictError:
                 if attempt == APPEND_REVISION_CONFLICT_ATTEMPTS - 1:
                     raise
