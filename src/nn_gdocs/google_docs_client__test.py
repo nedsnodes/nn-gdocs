@@ -2935,6 +2935,7 @@ def test_resolve_doc_title_looks_up_snake_case_titles() -> None:
     client, listed = _title_client([{"id": f"ID_{t}", "name": t, "mimeType": _DOC_MIME} for t in titles])
     assert [client.resolve_doc_title(t, "FOLDER") for t in titles] == [(f"ID_{t}", t) for t in titles]
     assert len(listed) == len(titles)
+    assert client.resolve_doc_title("DOC_SHORT", None) == ("DOC_SHORT", None)  # no folder to search: read it as an ID
 
 
 def test_resolve_doc_title_finds_one_exact_doc_title() -> None:

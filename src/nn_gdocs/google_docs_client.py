@@ -2125,11 +2125,11 @@ class GoogleDocsClient:
         title and looked up among the Google Docs in ``folder_id_or_url`` (the NN folder) and the folders below it;
         no match or more than one is refused, so a read never lands on a guess. Snake_case titles such as
         ``merge__hld`` use only characters an ID may hold, so plain text counts as an ID only if it also looks
-        like one (_looks_like_drive_id).
+        like one (_looks_like_drive_id), or if there is no folder to look titles up in.
         """
         try:
             extract_doc_and_tab(doc_id_or_url)
-            if "/" in doc_id_or_url or _looks_like_drive_id(doc_id_or_url.strip()):
+            if not folder_id_or_url or "/" in doc_id_or_url or _looks_like_drive_id(doc_id_or_url.strip()):
                 return doc_id_or_url, None
         except ValueError:
             if "://" in doc_id_or_url or "docs.google.com" in doc_id_or_url:
