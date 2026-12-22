@@ -73,6 +73,9 @@ _DOC_URL_RE = re.compile(r"/document/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
+GOOGLE_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+FOLDERS_PER_LIST_QUERY = 40  # keeps the files.list query well under Drive's length limit
+DRIVE_ID_MIN_LENGTH = 25  # Drive file IDs seen so far run 28 to 44 characters
 _INLINE_LINK_HEAD_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://)")
 _DOCS_STRIPPED_CTRL_RE = re.compile(r"[\x00-\x08\x0c\x0e-\x1f\x7f\ue000-\uf8ff]")
 _ALLOWLISTED_API_STATUSES: set[str] = {
@@ -1715,6 +1718,11 @@ def _is_precondition_refusal(resp: httpx.Response) -> bool:
     return isinstance(err, dict) and err.get("status") == "FAILED_PRECONDITION"
 
 
+def _looks_like_drive_id(text: str) -> bool:
+    """True for a long mix of capitals and digits, which every Drive ID is and no NN doc title is."""
+    return len(text) >= DRIVE_ID_MIN_LENGTH and any(c.isupper() for c in text) and any(c.isdigit() for c in text)
+
+
 class GoogleDocsClient:
     """HTTP client for Google Docs v1 + Drive v3 authenticated as one named agent."""
 
@@ -2069,39 +2077,60 @@ class GoogleDocsClient:
         return result
 
     def list_folder(self, folder_id_or_url: str, *, page_size: int = 100) -> list[dict[str, Any]]:
-        """List all non-trashed files inside a shared Google Drive folder (paginated)."""
-        folder_id = extract_folder_id(folder_id_or_url)
+        """List all non-trashed files in a Drive folder and every folder below it, newest first.
+
+        Each file gets ``folder``, its path below the listed folder ("" at the top, ``merge/docs`` deeper).
+        Folders themselves are not listed.
+        """
+        paths = {extract_folder_id(folder_id_or_url): ""}
+        level = list(paths)
         files: list[dict[str, Any]] = []
-        page_token: str | None = None
+        while level:
+            next_level: list[str] = []
+            for start in range(0, len(level), FOLDERS_PER_LIST_QUERY):
+                batch = level[start : start + FOLDERS_PER_LIST_QUERY]
+                for item in self._list_folder_children(batch, page_size):
+                    parent = next((p for p in item.pop("parents", []) if p in batch), batch[0])
+                    if item.get("mimeType") != GOOGLE_FOLDER_MIME_TYPE:
+                        files.append({**item, "folder": paths[parent]})
+                    elif item["id"] not in paths:
+                        paths[item["id"]] = f"{paths[parent]}/{item['name']}".lstrip("/")
+                        next_level.append(item["id"])
+            level = next_level
+        return sorted(files, key=lambda f: f.get("modifiedTime", ""), reverse=True)
+
+    def _list_folder_children(self, folder_ids: list[str], page_size: int) -> list[dict[str, Any]]:
+        """Every non-trashed file and folder directly inside any of ``folder_ids`` (paginated)."""
+        parents = " or ".join(f"'{folder_id}' in parents" for folder_id in folder_ids)
+        params: dict[str, Any] = {
+            "q": f"({parents}) and trashed = false",
+            "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,parents)",
+            "orderBy": "modifiedTime desc",
+            "pageSize": page_size,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        children: list[dict[str, Any]] = []
         while True:
-            params: dict[str, Any] = {
-                "q": f"'{folder_id}' in parents and trashed = false",
-                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink)",
-                "orderBy": "modifiedTime desc",
-                "pageSize": page_size,
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            }
-            if page_token:
-                params["pageToken"] = page_token
             data = self._request("GET", DRIVE_API, operation="drive.files.list", params=params)
-            files.extend(data.get("files", []))
-            page_token = data.get("nextPageToken")
-            if not page_token:
-                break
-        return files
+            children.extend(data.get("files", []))
+            if not data.get("nextPageToken"):
+                return children
+            params = {**params, "pageToken": data["nextPageToken"]}
 
     def resolve_doc_title(self, doc_id_or_url: str, folder_id_or_url: str | None) -> tuple[str, str | None]:
         """Return ``(doc ID or URL, title it was resolved from)`` for a read.
 
         A doc ID or URL passes through untouched, with no Drive call. Anything else is taken as a doc's exact
-        title and looked up among the Google Docs directly in ``folder_id_or_url`` (the NN folder); no match or
-        more than one is refused, so a read never lands on a guess. A title that is itself ID-shaped (only
-        letters, digits, ``_`` and ``-``, such as ``README``) is read as an ID; pass such a doc's real ID.
+        title and looked up among the Google Docs in ``folder_id_or_url`` (the NN folder) and the folders below it;
+        no match or more than one is refused, so a read never lands on a guess. Snake_case titles such as
+        ``merge__hld`` use only characters an ID may hold, so plain text counts as an ID only if it also looks
+        like one (_looks_like_drive_id), or if there is no folder to look titles up in.
         """
         try:
             extract_doc_and_tab(doc_id_or_url)
-            return doc_id_or_url, None
+            if not folder_id_or_url or "/" in doc_id_or_url or _looks_like_drive_id(doc_id_or_url.strip()):
+                return doc_id_or_url, None
         except ValueError:
             if "://" in doc_id_or_url or "docs.google.com" in doc_id_or_url:
                 raise  # A malformed URL keeps its own error; only plain text is looked up as a title.

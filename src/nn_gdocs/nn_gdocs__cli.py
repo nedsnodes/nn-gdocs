@@ -421,8 +421,8 @@ def build_parser() -> argparse.ArgumentParser:
     # list-folder
     lf = sub.add_parser(
         "list-folder",
-        help="List files in a shared Google Drive folder.",
-        description='List files in a shared Drive folder as {"output_state": "ok", "files": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.',
+        help="List files in a shared Google Drive folder and the folders below it.",
+        description='List files in a shared Drive folder and every folder below it (each file names its folder path) as {"output_state": "ok", "files": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.',
     )
     lf.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
 

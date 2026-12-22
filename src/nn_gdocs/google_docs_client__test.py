@@ -284,6 +284,46 @@ def test_partial_comment_failure_raises_with_reread_warning() -> None:
         client.replace_text("doc_tabs", find="hello", replace="hi", write_mode="SUGGEST")
 
 
+def _tree_client(children: dict[str, list[dict[str, Any]]], queries: list[str]) -> GoogleDocsClient:
+    """A client whose Drive holds ``children`` (folder ID -> its items)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["q"]
+        queries.append(query)
+        assert query.endswith(") and trashed = false")
+        found = [{**item, "parents": [parent]} for parent, items in children.items() if f"'{parent}' in parents" in query for item in items]
+        return httpx.Response(200, json={"files": found})
+
+    return _make_mock_client(handler)
+
+
+def test_list_folder_walks_subfolders_and_names_each_files_folder() -> None:
+    folder = "application/vnd.google-apps.folder"
+    queries: list[str] = []
+    client = _tree_client(
+        {
+            "folder_123": [{"id": "home", "name": "NN_home", "modifiedTime": "2026-01-01"}, {"id": "merge", "name": "merge", "mimeType": folder}],
+            "merge": [{"id": "skill", "name": "merge_skill", "modifiedTime": "2026-01-03"}, {"id": "docs", "name": "docs", "mimeType": folder}],
+            # a loop back to a folder already listed must not be followed again
+            "docs": [{"id": "hld", "name": "merge__hld", "modifiedTime": "2026-01-02"}, {"id": "merge", "name": "merge", "mimeType": folder}],
+        },
+        queries,
+    )
+    files = client.list_folder("folder_123")
+    assert [(f["id"], f["folder"]) for f in files] == [("skill", "merge"), ("hld", "merge/docs"), ("home", "")]
+    assert all("parents" not in f for f in files)
+    assert len(queries) == 3
+
+
+def test_list_folder_splits_many_folders_into_several_queries() -> None:
+    folder = "application/vnd.google-apps.folder"
+    subfolders = [{"id": f"sub_{n:02}", "name": f"s{n:02}", "mimeType": folder} for n in range(45)]
+    queries: list[str] = []
+    client = _tree_client({"folder_123": subfolders, "sub_00": [{"id": "a", "name": "A"}], "sub_44": [{"id": "b", "name": "B"}]}, queries)
+    assert {(f["id"], f["folder"]) for f in client.list_folder("folder_123")} == {("a", "s00"), ("b", "s44")}
+    assert len(queries) == 3
+
+
 def test_list_folder_pagination_and_create_doc_multipart() -> None:
     seen_create_body: list[bytes] = []
 
@@ -2888,6 +2928,14 @@ def test_resolve_doc_title_passes_ids_and_urls_through_without_listing() -> None
     url = f"https://docs.google.com/document/d/{doc_id}/edit"
     assert client.resolve_doc_title(url, "FOLDER") == (url, None)
     assert listed == []
+
+
+def test_resolve_doc_title_looks_up_snake_case_titles() -> None:
+    titles = ["merge__hld", "README", "NN_home", "pull_request_mini_agent_review__prompt"]
+    client, listed = _title_client([{"id": f"ID_{t}", "name": t, "mimeType": _DOC_MIME} for t in titles])
+    assert [client.resolve_doc_title(t, "FOLDER") for t in titles] == [(f"ID_{t}", t) for t in titles]
+    assert len(listed) == len(titles)
+    assert client.resolve_doc_title("DOC_SHORT", None) == ("DOC_SHORT", None)  # no folder to search: read it as an ID
 
 
 def test_resolve_doc_title_finds_one_exact_doc_title() -> None:
