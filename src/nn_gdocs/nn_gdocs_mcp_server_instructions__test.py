@@ -18,7 +18,7 @@ PACKAGED = Path(mcp_server.__file__).with_name(mcp_server.INSTRUCTIONS_FILE)
 
 def test_the_server_instructions_are_the_packaged_file_stripped() -> None:
     assert mcp_server.mcp.instructions == PACKAGED.read_text(encoding="utf-8").strip()
-    assert "gdocs_whoami" in mcp_server.mcp.instructions and "NN Google Docs__runbook" in mcp_server.mcp.instructions
+    assert "gdocs_whoami" in mcp_server.mcp.instructions and "gdocs_tools__runbook" in mcp_server.mcp.instructions
 
 
 def test_the_instructions_stay_short_enough_to_load_into_every_session() -> None:

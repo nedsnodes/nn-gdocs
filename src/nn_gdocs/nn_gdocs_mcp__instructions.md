@@ -7,4 +7,4 @@ For more than one change to a doc, send one change list with gdocs_change_list_a
 
 Reply on every comment thread you act on, starting with Done, Suggested, Question or Deferred. Never resolve the user's threads.
 
-Before creating, trashing or exporting a doc, changing tables, links or layout, or anything these lines don't cover, read NN Google Docs__runbook in the NN Drive folder.
+Before creating, trashing or exporting a doc, changing tables, links or layout, or anything these lines don't cover, read gdocs_tools__runbook in the NN Drive folder.
