@@ -103,14 +103,14 @@ def gdocs_whoami() -> dict[str, Any]:
 
 @_tool
 def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool = False) -> dict[str, Any]:
-    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
+    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) and every folder below it as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
     folder = _folder(folder_id_or_url)
     if not folder:
         raise ValueError("Provide folder_id_or_url or set NN_GDOCS_DEFAULT_FOLDER.")
     with _client() as client:
         files = client.list_folder(folder)
     if not include_links:
-        files = [{key: f[key] for key in ("id", "name", "modifiedTime") if key in f} for f in files]
+        files = [{key: f[key] for key in ("id", "name", "folder", "modifiedTime") if key in f} for f in files]
     return {"output_state": "ok", "folder_id": folder, "files": files}
 
 
