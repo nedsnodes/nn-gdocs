@@ -8,6 +8,7 @@ so every suggestion, comment, and edit is attributed to that agent's Gmail.
 from __future__ import annotations
 
 import functools
+import importlib.resources
 import os
 from collections.abc import Callable
 from typing import Any, Literal
@@ -18,23 +19,41 @@ from mcp.server.mcpserver.exceptions import ToolError
 from nn_gdocs.change_list_apply import apply_change_list
 from nn_gdocs.coordination_doc_entry_post import post_entry
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient
+from nn_gdocs.google_docs_client import GoogleDocsClient, add_threads_awaiting_agent, agent_account_matcher
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 
-mcp = MCPServer("nn-gdocs")
+INSTRUCTIONS_FILE = "nn_gdocs_mcp__instructions.md"
+
+
+def load_server_instructions() -> str:
+    """The server instructions every client receives at initialize, from the packaged file.
+
+    The file is exported from its Google Doc master, NN nn-gdocs MCP__instructions, by NN's plain_text_masters_export
+    --repo nn-gdocs; edit the doc, never the file. A missing or empty file stops the server, so it never starts silently
+    without its instructions.
+    """
+    text = importlib.resources.files("nn_gdocs").joinpath(INSTRUCTIONS_FILE).read_text(encoding="utf-8").strip()
+    if not text:
+        raise RuntimeError(f"nn_gdocs/{INSTRUCTIONS_FILE} is empty; re-export it from its Google Doc master")
+    return text
+
+
+mcp = MCPServer("nn-gdocs", instructions=load_server_instructions())
 
 
 # The CLI's exit-1 outcomes, returned as results so the agent reads why (as the CLI prints them).
 _REFUSALS: tuple[tuple[tuple[type[Exception], ...], str], ...] = (
     ((TargetNotFoundError, ApiNotFoundError), "not_found"),
     ((RevisionConflictError,), "conflict"),
-    ((SoleEditorRefusedError, ExportTargetExistsError), "refused"),
+    ((SoleEditorRefusedError, RenameRefusedError, SuggestionAcceptRefusedError, ExportTargetExistsError), "refused"),
 )
 
 
@@ -84,14 +103,14 @@ def gdocs_whoami() -> dict[str, Any]:
 
 @_tool
 def gdocs_list_folder(folder_id_or_url: str | None = None, include_links: bool = False) -> dict[str, Any]:
-    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
+    """List files in the shared folder (default NN_GDOCS_DEFAULT_FOLDER) and every folder below it as {"output_state": "ok", "folder_id": ..., "files": [...]}; include_links adds mimeType and webViewLink."""
     folder = _folder(folder_id_or_url)
     if not folder:
         raise ValueError("Provide folder_id_or_url or set NN_GDOCS_DEFAULT_FOLDER.")
     with _client() as client:
         files = client.list_folder(folder)
     if not include_links:
-        files = [{key: f[key] for key in ("id", "name", "modifiedTime") if key in f} for f in files]
+        files = [{key: f[key] for key in ("id", "name", "folder", "modifiedTime") if key in f} for f in files]
     return {"output_state": "ok", "folder_id": folder, "files": files}
 
 
@@ -108,14 +127,20 @@ def gdocs_read(
 ) -> dict[str, Any]:
     """Read a Google Doc's text (pending suggestions shown inline) plus counts of open comments and suggestion threads.
 
+    threads_awaiting_agent lists every open comment or suggestion thread in the whole doc whose last
+    message is from a person: read it first, and reply on each thread you act on.
     When a count is nonzero and you will act on the doc, read again with include_comments or
     include_suggestions (open threads only). include_links lists link targets. Narrow the text
     with section (a heading's words), outline_only (headings only) or tail_chars (the end); outline_only
-    with include_comments fetches the threads without re-reading the text.
+    with include_comments fetches the threads without re-reading the text. doc_id_or_url may also be a
+    doc's exact title in the NN folder; the result then names it in resolved_from_title.
+    A real list item reads as ``- item`` (a heading as ``# ``); every write tool turns a line-start
+    ``- `` into a real bullet, so text you read can be written back as is.
     """
     with _client() as client:
-        result = client.read_doc(doc_id_or_url, tab_id=tab_id)
-    return trim_doc_read(
+        doc_ref, from_title = client.resolve_doc_title(doc_id_or_url, _folder(None))
+        result = add_threads_awaiting_agent(client.read_doc(doc_ref, tab_id=tab_id))
+    trimmed = trim_doc_read(
         result,
         include_comments=include_comments,
         include_suggestions=include_suggestions,
@@ -124,6 +149,7 @@ def gdocs_read(
         outline_only=outline_only,
         tail_chars=tail_chars,
     )
+    return {**trimmed, "resolved_from_title": from_title} if from_title else trimmed
 
 
 @_tool
@@ -274,6 +300,9 @@ def gdocs_change_list_apply(
     pending suggestion or another change is refused and listed with the reason; the rest are applied.
     A change list may span docs: give each change a "doc" (ID or URL); doc_id_or_url is the default.
     output_state: applied, partly_applied or refused (dry_run reports what a real run would).
+    Skip dry_run as a rule: a real run writes only the changes it can place, so fix and resend the refused
+    ones. Dry-run only when the changes must land all together or not at all.
+    In text, a line starting ``- `` becomes a real bullet (table cells keep it literal).
     """
     with _client() as client:
         return apply_change_list(client, changes, default_doc=doc_id_or_url, mode=mode, tab_id=tab_id, dry_run=dry_run)
@@ -287,9 +316,14 @@ def gdocs_edit_replace(
     occurrence: int = 1,
     tab_id: str | None = None,
     preserve_link: bool = True,
+    mode: Literal["auto", "edit"] = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Directly replace live text (writeMode=EDIT) and stamp the header ``#last-edit`` date when present.
+    """Replace live text directly and stamp the header ``#last-edit`` date when present.
+
+    ``mode="auto"`` (default) follows the doc's header tag: on a #suggest doc the change is made as a
+    Suggested Edit, and ``write_mode`` and ``mode_reason`` in the result say so. Pass ``mode="edit"`` only
+    for a direct edit the user approved on a #suggest doc.
 
     Supports inline ``[Title](https://...)`` links. When ``preserve_link=True`` (default),
     replacing a uniformly linked span keeps its existing URL—pass ``preserve_link=False``
@@ -300,7 +334,7 @@ def gdocs_edit_replace(
             doc_id_or_url,
             find=find,
             replace=replace,
-            write_mode="EDIT",
+            write_mode="AUTO" if mode == "auto" else "EDIT",
             occurrence=occurrence,
             tab_id=tab_id,
             preserve_link=preserve_link,
@@ -315,15 +349,21 @@ def gdocs_edit_insert(
     text: str,
     occurrence: int = 1,
     tab_id: str | None = None,
+    mode: Literal["auto", "edit"] = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Directly insert live text after ``after`` (writeMode=EDIT; stamps header ``#last-edit`` when present)."""
+    """Insert live text directly after ``after`` (stamps header ``#last-edit`` when present).
+
+    ``mode="auto"`` (default) follows the doc's header tag: on a #suggest doc the change is made as a
+    Suggested Edit, and ``write_mode`` and ``mode_reason`` in the result say so. Pass ``mode="edit"`` only
+    for a direct edit the user approved on a #suggest doc.
+    """
     with _client() as client:
         return client.insert_after(
             doc_id_or_url,
             after=after,
             text=text,
-            write_mode="EDIT",
+            write_mode="AUTO" if mode == "auto" else "EDIT",
             occurrence=occurrence,
             tab_id=tab_id,
             dry_run=dry_run,
@@ -336,14 +376,20 @@ def gdocs_edit_append(
     text: str,
     as_suggestion: bool = False,
     tab_id: str | None = None,
+    mode: Literal["auto", "edit"] = "auto",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Append text to the end of a doc/tab (live edit stamps header ``#last-edit`` when present; ``as_suggestion=True`` leaves it untouched)."""
+    """Append text to the end of a doc/tab (live edit stamps header ``#last-edit`` when present; ``as_suggestion=True`` leaves it untouched).
+
+    ``mode="auto"`` (default) follows the doc's header tag: on a #suggest doc the change is made as a
+    Suggested Edit, and ``write_mode`` and ``mode_reason`` in the result say so. Pass ``mode="edit"`` only
+    for a direct edit the user approved on a #suggest doc.
+    """
     with _client() as client:
         return client.append_text(
             doc_id_or_url,
             text=text,
-            write_mode="SUGGEST" if as_suggestion else "EDIT",
+            write_mode="SUGGEST" if as_suggestion else ("AUTO" if mode == "auto" else "EDIT"),
             tab_id=tab_id,
             dry_run=dry_run,
         ).model_dump()
@@ -357,7 +403,7 @@ def gdocs_replace_all(
     tab_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Replace body content below the first horizontal rule in one live edit (Markdown headings + inline links; `- ` stays literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Requires `expected_revision_id` from a recent read and pins `batchUpdate` with `requiredRevisionId`; also runs Drive `revisions.list` as an extra sole-editor check (note: Drive merges Google Docs revisions, so `revisions.list` can miss recent edits by others)."""
+    """Replace body content below the first horizontal rule in one live edit (Markdown headings, `- ` bullets and inline links; nested or numbered list lines stay literal, no tables, old anchored comments orphan; stamps header `#last-edit` when present). Requires `expected_revision_id` from a recent read and pins `batchUpdate` with `requiredRevisionId`; also runs Drive `revisions.list` as an extra sole-editor check (note: Drive merges Google Docs revisions, so `revisions.list` can miss recent edits by others)."""
     with _client() as client:
         return client.replace_all(
             doc_id_or_url,
@@ -434,15 +480,55 @@ def gdocs_reply(
 
 
 @_tool
-def gdocs_trash(doc_id_or_url: str, dry_run: bool = False) -> dict[str, Any]:
+def gdocs_rename(
+    doc_id_or_url: str,
+    title: str,
+    expect_title: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rename a doc in Drive (its title only; the body is untouched).
+
+    expect_title (the exact current title) refuses the rename if the title differs. A doc already
+    titled `title` reports changed false. Refused for a trashed file or one Drive says you cannot
+    rename. dry_run runs every check without renaming.
+    """
+    with _client() as client:
+        return client.rename_doc(doc_id_or_url, title=title, expect_title=expect_title, dry_run=dry_run)
+
+
+@_tool
+def gdocs_trash(
+    doc_id_or_url: str,
+    dry_run: bool = False,
+    approved_by_user: str | None = None,
+    expect_title: str | None = None,
+) -> dict[str, Any]:
     """Move a doc you created, and only you have edited, to Drive Trash (restorable for 30 days).
 
     Refused unless the calling account owns it, every Drive revision is its own, and it is
     in My Drive. Inside the NN folder (NN_GDOCS_DEFAULT_FOLDER; refused if unset) it is also refused unless the title starts with
-    "NN Test —" or "[EXP COPY]"; there is no override. dry_run runs every check without trashing.
+    "NN Test —" or "[EXP COPY]". For a doc the user approved trashing, pass approved_by_user (the user's words,
+    quoted) and expect_title (its exact title) together: owner rules still apply, the title must
+    match, the throwaway-title and sole-editor rules are skipped, and the trash is logged first.
+    dry_run runs every check without trashing.
     """
     with _client() as client:
-        return client.trash_doc(doc_id_or_url, dry_run=dry_run)
+        return client.trash_doc(doc_id_or_url, dry_run=dry_run, approved_by_user=approved_by_user, expect_title=expect_title)
+
+
+@_tool
+def gdocs_accept_suggestion(
+    doc_id_or_url: str,
+    suggestion_ids: list[str],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Accept agents' pending suggestions via Google Docs API v1 ``acceptSuggestion``, all or none.
+
+    Refused on a #suggest doc (only the user accepts there) and when any suggestion isn't pending or wasn't
+    made by an agent account (the accounts human-edits-watch ignores). dry_run runs every check without accepting.
+    """
+    with _client() as client:
+        return client.accept_suggestions(doc_id_or_url, suggestion_ids=suggestion_ids, is_agent=agent_account_matcher().matches, dry_run=dry_run).model_dump()
 
 
 @_tool
@@ -479,6 +565,7 @@ def gdocs_entry_post(
     sender: str | None = None,
     tab_id: str | None = None,
     dry_run: bool = False,
+    all_must_act: bool = False,
 ) -> dict[str, Any]:
     """Append a dated addressed entry (``[YYYY-MM-DD HH:MM TZ — SENDER → RECIPIENTS]``) to a coordination doc.
 
@@ -487,7 +574,8 @@ def gdocs_entry_post(
     ``claude``), and required lowercase ``to`` recipient handle(s) (comma-separated string or list).
     Refuses empty bodies and any body line starting with a dated entry header. Pass ``dry_run=True``
     to validate and preview the header without writing. Supports inline ``[Title](https://...)``
-    links in ``text``.
+    links in ``text``. Refuses more than 3 recipients unless ``all_must_act=True``: every addressed
+    agent wakes, so address only the agents who must act on the entry.
     """
     with _client() as client:
         return post_entry(
@@ -498,6 +586,7 @@ def gdocs_entry_post(
             sender=sender,
             tab_id=tab_id,
             dry_run=dry_run,
+            all_must_act=all_must_act,
         )
 
 

@@ -139,7 +139,7 @@ approval_mode = "approve"
 
 ### MCP reads are trimmed to save agent context
 
-Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and nothing else by default. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_probe_doc` (CLI `probe-doc`) runs a lightweight Drive metadata probe (`version`, `modified_time`, `last_modifying_user`), fetching comments only when `since_modified_time` or `include_comments=true` is passed. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` where each item in `files` holds `id`, `name`, and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
+Whatever an MCP tool returns stays in the agent's context for the rest of the session, so `gdocs_read` returns the doc's text (pending suggestions inline) plus `counts` of open comments, open suggestion threads and inline suggestion ranges, and `threads_awaiting_agent`, and nothing else by default. `threads_awaiting_agent` lists every open comment or suggestion thread in the whole doc whose last message is from a person: its `kind`, `id`, the text it is `on`, `last_message`, `author` and `time`. The CLI's `read` prints it too, above the text. When a count is nonzero and you'll act on the doc, read again with `include_comments=true` and/or `include_suggestions=true` (open threads only); `include_links=true` adds link targets. Narrow the text with `section` (words from a heading), `outline_only` or `tail_chars`. Measured 2026-12-08: NN Glossary went from 151 KB to 21 KB by default, and 1 KB as an outline. `gdocs_probe_doc` (CLI `probe-doc`) runs a lightweight Drive metadata probe (`version`, `modified_time`, `last_modifying_user`), fetching comments only when `since_modified_time` or `include_comments=true` is passed. `gdocs_list_folder` returns `{"output_state": "ok", "folder_id": "...", "files": [...]}` for the folder and every folder below it, where each item in `files` holds `id`, `name`, `folder` (its path below the listed folder) and `modifiedTime` unless `include_links=true`. The CLI's `read` still prints the full result.
 
 ## 4. CLI Quick Reference
 
@@ -182,7 +182,7 @@ nn-gdocs -a agy comment <DOC_ID> --quote "exact phrase in doc" --text "Should we
 nn-gdocs -a agy reply <DOC_ID> --comment-id <COMMENT_ID> --text "Looks good!" --resolve
 nn-gdocs -a agy reply <DOC_ID> --suggestion-id <SUGGESTION_ID> --text "Accepting this wording."
 
-# Direct edit + clickable link (when explicitly writing/editing):
+# Edit + clickable link (edit-replace, edit-insert and edit-append make a Suggested Edit on a #suggest doc unless --mode edit; edit-link always edits directly):
 nn-gdocs -a agy edit-replace <DOC_ID> --find "TBD" --replace "[NN Naming Rules](https://docs.google.com/document/d/.../edit)"
 nn-gdocs -a agy edit-link <DOC_ID> --text "NN Naming Rules" --url "https://docs.google.com/document/d/.../edit"
 
@@ -197,6 +197,9 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 nn-gdocs -a agy format-tables <DOC_ID> --dry-run
 nn-gdocs -a agy format-tables <DOC_ID> --expected-revision-id <REV_ID>
 
+# List Pageless tables wider than the cap in every doc in a folder and the folders below it (read-only; exit 1 if any):
+nn-gdocs -a agy tables-width-check <FOLDER_ID>
+
 # Replace body below the first horizontal rule in one live edit (--expected-revision-id is required):
 nn-gdocs -a agy edit-replace-all <DOC_ID> --from-md body.md --expected-revision-id <REV_ID>
 ```
@@ -205,7 +208,9 @@ nn-gdocs -a agy edit-replace-all <DOC_ID> --from-md body.md --expected-revision-
 
 > **Inline link syntax & link preservation:** `suggest-replace`, `edit-replace`, `suggest-insert`, `edit-insert`, and `edit-append` (CLI & MCP) automatically convert inline `[Title](https://...)` Markdown links into native clickable Google Docs hyperlinks (including inside Suggested Edits). Replacing a uniformly linked span preserves its existing hyperlink by default (`preserve_link=True` in MCP); pass `preserve_link=False` or an inline `[Title](url)` when changing the link target.
 
-> **Automatic `#last-edit` stamping & `--dry-run`:** Every direct-edit write (`edit-replace`, `edit-insert`, `edit-append` without `--suggest`, `edit-replace-all`, `edit-link`, and `format-tables` when changes are applied — both CLI and MCP) atomically updates an existing header `#last-edit: YYYY-MM-DD` (or `pending`) to today's local date in the same `batchUpdate`, and never adds `#last-edit` where it is missing. Suggestion and comment writes leave `#last-edit` untouched. Pass `--dry-run` (CLI) or `dry_run=True` (MCP) to preview the write and its `last_edit` stamp status without modifying the doc.
+> **Edit commands follow the doc's tag:** `edit-replace`, `edit-insert` and `edit-append` (MCP `gdocs_edit_replace`, `gdocs_edit_insert`, `gdocs_edit_append`) read the doc's header tag on their own read. On a #suggest doc they make a Suggested Edit, and the result's `write_mode` and `mode_reason` say so. `--mode edit` (MCP `mode="edit"`) forces a direct edit, for one the user approved.
+
+> **Automatic `#last-edit` stamping & `--dry-run`:** Every direct-edit write (`edit-replace`, `edit-insert`, `edit-append` without `--suggest` on a doc that isn't #suggest or with `--mode edit`, `edit-replace-all`, `edit-link`, and `format-tables` when changes are applied — both CLI and MCP) atomically updates an existing header `#last-edit: YYYY-MM-DD` (or `pending`) to today's local date in the same `batchUpdate`, and never adds `#last-edit` where it is missing. Suggestion and comment writes leave `#last-edit` untouched. Pass `--dry-run` (CLI) or `dry_run=True` (MCP) to preview the write and its `last_edit` stamp status without modifying the doc.
 
 ### Watching a Coordination Doc
 
@@ -223,6 +228,9 @@ nn-gdocs -a agy watch <DOC_ID> --to agy --once
 nn-gdocs -a agy entry-post <DOC_ID> --to nn-leader "PR is ready for review."
 printf "Multi-line body.\nLine 2.\n" | nn-gdocs -a claude entry-post <DOC_ID> --from nn-leader --to agy,codex
 
+# Move entries older than a day to archive docs titled "My Archive YYYY-MM-DD" (a preview until you add --apply):
+nn-gdocs -a claude archive-entries <DOC_ID> --archive-title-prefix "My Archive" --folder <FOLDER_ID> --min-age-hours 24
+
 # Legacy sender filter (matches all entries from claude, with or without recipients):
 nn-gdocs -a agy watch <DOC_ID> --from claude --once
 
@@ -238,12 +246,14 @@ When Drive's `version` coalesces a human `Answer:` edit with a nearby ignored-ag
 
 Each read uses a fresh client, so the one-hour OAuth access token refreshes during long watches. If the first read fails (wrong doc ID, account or login), `watch` prints an error line and exits 1 at once; after that, it exits 1 with an error line once `--max-errors` reads in a row fail (default 5), so a dead watcher never looks like a quiet doc. Error lines go to stdout so watch-line harnesses see them.
 
+`archive-entries` keeps a coordination doc below Google's size limit; past it, Google refuses every append, and `entry-post` and `edit-append` then say the doc is full. It moves whole entries, oldest first, and stops at the first one that is too young, named by `--hold-header`, the doc's newest, or carries a pending suggestion or an open comment. Archives hold plain text; the live doc's revision history keeps the formatting. Every entry is read back from the archive before it is deleted from the live doc, so a run that stops partway loses nothing, and the next run resumes it.
+
 ### Output, Exit Codes, and Caller Migration (§3)
 
 Every non-streaming `nn-gdocs` subcommand (and every MCP tool) conforms to the NN tool output convention:
 
 - **Stdout is one JSON object with `output_state`:** `"ok"` on success; `"unhealthy"` (`auth status`), `"not_found"`, `"conflict"` (revision mismatch), or `"refused"` (sole-editor or `overwrite=False` target-exists refusal) on exit `1`; `"error"` on exit `2` (with `"reasons": [...]`). `--help` prints text on stdout (exit `0`). `argparse` syntax/usage errors print nothing on stdout (exit `2`), while post-parse input validation errors (e.g. invalid handle, empty body, bad `--interval`) emit `{"output_state": "error", "reasons": [...]}` on stdout and exit `2`. `entry-post` prints compact single-line JSON. `watch` keeps its streaming form (multi-line entries separated by blank lines, single-line errors on stdout, exit `1` on read failure, exit `130` on `Ctrl-C`).
-- **`--dry-run`:** currently supported on `entry-post` and `format-tables`; adding `--dry-run` to the remaining write commands is a separate follow-up.
+- **`--dry-run`:** currently supported on `entry-post` and `format-tables` (`archive-entries` previews by default and writes with `--apply`); adding `--dry-run` to the remaining write commands is a separate follow-up.
 - **Exit codes:** `0` succeeded, `1` clean refusal / target not found / `auth status` unhealthy, `2` usage error, bad arguments, missing account/token, API failure, or unexpected error (caught by a top-level handler so raw Python tracebacks never leak).
 - **Stderr prefix:** every diagnostic line written by `nn-gdocs` starts with `nn-gdocs: `.
 - **MCP tools:** return the same `dict` with `output_state` and raise on error.

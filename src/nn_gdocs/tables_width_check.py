@@ -4,16 +4,15 @@ In Pageless mode a table wider than the reader's window does not shrink: it
 scrolls sideways and its cells' text runs off the right edge instead of
 wrapping. format-tables and create size tables to the cap, but a column added
 or dragged in the Docs UI widens a table later, so this check reads every doc
-in a folder and lists the tables over the cap. Fix one with format-tables.
+in a folder and the folders below it and lists the tables over the cap. Fix one with format-tables.
 """
 
 from __future__ import annotations
 
 from typing import Any, Protocol
 
-from nn_gdocs.google_docs_client import DEFAULT_TARGET_TABLE_WIDTH_PT
+from nn_gdocs.google_docs_client import DEFAULT_TARGET_TABLE_WIDTH_PT, GOOGLE_DOC_MIME_TYPE
 
-GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
 # format-tables rounds each column to 0.1 PT, so a formatted table can total a hair over the cap.
 WIDTH_SLACK_PT = 1.0
 
@@ -78,7 +77,7 @@ def tables_width_check(
     *,
     max_width_pt: float = DEFAULT_TARGET_TABLE_WIDTH_PT,
 ) -> dict[str, Any]:
-    """Read every Google Doc directly in the folder and report its over-wide Pageless tables."""
+    """Read every Google Doc in the folder and the folders below it, and report its over-wide Pageless tables."""
     if max_width_pt <= 0:
         raise ValueError(f"max_width_pt must be positive, got {max_width_pt}")
     docs = [f for f in client.list_folder(folder_id_or_url) if f.get("mimeType") == GOOGLE_DOC_MIME_TYPE]

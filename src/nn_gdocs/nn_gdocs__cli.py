@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import math
 import os
@@ -18,19 +19,28 @@ from nn_gdocs.agent_oauth_tokens import (
     list_accounts,
     login,
     read_token_metadata,
+    refresh_token_expires_in,
     token_path,
 )
 from nn_gdocs.change_list_apply import apply_change_list
+from nn_gdocs.coordination_doc_entries_archive import DEFAULT_ARCHIVE_MAX_CHARS, DEFAULT_MIN_AGE_HOURS, archive_entries
 from nn_gdocs.coordination_doc_entries_watch import WatchState, watch
 from nn_gdocs.coordination_doc_entries_watch import default_state_file_path as default_watch_state_file_path
 from nn_gdocs.coordination_doc_entry_post import (
+    check_recipient_count,
     normalize_entry_body,
     normalize_recipients,
     post_entry,
     validate_sender,
 )
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import DEFAULT_TARGET_TABLE_WIDTH_PT, GoogleDocsClient, extract_doc_and_tab
+from nn_gdocs.google_docs_client import (
+    DEFAULT_TARGET_TABLE_WIDTH_PT,
+    GoogleDocsClient,
+    add_threads_awaiting_agent,
+    agent_account_matcher,
+    extract_doc_and_tab,
+)
 from nn_gdocs.human_edits_watch import (
     build_state_snapshot,
     default_state_file_path,
@@ -41,8 +51,10 @@ from nn_gdocs.human_edits_watch import (
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 from nn_gdocs.tables_width_check import tables_width_check
@@ -67,8 +79,17 @@ def _with_output_state(data: dict[str, Any], state: str = "ok") -> dict[str, Any
     return {"output_state": state, **data}
 
 
+def _edit_write_mode(mode: str) -> str:
+    """Map an edit command's --mode to the client's write mode: auto follows the doc's tag, edit forces EDIT."""
+    return "AUTO" if mode == "auto" else "EDIT"
+
+
 def _default_folder(explicit: str | None) -> str | None:
     return explicit or os.environ.get("NN_GDOCS_DEFAULT_FOLDER")
+
+
+# auth status warns when a refresh token has fewer hours left than this (two days' notice).
+REFRESH_TOKEN_WARN_HOURS = 48
 
 
 def _run_auth_status(explicit_account: str | None) -> int:
@@ -131,6 +152,7 @@ def _run_auth_status(explicit_account: str | None) -> int:
 
     results: list[dict[str, Any]] = []
     reasons: list[str] = []
+    warnings: list[str] = []
     all_ok = True
     for acct in accounts:
         entry: dict[str, Any] = {"account": acct}
@@ -154,6 +176,24 @@ def _run_auth_status(explicit_account: str | None) -> int:
             entry["status"] = "ok"
             entry["email"] = email
             entry["has_refresh_token"] = True
+            try:
+                expires_in = refresh_token_expires_in(acct)
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
+                # The token works; only the optional expiry lookup failed, so warn without failing the account.
+                expires_in = None
+                entry["refresh_token_expiry_error"] = _one_line(exc)
+                warnings.append(f"{acct}: could not check the refresh token expiry: {_one_line(exc)}")
+            if expires_in is not None:
+                expires_at = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=expires_in)
+                entry["refresh_token_expires_at"] = expires_at.isoformat(timespec="minutes").replace("+00:00", "Z")
+                hours = expires_in / 3600
+                warning = (
+                    f"{acct}: refresh token expires in {hours:.1f} h ({entry['refresh_token_expires_at']}): a 7-day grant from when "
+                    f"the OAuth app was in Testing. Publish the app In production, then run: nn-gdocs auth login {acct}"
+                )
+                if hours < REFRESH_TOKEN_WARN_HOURS:
+                    entry["warning"] = warning
+                    warnings.append(warning)
         except (RuntimeError, FileNotFoundError, ValueError, TypeError, OSError, httpx.HTTPError) as exc:
             err_text = _one_line(exc)
             entry["status"] = "error"
@@ -170,10 +210,12 @@ def _run_auth_status(explicit_account: str | None) -> int:
         "client_secret_exists": secret_exists,
         "accounts": results,
     }
+    if warnings:
+        payload["warnings"] = warnings
     if reasons:
         payload["reasons"] = reasons
-        for reason in reasons:
-            print(f"{_TOOL_NAME}: {reason}", file=sys.stderr)
+    for line in warnings + reasons:
+        print(f"{_TOOL_NAME}: {line}", file=sys.stderr)
     _print_json(payload)
     return 0 if all_ok else 1
 
@@ -303,6 +345,7 @@ def _run_human_edits_watch(args: argparse.Namespace) -> int:
 def _run_entry_post(args: argparse.Namespace) -> int:
     """Append a dated addressed coordination entry and print one JSON line."""
     recipients = normalize_recipients(args.recipients)
+    check_recipient_count(recipients, all_must_act=args.all_must_act)
     sender = validate_sender(args.sender) if args.sender is not None else None
     if args.text is None or args.text == "-":
         if args.text is None and sys.stdin.isatty():
@@ -320,6 +363,7 @@ def _run_entry_post(args: argparse.Namespace) -> int:
             sender=sender,
             tab_id=args.tab,
             dry_run=args.dry_run,
+            all_must_act=args.all_must_act,
         )
     _print_json(_with_output_state(result), compact=True)
     return 0
@@ -384,17 +428,17 @@ def build_parser() -> argparse.ArgumentParser:
     # list-folder
     lf = sub.add_parser(
         "list-folder",
-        help="List files in a shared Google Drive folder.",
-        description='List files in a shared Drive folder as {"output_state": "ok", "files": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.',
+        help="List files in a shared Google Drive folder and the folders below it.",
+        description='List files in a shared Drive folder and every folder below it (each file names its folder path) as {"output_state": "ok", "files": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.',
     )
     lf.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
 
     # tables-width-check
     twc = sub.add_parser(
         "tables-width-check",
-        help="List Pageless tables wider than the cap in every doc in a folder.",
+        help="List Pageless tables wider than the cap in every doc in a folder and the folders below it.",
         description=(
-            "Read every Google Doc directly in a Drive folder and list its Pageless tables wider than the cap "
+            "Read every Google Doc in a Drive folder and every folder below it, and list its Pageless tables wider than the cap "
             "(a table wider than the reader's window scrolls sideways instead of wrapping). Fix one with format-tables. "
             "Exit 0 if none, 1 if any (or folder not found), 2 on error."
         ),
@@ -411,9 +455,10 @@ def build_parser() -> argparse.ArgumentParser:
     rd = sub.add_parser(
         "read",
         help="Read doc text, inline suggestions, links, and comments.",
-        description="Read a Google Doc. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
+        description="Read a Google Doc. threads_awaiting_agent, above the text, lists every open comment or suggestion thread "
+        "whose last message is from a person. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
     )
-    rd.add_argument("doc", help="Document ID or URL.")
+    rd.add_argument("doc", help="Document ID or URL, or a doc's exact title in the NN folder (NN_GDOCS_DEFAULT_FOLDER), such as 'NN Glossary'.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
     trim = rd.add_argument_group(
         "trimmed read",
@@ -592,10 +637,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ep.add_argument("--tab", help="Optional tab ID or title.")
     ep.add_argument(
+        "--all-must-act",
+        action="store_true",
+        help=(
+            "Allow more than 3 recipients: says each of them has work in this entry. Every addressed agent wakes, so without it entry-post refuses more than 3."
+        ),
+    )
+    ep.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate inputs and print the formatted header JSON without appending to the doc.",
     )
+
+    # archive-entries
+    ea = sub.add_parser(
+        "archive-entries",
+        help="Move a coordination doc's old dated entries to archive docs (previews unless --apply).",
+        description=(
+            "Move a coordination doc's oldest dated entries to the newest archive doc in a folder, titled 'PREFIX YYYY-MM-DD', starting a new "
+            "one when it is full. Entries are copied as plain text, read back, and only then deleted from the doc. Stops at the first entry that "
+            "is too young, held, the doc's newest, or has a pending suggestion or an open comment. Previews unless --apply. "
+            "Exit 0 if done (or nothing to move), 1 if the doc or folder was not found, 2 on usage, auth or API error or if it stopped partway."
+        ),
+    )
+    ea.add_argument("doc", help="Document ID or URL.")
+    ea.add_argument("--archive-title-prefix", required=True, help="Archive docs are titled 'PREFIX YYYY-MM-DD', by their first entry's date.")
+    ea.add_argument("--folder", help="Folder ID or URL of the archive docs (default: NN_GDOCS_DEFAULT_FOLDER).")
+    ea.add_argument("--min-age-hours", type=float, default=DEFAULT_MIN_AGE_HOURS, help="Move only entries older than this (default: %(default)g).")
+    ea.add_argument(
+        "--hold-header",
+        dest="hold_headers",
+        action="append",
+        default=[],
+        help="Keep the entry with this exact [header] and every later one (repeatable).",
+    )
+    ea.add_argument("--archive-max-chars", type=int, default=DEFAULT_ARCHIVE_MAX_CHARS, help="Start a new archive doc past this size (default: %(default)s).")
+    ea.add_argument("--apply", action="store_true", help="Move the entries (default: only print what would move).")
 
     # export
     ex = sub.add_parser(
@@ -649,7 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     # suggest-replace / edit-replace
     for name, mode_desc in [
         ("suggest-replace", "Submit a native Suggested Edit replacing text."),
-        ("edit-replace", "Directly replace live text (writeMode=EDIT)."),
+        ("edit-replace", "Replace live text directly (a Suggested Edit on a #suggest doc unless --mode edit)."),
     ]:
         rp = sub.add_parser(
             name,
@@ -661,6 +738,13 @@ def build_parser() -> argparse.ArgumentParser:
         rp.add_argument("--replace", required=True, help="Replacement text.")
         rp.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
         rp.add_argument("--tab", help="Optional tab ID or title.")
+        if name == "edit-replace":
+            rp.add_argument(
+                "--mode",
+                choices=("auto", "edit"),
+                default="auto",
+                help="auto (default): a Suggested Edit if the doc's header carries #suggest, else a direct edit. edit: always direct; only for a direct edit the user approved on a #suggest doc.",
+            )
         rp.add_argument(
             "--no-preserve-link",
             action="store_true",
@@ -675,7 +759,7 @@ def build_parser() -> argparse.ArgumentParser:
     # suggest-insert / edit-insert
     for name, mode_desc in [
         ("suggest-insert", "Submit a native Suggested Insertion after anchor text."),
-        ("edit-insert", "Directly insert text after anchor text (writeMode=EDIT)."),
+        ("edit-insert", "Insert text after anchor text directly (a Suggested Edit on a #suggest doc unless --mode edit)."),
     ]:
         ins = sub.add_parser(
             name,
@@ -687,6 +771,13 @@ def build_parser() -> argparse.ArgumentParser:
         ins.add_argument("--text", required=True, help="Text to insert.")
         ins.add_argument("--occurrence", type=int, default=1, help="1-based occurrence (default: 1).")
         ins.add_argument("--tab", help="Optional tab ID or title.")
+        if name == "edit-insert":
+            ins.add_argument(
+                "--mode",
+                choices=("auto", "edit"),
+                default="auto",
+                help="auto (default): a Suggested Edit if the doc's header carries #suggest, else a direct edit. edit: always direct; only for a direct edit the user approved on a #suggest doc.",
+            )
         ins.add_argument(
             "--dry-run",
             action="store_true",
@@ -703,6 +794,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--text", required=True, help="Text to append.")
     ap.add_argument("--suggest", action="store_true", help="Append as a Suggested Edit instead of live edit.")
     ap.add_argument("--tab", help="Optional tab ID or title.")
+    ap.add_argument(
+        "--mode",
+        choices=("auto", "edit"),
+        default="auto",
+        help="auto (default): a Suggested Edit if the doc's header carries #suggest, else a direct edit. edit: always direct; only for a direct edit the user approved on a #suggest doc.",
+    )
     ap.add_argument(
         "--dry-run",
         action="store_true",
@@ -762,7 +859,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto (default): Suggested Edits if the doc's header line carries #suggest, else direct edits.",
     )
     ca.add_argument("--tab", help="Optional tab ID or title.")
-    ca.add_argument("--dry-run", action="store_true", help="Read and plan every change, report what would happen, write nothing.")
+    ca.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read and plan every change, report what would happen, write nothing. Rarely needed: a real run writes only the changes it can place, so fix and resend the refused ones; dry-run when the changes must land all together.",
+    )
 
     # edit-link
     lk = sub.add_parser(
@@ -853,6 +954,22 @@ def build_parser() -> argparse.ArgumentParser:
     ry.add_argument("--reopen", action="store_true", help="Reopen the thread with this reply.")
     ry.add_argument("--assignee", help="Optional email address to reassign the thread to.")
 
+    # rename
+    rn = sub.add_parser(
+        "rename",
+        help="Rename a doc in Drive (its title only).",
+        description=(
+            "Rename one Drive file; the doc's body is untouched. With --expect-title, refuses unless the current "
+            "title is exactly OLD. A doc already titled NEW reports renamed with changed false. Refuses a trashed "
+            "file or one Drive says you cannot rename. "
+            "Exit 0 if renamed (or would be, with --dry-run), 1 if refused or not found, 2 on error."
+        ),
+    )
+    rn.add_argument("doc", help="Document ID or URL.")
+    rn.add_argument("--title", required=True, metavar="NEW", help="The new title.")
+    rn.add_argument("--expect-title", metavar="OLD", help="The doc's exact current title; refuse if it differs.")
+    rn.add_argument("--dry-run", action="store_true", help="Run every check and report, without renaming.")
+
     # trash
     tr = sub.add_parser(
         "trash",
@@ -861,13 +978,38 @@ def build_parser() -> argparse.ArgumentParser:
             "Move one doc to Drive Trash. Refuses unless the calling account owns it, created it and is its only "
             "editor in Drive's revision history, and it is in My Drive (not a shared drive). Drive keeps trashed "
             "files restorable for 30 days. Inside the NN folder (NN_GDOCS_DEFAULT_FOLDER; refused if unset), at any depth, it also refuses unless the title starts "
-            "with 'NN Test \u2014' or '[EXP COPY]' (no override; anything else there is Ned's to trash through NN User Tasks). "
+            "with 'NN Test \u2014' or '[EXP COPY]', unless the user approved the trash (--approved-by-user with --expect-title). "
             "A doc of yours already in the trash reports trashed with changed false. "
             "Exit 0 if trashed (or would be, with --dry-run), 1 if refused or not found, 2 on error."
         ),
     )
     tr.add_argument("doc", help="Document ID or URL.")
     tr.add_argument("--dry-run", action="store_true", help="Run every check and report, without trashing.")
+    tr.add_argument(
+        "--approved-by-user",
+        metavar="QUOTE",
+        help=(
+            "The user's words approving this trash, quoted. With --expect-title, trashes a doc in the NN folder "
+            "that the user approved: the doc must still be yours and in My Drive, the title must match exactly, "
+            "the throwaway-title and sole-editor rules are skipped, and the trash is logged to "
+            "~/.local/state/nn-gdocs/trash-approved-by-user.jsonl first."
+        ),
+    )
+    tr.add_argument("--expect-title", metavar="TITLE", help="The doc's exact current title; required with --approved-by-user.")
+
+    acc = sub.add_parser(
+        "accept-suggestion",
+        help="Accept agents' pending suggestions via Google Docs API acceptSuggestion.",
+        description=(
+            "Accept one or more pending suggestions, all or none, pinned to one read. Refused (exit 1) on a #suggest doc, "
+            "where only the user accepts, and when any suggestion isn't pending or wasn't made by an agent account. "
+            "Agent accounts are the ones human-edits-watch ignores: ~/.config/nedsnodes/human-edits-watch.json "
+            "(ignore_display_names, ignore_user_ids, ...) if present, else every locally configured nn-gdocs account."
+        ),
+    )
+    acc.add_argument("doc", help="Document ID or URL.")
+    acc.add_argument("--suggestion-id", required=True, action="append", dest="suggestion_ids", help="Suggestion ID (e.g. suggest.abc123); repeat for several.")
+    acc.add_argument("--dry-run", action="store_true", help="Run every check without accepting.")
 
     # reject-suggestion / delete-suggestion
     for name, desc in [
@@ -932,7 +1074,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             _print_json({"folder_id": folder, **report})
             return 0 if report["output_state"] == "ok" else 1
         elif args.command == "read":
-            result = client.read_doc(args.doc, tab_id=args.tab)
+            doc_ref, from_title = client.resolve_doc_title(args.doc, _default_folder(None))
+            result = add_threads_awaiting_agent(client.read_doc(doc_ref, tab_id=args.tab))
             trim_args = {
                 "include_comments": args.include_comments,
                 "include_suggestions": args.include_suggestions,
@@ -943,6 +1086,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             }
             if any(v is not None and v is not False for v in trim_args.values()):
                 result = trim_doc_read(result, **trim_args)
+            if from_title:
+                result = {**result, "resolved_from_title": from_title}
             _print_json(_with_output_state(result))
         elif args.command == "probe-doc":
             _print_json(
@@ -980,7 +1125,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 )
             )
         elif args.command in ("suggest-replace", "edit-replace"):
-            mode = "SUGGEST" if args.command == "suggest-replace" else "EDIT"
+            mode = "SUGGEST" if args.command == "suggest-replace" else _edit_write_mode(args.mode)
             res = client.replace_text(
                 args.doc,
                 find=args.find,
@@ -993,7 +1138,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             )
             _print_json(_with_output_state(res.model_dump()))
         elif args.command in ("suggest-insert", "edit-insert"):
-            mode = "SUGGEST" if args.command == "suggest-insert" else "EDIT"
+            mode = "SUGGEST" if args.command == "suggest-insert" else _edit_write_mode(args.mode)
             res = client.insert_after(
                 args.doc,
                 after=args.after,
@@ -1008,7 +1153,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             res = client.append_text(
                 args.doc,
                 text=args.text,
-                write_mode="SUGGEST" if args.suggest else "EDIT",
+                write_mode="SUGGEST" if args.suggest else _edit_write_mode(args.mode),
                 tab_id=args.tab,
                 dry_run=args.dry_run,
             )
@@ -1078,8 +1223,31 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 assignee=args.assignee,
             )
             _print_json(_with_output_state(res.model_dump()))
+        elif args.command == "rename":
+            _print_json(client.rename_doc(args.doc, title=args.title, expect_title=args.expect_title, dry_run=args.dry_run))
+        elif args.command == "archive-entries":
+            folder = _default_folder(args.folder)
+            if not folder:
+                parser.error("Pass --folder or set NN_GDOCS_DEFAULT_FOLDER.")
+            _print_json(
+                archive_entries(
+                    client,
+                    args.doc,
+                    folder=folder,
+                    title_prefix=args.archive_title_prefix,
+                    min_age_hours=args.min_age_hours,
+                    hold_headers=args.hold_headers,
+                    archive_max_chars=args.archive_max_chars,
+                    apply=args.apply,
+                )
+            )
         elif args.command == "trash":
-            _print_json(client.trash_doc(args.doc, dry_run=args.dry_run))
+            if (args.approved_by_user is None) != (args.expect_title is None):
+                parser.error("--approved-by-user and --expect-title go together.")
+            _print_json(client.trash_doc(args.doc, dry_run=args.dry_run, approved_by_user=args.approved_by_user, expect_title=args.expect_title))
+        elif args.command == "accept-suggestion":
+            res = client.accept_suggestions(args.doc, suggestion_ids=args.suggestion_ids, is_agent=agent_account_matcher().matches, dry_run=args.dry_run)
+            _print_json(_with_output_state(res.model_dump()))
         elif args.command == "reject-suggestion":
             res = client.reject_suggestion(args.doc, suggestion_id=args.suggestion_id)
             _print_json(_with_output_state(res.model_dump()))
@@ -1106,7 +1274,7 @@ def run_nn_gdocs_cli(argv: list[str] | None = None) -> int:
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "conflict", "reasons": [msg]}, compact=compact)
         return 1
-    except (SoleEditorRefusedError, ExportTargetExistsError) as exc:
+    except (SoleEditorRefusedError, RenameRefusedError, SuggestionAcceptRefusedError, ExportTargetExistsError) as exc:
         msg = _one_line(exc)
         print(f"{_TOOL_NAME}: {msg}", file=sys.stderr)
         _print_json({"output_state": "refused", "reasons": [msg]}, compact=compact)

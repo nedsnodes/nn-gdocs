@@ -124,6 +124,7 @@ def _run_timeline(
     steps: list[dict[str, Any]],
     *,
     init_doc: dict[str, Any],
+    init_user: dict[str, Any] | None = None,
     init_comments: list[dict[str, Any]] | None = None,
     interval: float = 10.0,
     quiet_seconds: float = 60.0,
@@ -140,7 +141,7 @@ def _run_timeline(
     reads = [0]
     current_state: dict[str, Any] = {
         "version": "1",
-        "user": _agent_user(),
+        "user": init_user or _agent_user(),
         "doc": init_doc,
         "comments": list(init_comments or []),
         "probe_error": None,
@@ -781,3 +782,93 @@ def test_mixed_delta_ge_2_agent_modifier_tags_coalesced_with_agent_edit() -> Non
     assert len(ans_events) == 1
     assert ans_events[0]["answer"] == "Approved"
     assert ans_events[0].get("coalesced_with_agent_edit") is True
+
+
+def test_agent_multi_bump_write_is_never_credited_to_the_previous_human() -> None:
+    """One agent write can bump the Drive version twice; that window must not reuse the last human's label."""
+    init = _user_tasks_doc()
+    human = _user_tasks_doc(extra_prose="Human note")
+    agent = _user_tasks_doc(extra_prose="Human note", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": human},
+            {"at": 100.0},
+            {"at": 300.0, "version": "4", "user": _agent_user(), "doc": agent},
+            {"at": 500.0},
+        ],
+        init_doc=init,
+    )
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [
+        ("Human Reviewer", ["+ Human note"]),
+        ("unknown", ["+ Task: read the messaging design"]),
+    ]
+
+
+def test_agent_multi_bump_write_after_an_answer_is_not_credited_to_the_answering_human() -> None:
+    """An edit that only fills an Answer: line emits no text event, so its author must not wait for the next one."""
+    answered = _user_tasks_doc(ans1="Approved")
+    agent = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": answered},
+            {"at": 200.0},
+            {"at": 300.0, "version": "4", "user": _agent_user(), "doc": agent},
+            {"at": 500.0},
+        ],
+        init_doc=_user_tasks_doc(ans1=""),
+    )
+    assert [e["answer"] for e in events if e["kind"] == "answer" and e["settled"]] == ["Approved"]
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
+
+
+def test_an_answer_given_while_agent_lines_wait_does_not_claim_them() -> None:
+    """The answer restarts the quiet timer, so the agent's lines are flushed after it, still without an author."""
+    agent = _user_tasks_doc(ans1="", trailing_note="Task: read the messaging design")
+    answered = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "3", "user": _agent_user(), "doc": agent},
+            {"at": 30.0, "version": "4", "user": _human_user(), "doc": answered},
+            {"at": 100.0},
+            {"at": 300.0},
+        ],
+        init_doc=_user_tasks_doc(ans1=""),
+    )
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
+
+
+def test_a_human_edit_while_agent_lines_wait_does_not_claim_them() -> None:
+    agent = _user_tasks_doc(trailing_note="Task: read the messaging design")
+    both = _user_tasks_doc(extra_prose="Human note", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "3", "user": _agent_user(), "doc": agent},
+            {"at": 30.0, "version": "4", "user": _human_user(), "doc": both},
+            {"at": 200.0},
+        ],
+        init_doc=_user_tasks_doc(),
+    )
+    assert [e["author"] for e in events if e["kind"] == "text"] == ["unknown"]
+
+
+def test_text_changed_while_the_watcher_was_down_has_no_known_author(tmp_path: Path) -> None:
+    """The last editor isn't proof of who wrote every line, so a restart doesn't name them."""
+    state_file = tmp_path / "watch-state.json"
+    _run_timeline([{"at": 10.0}], init_doc=_user_tasks_doc(), state_file=state_file)
+    changed = _user_tasks_doc(ans1="Approved", trailing_note="Task: read the messaging design")
+    _rc, events, _ = _run_timeline([{"at": 100.0}, {"at": 300.0}], init_doc=changed, init_user=_human_user(), state_file=state_file)
+    assert [(e["author"], e["changed_lines"]) for e in events if e["kind"] == "text"] == [("unknown", ["+ Task: read the messaging design"])]
+
+
+def test_one_human_saving_twice_before_the_flush_is_still_named() -> None:
+    first = _user_tasks_doc(extra_prose="Human note")
+    second = _user_tasks_doc(extra_prose="Human note, finished")
+    _rc, events, _ = _run_timeline(
+        [
+            {"at": 10.0, "version": "2", "user": _human_user(), "doc": first},
+            {"at": 20.0, "version": "3", "user": _human_user(), "doc": second},
+            {"at": 200.0},
+        ],
+        init_doc=_user_tasks_doc(),
+    )
+    assert [e["author"] for e in events if e["kind"] == "text"] == ["Human Reviewer"]

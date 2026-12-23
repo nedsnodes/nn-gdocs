@@ -6,7 +6,8 @@ from typing import Any, Self
 import pytest
 
 from nn_gdocs import nn_gdocs__cli as cli
-from nn_gdocs.tables_width_check import GOOGLE_DOC_MIME_TYPE, table_width_pt, tables_width_check, wide_tables
+from nn_gdocs.google_docs_client import GOOGLE_DOC_MIME_TYPE
+from nn_gdocs.tables_width_check import table_width_pt, tables_width_check, wide_tables
 
 
 def _table(widths: list[float | None], *, columns: int | None = None) -> dict[str, Any]:

@@ -56,17 +56,54 @@ def test_resolve_write_mode_reads_the_whole_header_block_in_accepted_text_only()
     assert resolve_write_mode(title_first, "auto", None, False)[0] == "SUGGEST"
     pending_tag = _doc([("Index: x · ", {}), ("#suggest", {"suggestedInsertionIds": ["s1"]}), ("\n", {})], HR, "Body.\n")
     assert resolve_write_mode(pending_tag, "auto", None, False)[0] == "EDIT"
+    # A pending deletion or replacement covering #suggest has not been accepted yet, so the accepted header still carries #suggest.
+    pending_replace_with_hr = _doc(
+        [
+            ("Index: x · ", {}),
+            ("Status: #placeholder · #suggest", {"suggestedDeletionIds": ["s1"]}),
+            ("Status: #live · #suggest", {"suggestedInsertionIds": ["s1"]}),
+            ("\n", {}),
+        ],
+        HR,
+        "Body.\n",
+    )
+    assert resolve_write_mode(pending_replace_with_hr, "auto", None, False)[0] == "SUGGEST"
+    pending_delete_with_hr = _doc(
+        [("Index: x · ", {}), ("#suggest", {"suggestedDeletionIds": ["s1"]}), ("#edit", {"suggestedInsertionIds": ["s1"]}), ("\n", {})],
+        HR,
+        "Body.\n",
+    )
+    assert resolve_write_mode(pending_delete_with_hr, "auto", None, False)[0] == "SUGGEST"
     body_only = _doc("Index: x · #edit\n", HR, "The tags are #suggest and #edit.\n")
     assert resolve_write_mode(body_only, "auto", None, False)[0] == "EDIT"
     assert resolve_write_mode(_doc("Index: x · #suggest-later\n", HR), "auto", None, False)[0] == "EDIT"
 
 
-def test_resolve_write_mode_without_a_rule_reads_only_the_first_tagged_paragraph() -> None:
+def test_resolve_write_mode_without_a_rule_reads_only_the_index_or_owner_line() -> None:
     header = "Index: NN Working Docs · Status: #placeholder · #edit (Drive only) · #last-edit: 2026-12-08\n"
     rules = "A doc's header tag alone sets edit mode: #edit = direct edits; #suggest = Suggested Edits.\n"
     assert resolve_write_mode(_doc(header, "## Role\n", rules), "auto", None, False)[0] == "EDIT"
     titled = _doc("NN Naming Rules\n", "Index: x · #placeholder · #suggest\n", "Body.\n")
     assert resolve_write_mode(titled, "auto", None, False)[0] == "SUGGEST"
+    pending_replace_ruleless = _doc(
+        "NN Naming Rules\n",
+        [
+            ("Index: x · ", {}),
+            ("Status: #placeholder · #suggest", {"suggestedDeletionIds": ["s1"]}),
+            ("Status: #live · #suggest", {"suggestedInsertionIds": ["s1"]}),
+            ("\n", {}),
+        ],
+        "Body.\n",
+    )
+    assert resolve_write_mode(pending_replace_ruleless, "auto", None, False)[0] == "SUGGEST"
+    owner_first = _doc("Owner: tools-manager · Status: #placeholder · #suggest\n", "Body.\n")
+    assert resolve_write_mode(owner_first, "auto", None, False)[0] == "SUGGEST"
+    # A checkpoint doc with no metadata line: body notes near the top that mention #suggest must not set the mode.
+    no_header = _doc("Last updated: 16:24 · Status: active\n", "0. First Actions\n", "3. DONE as Suggested Edits (both docs #suggest)\n")
+    assert resolve_write_mode(no_header, "auto", None, False) == (
+        "EDIT",
+        "the doc's header has no #suggest tag, so #edit (the default) applies",
+    )
 
 
 def test_plan_orders_writes_from_the_end_so_earlier_indices_stay_valid() -> None:
@@ -527,3 +564,34 @@ def test_several_rows_below_the_same_row_land_in_the_callers_order() -> None:
     assert first_cells == ["three", "two", "one"]  # each new row goes directly below alpha, so the last is written first
     text, _ = __import__("nn_gdocs.change_list_apply", fromlist=["_predict_text"])._predict_text(plan)
     assert "alpha\nlive\none\nnew\ntwo\nnew\nthree\nnew\nAfter." in text
+
+
+def _bulleted(raw: dict[str, Any], *paragraph_numbers: int) -> dict[str, Any]:
+    for n in paragraph_numbers:
+        raw["body"]["content"][n]["paragraph"]["bullet"] = {"listId": "kix.l1"}
+    return raw
+
+
+def test_plan_matches_a_read_list_item_and_keeps_it_a_bullet() -> None:
+    raw = _bulleted(_doc(HEADER_EDIT, "Intro\n", "foo item\n", "Tail\n"), 2)
+    plan = plan_doc_changes(raw, [{"op": "replace", "find": "- foo item", "text": "- bar item"}])
+    assert [r["status"] for r in plan.results] == ["would_apply"]
+    inserted = next(r["insertText"] for r in plan.requests if "insertText" in r and r["insertText"]["text"] == "bar item")
+    bullets = [r["createParagraphBullets"]["range"] for r in plan.requests if "createParagraphBullets" in r]
+    assert bullets and bullets[0]["startIndex"] == inserted["location"]["index"]
+
+
+def test_plan_append_after_a_list_item_does_not_leave_the_new_paragraphs_bulleted() -> None:
+    raw = _bulleted(_doc(HEADER_EDIT, "Intro\n", "last item\n"), 2)
+    plan = plan_doc_changes(raw, [{"op": "append", "text": "\n[header] next entry"}])
+    assert [r["status"] for r in plan.results] == ["would_apply"]
+    assert any("deleteParagraphBullets" in r for r in plan.requests)
+    assert not any("createParagraphBullets" in r for r in plan.requests)
+
+
+def test_table_cell_set_keeps_a_leading_dash_literal() -> None:
+    raw = _table_doc()  # | Tool | Status | / | alpha | live |
+    plan = plan_doc_changes(raw, [{"op": "table_cell_set", "row_key": "alpha", "column": "Status", "expect": "live", "text": "- x"}])
+    assert plan.results[0]["status"] == "would_apply"
+    assert any(r.get("insertText", {}).get("text") == "- x" for r in plan.requests)
+    assert not any("createParagraphBullets" in r for r in plan.requests)

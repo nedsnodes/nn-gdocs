@@ -11,6 +11,7 @@ from typing import Any, Self
 import httpx
 import pytest
 
+from nn_gdocs import google_docs_client
 from nn_gdocs import nn_gdocs_mcp_server as mcp_server
 from nn_gdocs.doc_text_index import TextRange, find_text_range, render_document_markdown
 from nn_gdocs.google_docs_client import (
@@ -20,6 +21,8 @@ from nn_gdocs.google_docs_client import (
     build_insert_after_requests,
     build_insert_comment_requests,
     build_link_requests,
+    build_list_restyle_requests,
+    build_list_spacing_requests,
     build_pageless_and_table_width_requests,
     build_reject_suggestion_requests,
     build_replace_all_requests,
@@ -32,7 +35,8 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
-from nn_gdocs.nn_gdocs_errors import RevisionConflictError, SoleEditorRefusedError
+from nn_gdocs.human_edits_watch import IgnoredAccounts
+from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RenameRefusedError, RevisionConflictError, SoleEditorRefusedError, TargetNotFoundError
 
 
 def _make_mock_client(handler) -> GoogleDocsClient:
@@ -280,6 +284,46 @@ def test_partial_comment_failure_raises_with_reread_warning() -> None:
     client = _make_mock_client(handler)
     with pytest.raises(RuntimeError, match="Re-read the document before retrying"):
         client.replace_text("doc_tabs", find="hello", replace="hi", write_mode="SUGGEST")
+
+
+def _tree_client(children: dict[str, list[dict[str, Any]]], queries: list[str]) -> GoogleDocsClient:
+    """A client whose Drive holds ``children`` (folder ID -> its items)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["q"]
+        queries.append(query)
+        assert query.endswith(") and trashed = false")
+        found = [{**item, "parents": [parent]} for parent, items in children.items() if f"'{parent}' in parents" in query for item in items]
+        return httpx.Response(200, json={"files": found})
+
+    return _make_mock_client(handler)
+
+
+def test_list_folder_walks_subfolders_and_names_each_files_folder() -> None:
+    folder = "application/vnd.google-apps.folder"
+    queries: list[str] = []
+    client = _tree_client(
+        {
+            "folder_123": [{"id": "home", "name": "NN_home", "modifiedTime": "2026-01-01"}, {"id": "merge", "name": "merge", "mimeType": folder}],
+            "merge": [{"id": "skill", "name": "merge_skill", "modifiedTime": "2026-01-03"}, {"id": "docs", "name": "docs", "mimeType": folder}],
+            # a loop back to a folder already listed must not be followed again
+            "docs": [{"id": "hld", "name": "merge__hld", "modifiedTime": "2026-01-02"}, {"id": "merge", "name": "merge", "mimeType": folder}],
+        },
+        queries,
+    )
+    files = client.list_folder("folder_123")
+    assert [(f["id"], f["folder"]) for f in files] == [("skill", "merge"), ("hld", "merge/docs"), ("home", "")]
+    assert all("parents" not in f for f in files)
+    assert len(queries) == 3
+
+
+def test_list_folder_splits_many_folders_into_several_queries() -> None:
+    folder = "application/vnd.google-apps.folder"
+    subfolders = [{"id": f"sub_{n:02}", "name": f"s{n:02}", "mimeType": folder} for n in range(45)]
+    queries: list[str] = []
+    client = _tree_client({"folder_123": subfolders, "sub_00": [{"id": "a", "name": "A"}], "sub_44": [{"id": "b", "name": "B"}]}, queries)
+    assert {(f["id"], f["folder"]) for f in client.list_folder("folder_123")} == {("a", "s00"), ("b", "s44")}
+    assert len(queries) == 3
 
 
 def test_list_folder_pagination_and_create_doc_multipart() -> None:
@@ -1291,18 +1335,20 @@ def test_build_replace_all_requests_handles_headings_fences_links_and_empty_body
     assert reqs[0] == {"deleteContentRange": {"range": {"startIndex": 1, "endIndex": 42, "tabId": "t.0"}}}
     inserted = reqs[1]["insertText"]["text"]
     assert inserted.startswith("1. Status\nSee NN Home 🚀.\n```\n# not a heading\n```\nDetails\nDone.")
-    # Third resets paragraph style to NORMAL_TEXT; fourth clears stale links with textStyle={}
+    # Third resets paragraph style to NORMAL_TEXT and spacing; fourth clears old bullets; fifth clears stale links with textStyle={}
     assert reqs[2]["updateParagraphStyle"]["paragraphStyle"] == {"namedStyleType": "NORMAL_TEXT"}
-    assert reqs[3]["updateTextStyle"]["textStyle"] == {}
-    assert reqs[3]["updateTextStyle"]["fields"] == "link"
+    assert reqs[2]["updateParagraphStyle"]["fields"] == "namedStyleType,spaceBelow"
+    assert "deleteParagraphBullets" in reqs[3]
+    assert reqs[4]["updateTextStyle"]["textStyle"] == {}
+    assert reqs[4]["updateTextStyle"]["fields"] == "link"
 
     # Headings: only "## 1. Status" (HEADING_2) and "### Details" (HEADING_3); "# not a heading" inside fence ignored!
-    heading_ops = [r["updateParagraphStyle"] for r in reqs[4:] if "updateParagraphStyle" in r]
+    heading_ops = [r["updateParagraphStyle"] for r in reqs[5:] if "updateParagraphStyle" in r]
     assert [h["paragraphStyle"]["namedStyleType"] for h in heading_ops] == ["HEADING_2", "HEADING_3"]
     assert heading_ops[0]["range"] == {"startIndex": 1, "endIndex": 1 + len("1. Status") + 1, "tabId": "t.0"}
 
     # Link span for "NN Home" starts after "1. Status\nSee "
-    link_ops = [r["updateTextStyle"] for r in reqs[4:] if "updateTextStyle" in r]
+    link_ops = [r["updateTextStyle"] for r in reqs[5:] if "updateTextStyle" in r]
     assert len(link_ops) == 1
     expected_start = 1 + len("1. Status\nSee ")
     assert link_ops[0]["range"] == {"startIndex": expected_start, "endIndex": expected_start + len("NN Home"), "tabId": "t.0"}
@@ -1319,12 +1365,12 @@ def test_build_replace_all_requests_handles_headings_fences_links_and_empty_body
 
 def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revision() -> None:
     sent_payloads: list[dict[str, Any]] = []
-    rev_editors = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
+    rev_editors = [{"id": "1", "lastModifyingUser": {"displayName": "agy Agent", "emailAddress": "agy@example.com"}}]
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if request.method == "GET" and "userinfo" in url:
-            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Lerner"})
+            return httpx.Response(200, json={"email": "agy@example.com", "name": "agy Agent"})
         if request.method == "GET" and "/revisions" in url:
             return httpx.Response(200, json={"revisions": rev_editors})
         if request.method == "GET":
@@ -1366,8 +1412,8 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
     assert sent_payloads == []
 
     # 1. Fail closed when another account edited any revision
-    rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "Ned Lerner", "emailAddress": "ned@example.com"}})
-    with pytest.raises(PermissionError, match="Ned Lerner <ned@example.com>"):
+    rev_editors.append({"id": "2", "lastModifyingUser": {"displayName": "The User", "emailAddress": "user@example.com"}})
+    with pytest.raises(PermissionError, match="The User <user@example.com>"):
         client.replace_all("DOC12345678901234567", text="Wipe attempt", expected_revision_id="rev-current")
     assert sent_payloads == []
 
@@ -1379,7 +1425,7 @@ def test_client_replace_all_enforces_sole_editor_preserves_hr_and_checks_revisio
 
     # 3. Sole-editor revisions.list shows ONLY caller (simulating Drive merged revision),
     #    yet documents.get revisionId has moved -> refused with RevisionConflictError (including --dry-run)!
-    rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]
+    rev_editors[:] = [{"id": "1", "lastModifyingUser": {"displayName": "agy Agent", "emailAddress": "agy@example.com"}}]
     with pytest.raises(RevisionConflictError, match="Revision mismatch"):
         client.replace_all("DOC12345678901234567", text="New body", expected_revision_id="rev-stale")
     with pytest.raises(RevisionConflictError, match="Revision mismatch"):
@@ -2605,7 +2651,7 @@ def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
 @pytest.mark.parametrize(
     ("meta", "revisions", "reason"),
     [
-        ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "ned@example.com"}]}, _MY_REVS, "does not own it (owner: ned@example.com)"),
+        ({**_MINE, "ownedByMe": False, "owners": [{"emailAddress": "user@example.com"}]}, _MY_REVS, "does not own it (owner: user@example.com)"),
         ({**_MINE, "driveId": "0AShared"}, _MY_REVS, "shared drive"),
         ({**_MINE, "mimeType": "application/vnd.google-apps.folder"}, _MY_REVS, "not a Google Doc"),
         ({**_MINE, "mimeType": None}, _MY_REVS, "not a Google Doc"),
@@ -2614,8 +2660,8 @@ def test_trash_doc_dry_run_checks_everything_and_sends_no_write() -> None:
         ({**_MINE, "capabilities": {}}, _MY_REVS, "cannot trash it"),
         (
             _MINE,
-            [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "Ned", "emailAddress": "ned@example.com"}}],
-            "edited by other account(s) (Ned <ned@example.com>)",
+            [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "User", "emailAddress": "user@example.com"}}],
+            "edited by other account(s) (User <user@example.com>)",
         ),
         (_MINE, [{"id": "1", "lastModifyingUser": {"emailAddress": "agy@example.com"}}, *_MY_REVS], "edited by other account(s)"),
         (_MINE, [], "no revision history"),
@@ -2658,7 +2704,7 @@ def test_trash_doc_refuses_a_doc_in_the_nn_folder_without_a_throwaway_title(pare
     sent: list[httpx.Request] = []
     with pytest.raises(SoleEditorRefusedError, match="it is in the NN folder and its title does not start with") as exc:
         _trash_client({**_MINE, "name": name, "parents": parents}, _MY_REVS, sent, folders).trash_doc("DOC1")
-    assert "Ask Ned to trash it through NN User Tasks." in str(exc.value)
+    assert "Ask the user to trash it through NN User Tasks." in str(exc.value)
     assert not [r for r in sent if r.method == "PATCH"]
 
 
@@ -2707,3 +2753,662 @@ def test_trash_doc_refuses_an_invalid_nn_folder_setting(monkeypatch: pytest.Monk
     with pytest.raises(ValueError, match="Invalid Google Drive folder ID"):
         _trash_client(_MINE, _MY_REVS, sent).trash_doc("DOC1")
     assert not [r for r in sent if r.method == "PATCH"]
+
+
+_USER_DOC = {**_MINE, "name": "User Tasks", "parents": [_NN]}
+_SHARED_REVS = [*_MY_REVS, {"id": "3", "lastModifyingUser": {"displayName": "User", "emailAddress": "user@example.com"}}]
+
+
+@pytest.fixture
+def _approved_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    log = tmp_path / "state" / "trash-approved-by-user.jsonl"
+    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_USER_LOG", log)
+    return log
+
+
+def test_trash_doc_approved_by_user_trashes_an_nn_folder_doc_others_edited_and_logs_first(_approved_log: Path) -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="  Yes, trash it  ", expect_title="User Tasks")
+    assert out["output_state"] == "trashed" and out["changed"] is True
+    assert out["approved_by_user"] == "Yes, trash it" and out["log"] == str(_approved_log)
+    assert len([r for r in sent if r.method == "PATCH"]) == 1
+    assert not any(r.url.path.endswith("/revisions") for r in sent)
+    (line,) = _approved_log.read_text(encoding="utf-8").splitlines()
+    entry = json.loads(line)
+    assert entry["document_id"] == "DOC1" and entry["name"] == "User Tasks" and entry["approved_by_user"] == "Yes, trash it"
+    assert entry["account"] and entry["time"].endswith("+00:00")
+
+
+def test_trash_doc_approved_by_user_dry_run_and_repeat_run_write_nothing(_approved_log: Path) -> None:
+    sent: list[httpx.Request] = []
+    out = _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", dry_run=True, approved_by_user="Yes", expect_title="User Tasks")
+    assert out["output_state"] == "would_trash"
+    again = _trash_client({**_USER_DOC, "trashed": True}, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="Yes", expect_title="User Tasks")
+    assert again["output_state"] == "trashed" and again["changed"] is False
+    assert not [r for r in sent if r.method == "PATCH"]
+    assert not _approved_log.exists()
+
+
+@pytest.mark.parametrize(
+    ("meta", "title", "reason"),
+    [
+        (_USER_DOC, "User Tasks (old)", "not the expected 'User Tasks (old)'"),
+        (_USER_DOC, "user tasks", "not the expected"),
+        ({**_USER_DOC, "ownedByMe": False, "owners": [{"emailAddress": "user@example.com"}]}, "User Tasks", "does not own it"),
+        ({**_USER_DOC, "driveId": "0AShared"}, "User Tasks", "shared drive"),
+        ({**_USER_DOC, "mimeType": "application/vnd.google-apps.folder"}, "User Tasks", "not a Google Doc"),
+        ({**_USER_DOC, "capabilities": {"canTrash": False}}, "User Tasks", "cannot trash it"),
+    ],
+)
+def test_trash_doc_approved_by_user_still_refuses_on_title_and_owner_rules(_approved_log: Path, meta: dict, title: str, reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(SoleEditorRefusedError, match=re.escape(reason)):
+        _trash_client(meta, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="Yes", expect_title=title)
+    assert not [r for r in sent if r.method == "PATCH"]
+    assert not _approved_log.exists()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"approved_by_user": "Yes"}, "go together"),
+        ({"expect_title": "User Tasks"}, "go together"),
+        ({"approved_by_user": "   ", "expect_title": "User Tasks"}, "is empty"),
+    ],
+)
+def test_trash_doc_approved_by_user_rejects_bad_arguments_before_any_request(kwargs: dict, reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(ValueError, match=reason):
+        _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", **kwargs)
+    assert sent == []
+
+
+def test_trash_doc_approved_by_user_fails_without_trashing_when_the_log_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.TRASH_APPROVED_BY_USER_LOG", blocker / "log.jsonl")
+    sent: list[httpx.Request] = []
+    with pytest.raises(OSError):
+        _trash_client(_USER_DOC, _SHARED_REVS, sent).trash_doc("DOC1", approved_by_user="Yes", expect_title="User Tasks")
+    assert not [r for r in sent if r.method == "PATCH"]
+
+
+def _rename_client(meta: dict, sent: list[httpx.Request]) -> GoogleDocsClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"id": meta["id"], "name": json.loads(request.content)["name"]})
+        return httpx.Response(200, json=meta)
+
+    return _make_mock_client(handler)
+
+
+_RENAMABLE = {"id": "DOC1", "name": "NN Agent State — x", "trashed": False, "capabilities": {"canRename": True}}
+
+
+def test_rename_doc_patches_only_the_name() -> None:
+    sent: list[httpx.Request] = []
+    out = _rename_client(_RENAMABLE, sent).rename_doc(
+        "https://docs.google.com/document/d/DOC1/edit", title="NN x__checkpoint", expect_title="NN Agent State — x"
+    )
+    assert out == {
+        "output_state": "renamed",
+        "changed": True,
+        "dry_run": False,
+        "document_id": "DOC1",
+        "old_title": "NN Agent State — x",
+        "title": "NN x__checkpoint",
+    }
+    patch = [r for r in sent if r.method == "PATCH"]
+    assert len(patch) == 1 and json.loads(patch[0].content) == {"name": "NN x__checkpoint"}
+
+
+def test_rename_doc_dry_run_checks_and_sends_no_write() -> None:
+    sent: list[httpx.Request] = []
+    out = _rename_client(_RENAMABLE, sent).rename_doc("DOC1", title="New", dry_run=True)
+    assert out["output_state"] == "would_rename" and out["changed"] is True
+    assert [r.method for r in sent] == ["GET"]
+
+
+def test_rename_doc_already_titled_new_is_a_no_op_even_with_a_stale_expect_title() -> None:
+    sent: list[httpx.Request] = []
+    out = _rename_client({**_RENAMABLE, "name": "New"}, sent).rename_doc("DOC1", title="New", expect_title="Old")
+    assert out["output_state"] == "renamed" and out["changed"] is False
+    assert [r.method for r in sent] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("meta", "expect_title", "reason"),
+    [
+        (_RENAMABLE, "Other", "not the expected 'Other'"),
+        ({**_RENAMABLE, "trashed": True}, None, "in the trash"),
+        ({**_RENAMABLE, "capabilities": {"canRename": False}}, None, "cannot rename"),
+        ({**_RENAMABLE, "capabilities": {}}, None, "cannot rename"),
+    ],
+)
+def test_rename_doc_refuses_and_never_writes(meta: dict, expect_title: str | None, reason: str) -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(RenameRefusedError, match=reason):
+        _rename_client(meta, sent).rename_doc("DOC1", title="New", expect_title=expect_title)
+    assert [r.method for r in sent] == ["GET"]
+
+
+def test_rename_doc_rejects_an_empty_title_before_any_request() -> None:
+    sent: list[httpx.Request] = []
+    with pytest.raises(ValueError, match="title is empty"):
+        _rename_client(_RENAMABLE, sent).rename_doc("DOC1", title="  ")
+    assert sent == []
+
+
+def test_rename_doc_missing_file_raises_api_not_found() -> None:
+    client = _make_mock_client(lambda request: httpx.Response(404, json={"error": {"message": "File not found"}}))
+    with pytest.raises(ApiNotFoundError):
+        client.rename_doc("DOC1", title="New")
+
+
+def _title_client(files: list[dict[str, Any]] | Exception) -> tuple[GoogleDocsClient, list[str]]:
+    listed: list[str] = []
+    client = GoogleDocsClient.__new__(GoogleDocsClient)
+
+    def list_folder(folder: str) -> list[dict[str, Any]]:
+        listed.append(folder)
+        if isinstance(files, Exception):
+            raise files
+        return files
+
+    client.list_folder = list_folder  # type: ignore[method-assign]
+    return client, listed
+
+
+_DOC_MIME = "application/vnd.google-apps.document"
+
+
+def test_resolve_doc_title_passes_ids_and_urls_through_without_listing() -> None:
+    client, listed = _title_client([])
+    doc_id = "DOC_ID_FOR_TEST_0123456789"
+    assert client.resolve_doc_title(doc_id, "FOLDER") == (doc_id, None)
+    url = f"https://docs.google.com/document/d/{doc_id}/edit"
+    assert client.resolve_doc_title(url, "FOLDER") == (url, None)
+    assert listed == []
+
+
+def test_resolve_doc_title_looks_up_snake_case_titles() -> None:
+    titles = ["merge__hld", "README", "NN_home", "pull_request_mini_agent_review__prompt"]
+    client, listed = _title_client([{"id": f"ID_{t}", "name": t, "mimeType": _DOC_MIME} for t in titles])
+    assert [client.resolve_doc_title(t, "FOLDER") for t in titles] == [(f"ID_{t}", t) for t in titles]
+    assert len(listed) == len(titles)
+    assert client.resolve_doc_title("DOC_SHORT", None) == ("DOC_SHORT", None)  # no folder to search: read it as an ID
+
+
+def test_resolve_doc_title_finds_one_exact_doc_title() -> None:
+    files = [
+        {"id": "ID_GLOSSARY", "name": "NN Glossary", "mimeType": _DOC_MIME},
+        {"id": "ID_HLD", "name": "NN Glossary__hld", "mimeType": _DOC_MIME},
+        {"id": "ID_FOLDER", "name": "NN Glossary", "mimeType": "application/vnd.google-apps.folder"},
+    ]
+    client, listed = _title_client(files)
+    assert client.resolve_doc_title(" NN Glossary ", "FOLDER") == ("ID_GLOSSARY", "NN Glossary")
+    assert listed == ["FOLDER"]
+
+
+def test_resolve_doc_title_refuses_no_match_and_several_matches() -> None:
+    client, _ = _title_client([{"id": "A", "name": "NN Glossary__hld", "mimeType": _DOC_MIME}])
+    with pytest.raises(TargetNotFoundError, match="no Google Doc in the NN folder has exactly that title"):
+        client.resolve_doc_title("NN Glossary", "FOLDER")
+    twins = [{"id": i, "name": "NN Glossary", "mimeType": _DOC_MIME} for i in ("A", "B")]
+    client, _ = _title_client(twins)
+    with pytest.raises(ValueError, match=r"2 Google Docs in the NN folder are titled 'NN Glossary' \(A, B\)"):
+        client.resolve_doc_title("NN Glossary", "FOLDER")
+
+
+def test_resolve_doc_title_needs_a_folder_and_surfaces_listing_errors() -> None:
+    client, listed = _title_client([])
+    with pytest.raises(ValueError, match="set NN_GDOCS_DEFAULT_FOLDER"):
+        client.resolve_doc_title("NN Glossary", None)
+    assert listed == []
+    client, _ = _title_client(RuntimeError("Google API drive.files.list failed (HTTP 500)"))
+    with pytest.raises(RuntimeError, match="drive.files.list failed"):
+        client.resolve_doc_title("NN Glossary", "FOLDER")
+
+
+def test_resolve_doc_title_keeps_a_malformed_urls_own_error() -> None:
+    client, listed = _title_client([])
+    with pytest.raises(ValueError, match="Tab selector in URL must not be empty"):
+        client.resolve_doc_title("https://docs.google.com/document/d/DOC_ID_FOR_TEST_0123456789/edit?tab=", "FOLDER")
+    assert listed == []
+
+
+def test_resolve_doc_title_looks_up_a_title_containing_a_slash() -> None:
+    client, _ = _title_client([{"id": "ID_CICD", "name": "CI/CD notes", "mimeType": _DOC_MIME}])
+    assert client.resolve_doc_title("CI/CD notes", "FOLDER") == ("ID_CICD", "CI/CD notes")
+
+
+def _kinds(reqs: list[dict[str, Any]]) -> list[str]:
+    return [next(iter(r)) for r in reqs]
+
+
+def _bullet_ranges(reqs: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    return [
+        (r["createParagraphBullets"]["range"]["startIndex"], r["createParagraphBullets"]["range"]["endIndex"]) for r in reqs if "createParagraphBullets" in r
+    ]
+
+
+def test_replace_turns_dash_lines_into_real_bullets_with_half_line_spacing_before_the_delete() -> None:
+    target = TextRange(start_index=10, end_index=20, tab_id="t.0", segment_end_index=40)
+    reqs = build_replace_requests(target, "- alpha\nplain\n- beta", write_mode="SUGGEST", at_paragraph_start=True, at_paragraph_end=True)["requests"]
+    assert reqs[0]["insertText"]["text"] == "alpha\nplain\nbeta"
+    # Lines sit at 20 (alpha), 26 (plain), 32 (beta); paragraph requests come before the delete.
+    assert _bullet_ranges(reqs) == [(20, 25), (32, 36)]
+    spacing = [r["updateParagraphStyle"] for r in reqs if "updateParagraphStyle" in r and r["updateParagraphStyle"]["paragraphStyle"]]
+    assert all(s["paragraphStyle"] == {"spaceBelow": {"magnitude": 6, "unit": "PT"}} for s in spacing) and len(spacing) == 2
+    cleared = [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r]
+    assert cleared == [26]
+    assert _kinds(reqs)[-1] == "deleteContentRange"
+    assert all(r.get("createParagraphBullets", {}).get("bulletPreset", "BULLET_DISC_CIRCLE_SQUARE") == "BULLET_DISC_CIRCLE_SQUARE" for r in reqs)
+
+
+def test_replace_leaves_a_mid_paragraph_first_line_and_dashless_text_alone() -> None:
+    target = TextRange(start_index=10, end_index=20, segment_end_index=40)
+    reqs = build_replace_requests(target, "- alpha\n- beta", write_mode="EDIT")["requests"]
+    # Mid-paragraph, the first line's dash stays literal: it would not start a line in the doc.
+    assert reqs[0]["insertText"]["text"] == "- alpha\nbeta"
+    assert _bullet_ranges(reqs) == [(28, 32)]
+    single = build_replace_requests(target, "- b", write_mode="EDIT")["requests"]
+    assert single[0]["insertText"]["text"] == "- b" and _bullet_ranges(single) == []
+    plain = build_replace_requests(target, "one\ntwo", write_mode="EDIT")["requests"]
+    assert _kinds(plain) == ["insertText", "deleteContentRange"]
+    literal = build_replace_requests(target, "- cell", write_mode="EDIT", lists=False, at_paragraph_start=True)["requests"]
+    assert literal[0]["insertText"]["text"] == "- cell" and _bullet_ranges(literal) == []
+
+
+def test_insert_after_makes_new_dash_lines_bullets() -> None:
+    anchor = TextRange(start_index=5, end_index=9, segment_end_index=40)
+    reqs = build_insert_after_requests(anchor, "\n- gamma", write_mode="EDIT")["requests"]
+    assert reqs[0]["insertText"]["text"] == "\ngamma"
+    assert _bullet_ranges(reqs) == [(10, 15)]
+
+
+def test_append_pins_an_index_for_list_lines_and_clears_bullets_inherited_from_a_last_list_item() -> None:
+    assert _kinds(build_append_requests("\nplain", write_mode="EDIT")["requests"]) == ["insertText"]
+    with pytest.raises(ValueError, match="list lines"):
+        build_append_requests("\n- x", write_mode="EDIT")
+    reqs = build_append_requests("\n- x\n[header] next", write_mode="EDIT", insert_index=50)["requests"]
+    assert _bullet_ranges(reqs) == [(51, 52)]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [53]
+    after_list = build_append_requests("\n\n[header] entry", write_mode="EDIT", insert_index=50, ends_in_list_item=True)["requests"]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in after_list if "deleteParagraphBullets" in r] == [51, 52]
+    assert _bullet_ranges(after_list) == []
+
+
+def test_replace_all_makes_bullets_and_clears_old_ones_first() -> None:
+    reqs = build_replace_all_requests("# Head\n- a\n- b\nTail", body_end=30)["requests"]
+    assert reqs[1]["insertText"]["text"] == "Head\na\nb\nTail"
+    assert _kinds(reqs)[2:4] == ["updateParagraphStyle", "deleteParagraphBullets"]
+    assert _bullet_ranges(reqs) == [(6, 7), (8, 9)]
+
+
+def test_list_spacing_requests_cover_only_list_items_missing_the_spacing() -> None:
+    raw = {
+        "body": {
+            "content": [
+                {"startIndex": 1, "endIndex": 4, "paragraph": {"elements": [], "bullet": {"listId": "l"}}},
+                {
+                    "startIndex": 4,
+                    "endIndex": 7,
+                    "paragraph": {"elements": [], "bullet": {"listId": "l"}, "paragraphStyle": {"spaceBelow": {"magnitude": 6, "unit": "PT"}}},
+                },
+                {"startIndex": 7, "endIndex": 9, "paragraph": {"elements": []}},
+            ]
+        }
+    }
+    reqs = build_list_spacing_requests(raw)
+    assert [r["updateParagraphStyle"]["range"]["startIndex"] for r in reqs] == [1]
+
+
+def test_create_doc_from_markdown_spaces_its_list_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    batches: list[dict[str, Any]] = []
+    raw = {
+        "documentId": "NEWDOC12345678901234",
+        "body": {
+            "content": [
+                {
+                    "startIndex": 1,
+                    "endIndex": 3,
+                    "paragraph": {"elements": [{"startIndex": 1, "endIndex": 3, "textRun": {"content": "a\n"}}], "bullet": {"listId": "l"}},
+                },
+            ]
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "drive/v3/files" in str(request.url):
+            return httpx.Response(200, json={"id": "NEWDOC12345678901234", "name": "Test"})
+        if request.method == "GET" and "/documents/" in str(request.url):
+            return httpx.Response(200, json=raw)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            batches.append(json.loads(request.content))
+            return httpx.Response(200, json={"replies": [{}]})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    class _FakeCreds:
+        token = "tok"
+        valid = True
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda a: "agy")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda a, force_refresh=False: _FakeCreds())
+    with GoogleDocsClient("agy", http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        client.create_doc("Test", markdown="- a\n", pageless=False)
+    assert len(batches) == 1
+    assert batches[0]["requests"] == [
+        {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 2}}},
+        {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 2}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
+        {
+            "updateParagraphStyle": {
+                "range": {"startIndex": 1, "endIndex": 3},
+                "paragraphStyle": {"spaceBelow": {"magnitude": 6, "unit": "PT"}},
+                "fields": "spaceBelow",
+            }
+        },
+    ]
+
+
+def test_writes_never_clear_the_bullet_of_the_paragraph_they_land_in() -> None:
+    # insert "- new\n" at the start of an existing list item: the trailing segment is that item.
+    anchor = TextRange(start_index=5, end_index=10, segment_end_index=40)
+    reqs = build_insert_after_requests(anchor, "- new\n", write_mode="EDIT", at_paragraph_start=True)["requests"]
+    assert _bullet_ranges(reqs) == [(10, 13)]
+    assert not any("deleteParagraphBullets" in r for r in reqs)
+    # replace a list item's whole text "foo" with "foo\n- bar": the first segment is still the item itself.
+    target = TextRange(start_index=20, end_index=23, segment_end_index=40)
+    reqs = build_replace_requests(target, "foo\n- bar", write_mode="EDIT", at_paragraph_start=True, at_paragraph_end=True)["requests"]
+    assert _bullet_ranges(reqs) == [(27, 30)]
+    assert not any("deleteParagraphBullets" in r for r in reqs)
+    # A plain line between two list lines is a paragraph the write creates, so it is cleared.
+    reqs = build_replace_requests(target, "- a\nplain\n- b", write_mode="EDIT", at_paragraph_start=True, at_paragraph_end=False)["requests"]
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [25]
+
+
+def _bullet_doc(*paras: tuple[str, bool]) -> dict[str, Any]:
+    content, idx = [], 1
+    for text, bulleted in paras:
+        n = len(text.encode("utf-16-le")) // 2
+        p: dict[str, Any] = {"elements": [{"startIndex": idx, "endIndex": idx + n, "textRun": {"content": text}}]}
+        if bulleted:
+            p["bullet"] = {"listId": "kix.l1"}
+        content.append({"startIndex": idx, "endIndex": idx + n, "paragraph": p})
+        idx += n
+    return {"documentId": "DOC12345678901234567", "revisionId": "rev-1", "body": {"content": content}}
+
+
+def _sending_client(doc: dict[str, Any], sent: list[dict[str, Any]]) -> GoogleDocsClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=doc)
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-2"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    return _make_mock_client(handler)
+
+
+def test_client_replace_and_insert_pass_paragraph_bounds_to_the_builders() -> None:
+    sent: list[dict[str, Any]] = []
+    client = _sending_client(_bullet_doc(("Intro\n", False), ("- old item\n", False)), sent)
+    client.replace_text("DOC12345678901234567", find="- old item", replace="- new item", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "new item"
+    assert _bullet_ranges(reqs) == [(17, 25)]
+    client.insert_after("DOC12345678901234567", after="Intro", text="\n- added", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["text"] == "\nadded"
+    assert _bullet_ranges(reqs) == [(7, 12)]
+
+
+def test_client_append_pins_an_index_after_a_list_item_and_for_list_lines() -> None:
+    sent: list[dict[str, Any]] = []
+    client = _sending_client(_bullet_doc(("Intro\n", False), ("last item\n", True)), sent)
+    client.append_text("DOC12345678901234567", text="\n\n[header] entry", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"]["location"] == {"index": 16}
+    assert [r["deleteParagraphBullets"]["range"]["startIndex"] for r in reqs if "deleteParagraphBullets" in r] == [17, 18]
+    client = _sending_client(_bullet_doc(("Intro\n", False)), sent)
+    client.append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
+    reqs = sent[-1]["requests"]
+    assert reqs[0]["insertText"] == {"location": {"index": 6}, "text": "\nx"}
+    assert _bullet_ranges(reqs) == [(7, 8)]
+    client.append_text("DOC12345678901234567", text=" - tail", write_mode="EDIT")
+    assert sent[-1]["requests"][0]["insertText"]["text"] == " - tail"
+
+
+def test_list_restyle_gives_bulleted_lists_disc_glyphs_and_leaves_numbered_lists_alone() -> None:
+    def para(start: int, end: int, list_id: str | None, level: int = 0) -> dict[str, Any]:
+        p: dict[str, Any] = {"elements": []}
+        if list_id:
+            p["bullet"] = {"listId": list_id, "nestingLevel": level}
+        return {"startIndex": start, "endIndex": end, "paragraph": p}
+
+    raw = {
+        "body": {
+            "content": [
+                para(1, 4, "dash"),
+                para(4, 7, "dash", 1),
+                para(7, 10, "dash", 2),
+                para(10, 12, None),
+                para(12, 15, "num"),
+                para(15, 18, "disc"),
+            ]
+        },
+        "lists": {
+            "dash": {"listProperties": {"nestingLevels": [{"glyphSymbol": "-"}]}},
+            "num": {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}]}},
+            "disc": {"listProperties": {"nestingLevels": [{"glyphSymbol": "\u25cf"}]}},
+        },
+    }
+    # The numbered list is left alone: re-creating it run by run would restart its numbering.
+    assert build_list_restyle_requests(raw) == [
+        {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}}},
+        {"createParagraphBullets": {"range": {"startIndex": 1, "endIndex": 9}, "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
+    ]
+
+
+def test_client_append_after_a_list_item_retries_a_revision_conflict_at_the_new_end() -> None:
+    docs = [
+        _bullet_doc(("Intro\n", False), ("last item\n", True)),
+        _bullet_doc(("Intro\n", False), ("last item\n", True), ("posted meanwhile\n", False)),
+    ]
+    posts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=docs[min(len(posts), 1)])
+        if request.method == "POST" and ":batchUpdate" in str(request.url):
+            posts.append(json.loads(request.content.decode("utf-8")))
+            if len(posts) == 1:
+                return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+            return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-3"}, "replies": [{}]})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    client = _make_mock_client(handler)
+    client.append_text("DOC12345678901234567", text="\n[header] entry", write_mode="EDIT")
+    assert len(posts) == 2
+    assert posts[0]["requests"][0]["insertText"]["location"] == {"index": 16}
+    # Rebuilt from the re-read: the last paragraph is now plain, so the retry appends unpinned at the end.
+    assert "endOfSegmentLocation" in posts[1]["requests"][0]["insertText"]
+    assert not any("deleteParagraphBullets" in r for r in posts[1]["requests"])
+
+
+def test_client_append_gives_up_after_repeated_revision_conflicts() -> None:
+    posts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_bullet_doc(("Intro\n", False), ("last item\n", True)))
+        posts.append(1)
+        return httpx.Response(400, json={"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "revision mismatch"}})
+
+    with pytest.raises(RevisionConflictError):
+        _make_mock_client(handler).append_text("DOC12345678901234567", text="\n- x", write_mode="EDIT")
+    assert len(posts) == 3
+
+
+def test_auto_write_mode_follows_the_header_tag_and_explicit_edit_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("nn_gdocs.google_docs_client._local_today_iso", lambda: "2026-12-08")
+    sent: list[dict[str, Any]] = []
+    docs = {
+        "suggest": _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #suggest\n"),
+        "edit": _build_header_doc("Owner: alice · #last-edit: 2026-12-04 · #edit\n"),
+        "untagged": _build_header_doc("Plain first line\n", with_hr=False),
+    }
+    current = {"doc": docs["suggest"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=current["doc"])
+        sent.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"writeControl": {"requiredRevisionId": "rev-11"}, "replies": [{}]})
+
+    client = _make_mock_client(handler)
+
+    # A #suggest doc: every AUTO write becomes a Suggested Edit, with no #last-edit stamp, and says why.
+    for call in (
+        lambda: client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="AUTO"),
+        lambda: client.insert_after("DOC12345678901234567", after="alpha", text=" gamma", write_mode="AUTO"),
+        lambda: client.append_text("DOC12345678901234567", text="tail", write_mode="AUTO"),
+    ):
+        res = call()
+        assert res.write_mode == "SUGGEST"
+        assert res.mode_reason == "the doc's header carries #suggest"
+        assert res.last_edit is None
+    assert [body["writeControl"]["writeMode"] for body in sent] == ["SUGGEST"] * 3
+    # An explicit EDIT is the user-approved override: it stays direct on a #suggest doc and has no mode_reason.
+    res = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="EDIT")
+    assert res.mode_reason is None
+    assert res.last_edit is not None and res.last_edit.action == "stamp"
+    # #edit and untagged docs: AUTO edits directly and stamps #last-edit where the header has one.
+    for key in ("edit", "untagged"):
+        current["doc"] = docs[key]
+        res = client.replace_text("DOC12345678901234567", find="alpha", replace="beta", write_mode="AUTO", dry_run=True)
+        assert res.write_mode == "EDIT"
+        assert res.mode_reason == "the doc's header has no #suggest tag, so #edit (the default) applies"
+
+
+def _accept_doc(header: str, threads: list[dict[str, Any]]) -> dict[str, Any]:
+    para = {"paragraph": {"elements": [{"startIndex": 1, "textRun": {"content": header + "\n"}}]}}
+    body = {"paragraph": {"elements": [{"startIndex": 2 + len(header), "textRun": {"content": "Body text.\n"}}]}}
+    return {
+        "documentId": "DOC12345678901234567",
+        "revisionId": "rev-7",
+        "tabs": [{"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": [para, body]}}}],
+        "suggestions": threads,
+    }
+
+
+def _thread(sid: str, name: str, status: str = "OPEN") -> dict[str, Any]:
+    return {"suggestionId": sid, "status": status, "headPost": {"author": {"displayName": name, "user": f"users/{name}"}}}
+
+
+@pytest.mark.parametrize(
+    ("header", "sids", "refusal"),
+    [
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.agent"], None),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #suggest", ["suggest.agent"], "carries #suggest"),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.agent", "suggest.human"], "made by Human Reviewer, not an agent"),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.gone"], "not a pending suggestion"),
+        ("Index: NN Working Docs · Owner: x · Status: #live · #edit", ["suggest.done"], "not a pending suggestion"),
+    ],
+)
+def test_accept_suggestions_accepts_agent_suggestions_and_refuses_the_rest(
+    monkeypatch: pytest.MonkeyPatch, header: str, sids: list[str], refusal: str | None
+) -> None:
+    from nn_gdocs.nn_gdocs_errors import SuggestionAcceptRefusedError
+
+    raw = _accept_doc(
+        header, [_thread("suggest.agent", "Agent Beta"), _thread("suggest.human", "Human Reviewer"), _thread("suggest.done", "Agent Beta", "RESOLVED")]
+    )
+    batches: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET":
+            return httpx.Response(200, json=raw)
+        batches.append(json.loads(req.content))
+        return httpx.Response(200, json={"documentId": "DOC12345678901234567", "writeControl": {"requiredRevisionId": "rev-8"}})
+
+    class _FakeCreds:
+        token = "tok"
+        valid = True
+
+    monkeypatch.setattr("nn_gdocs.google_docs_client.resolve_account", lambda a: "claude")
+    monkeypatch.setattr("nn_gdocs.google_docs_client.load_credentials", lambda a, force_refresh=False: _FakeCreds())
+
+    def is_agent(author: dict[str, Any]) -> bool:
+        return author.get("displayName") == "Agent Beta"
+
+    with GoogleDocsClient("claude", http_client=httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        if refusal is None:
+            assert client.accept_suggestions("DOC12345678901234567", suggestion_ids=sids, is_agent=is_agent, dry_run=True).dry_run is True
+            assert batches == []
+            client.accept_suggestions("DOC12345678901234567", suggestion_ids=sids, is_agent=is_agent)
+            assert batches == [{"requests": [{"acceptSuggestion": {"suggestionId": "suggest.agent"}}], "writeControl": {"requiredRevisionId": "rev-7"}}]
+        else:
+            with pytest.raises(SuggestionAcceptRefusedError, match=refusal):
+                client.accept_suggestions("DOC12345678901234567", suggestion_ids=sids, is_agent=is_agent)
+            assert batches == []
+        with pytest.raises(ValueError, match="non-empty"):
+            client.accept_suggestions("DOC12345678901234567", suggestion_ids=[" "], is_agent=is_agent)
+
+
+def test_agent_account_matcher_reads_the_watch_config_else_local_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nn_gdocs import google_docs_client as gdc
+    from nn_gdocs import human_edits_watch as hew
+
+    cfg = tmp_path / "human-edits-watch.json"
+    cfg.write_text(json.dumps({"ignore_display_names": ["agy Lerner"], "ignore_user_ids": ["users/42"]}), encoding="utf-8")
+    monkeypatch.setattr(hew, "DEFAULT_IGNORE_CONFIG_PATH", cfg)
+    monkeypatch.setattr(hew, "list_accounts", list)
+    agents = gdc.agent_account_matcher()
+    assert agents.matches({"displayName": "agy Lerner"}) and agents.matches({"displayName": "Someone", "user": "users/42"})
+    assert not agents.matches({"displayName": "Human Reviewer", "user": "users/7"})
+
+    # No config file: every locally configured account, by its Drive identity.
+    monkeypatch.setattr(hew, "DEFAULT_IGNORE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(hew, "list_accounts", lambda: ["claude"])
+    monkeypatch.setattr(gdc, "resolve_account", lambda a: a)
+    monkeypatch.setattr(gdc, "load_credentials", lambda a, force_refresh=False: type("C", (), {"token": "t", "valid": True})())
+    monkeypatch.setattr(gdc.GoogleDocsClient, "get_drive_user_identity", lambda self: {"display_name": "Hearo Live", "email": "claude@example.com"})
+    local = gdc.agent_account_matcher()
+    assert local.matches({"displayName": "Hearo Live"})
+    assert not local.matches({"displayName": "agy Lerner"})
+
+
+def _read_result(author: dict[str, Any]) -> dict[str, Any]:
+    comment = {"commentId": "c1", "status": "OPEN", "headPost": {"author": author, "content": "Hi"}}
+    return {"document_id": "DOC_1", "text": "Body", "comments": [comment], "suggestion_threads": [], "output_state": "ok", "url": "u"}
+
+
+def _lookup_fails() -> Any:
+    raise RuntimeError("codex's sign-in\nexpired")
+
+
+def test_add_threads_awaiting_agent_puts_the_list_above_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google_docs_client, "agent_account_matcher", lambda: IgnoredAccounts(display_names=frozenset({"other agent"})))
+    out = google_docs_client.add_threads_awaiting_agent(_read_result({"displayName": "Pat Person"}))
+    assert [t["id"] for t in out["threads_awaiting_agent"]] == ["c1"]
+    assert list(out)[:5] == ["output_state", "document_id", "url", "threads_awaiting_agent", "text"]
+    assert out["comments"]
+    assert google_docs_client.add_threads_awaiting_agent(_read_result({"displayName": "Other Agent"}))["threads_awaiting_agent"] == []
+
+
+def test_add_threads_awaiting_agent_skips_the_account_lookup_for_its_own_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google_docs_client, "agent_account_matcher", _lookup_fails)
+    out = google_docs_client.add_threads_awaiting_agent(_read_result({"me": True}))
+    assert out["threads_awaiting_agent"] == []
+    assert "threads_awaiting_agent_warning" not in out
+
+
+def test_add_threads_awaiting_agent_survives_a_failed_account_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google_docs_client, "agent_account_matcher", _lookup_fails)
+    out = google_docs_client.add_threads_awaiting_agent(_read_result({"displayName": "Other Agent"}))
+    assert [t["id"] for t in out["threads_awaiting_agent"]] == ["c1"]
+    assert out["threads_awaiting_agent_warning"].endswith("codex's sign-in expired")
+    assert out["text"] == "Body"

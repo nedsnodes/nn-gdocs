@@ -19,12 +19,32 @@ class ApiNotFoundError(RuntimeError):
     """Google Docs or Drive API returned HTTP 404 for the requested resource (exit 1)."""
 
 
+class ApiPreconditionError(RuntimeError):
+    """Google refused a request with FAILED_PRECONDITION for a reason other than a stale revision (exit 2)."""
+
+
+class DocFullError(RuntimeError):
+    """Google refused an append to a doc that is at its size limit (exit 2)."""
+
+
+class EntriesArchiveError(RuntimeError):
+    """Archiving a coordination doc's entries stopped before it finished; a rerun resumes it (exit 2)."""
+
+
 class RevisionConflictError(ValueError):
     """An expected_revision_id guard failed because the document changed (exit 1)."""
 
 
 class SoleEditorRefusedError(PermissionError):
     """A destructive full-body overwrite was refused because another account edited the doc (exit 1)."""
+
+
+class SuggestionAcceptRefusedError(PermissionError):
+    """An accept was refused: a #suggest doc, a suggestion not pending, or one not made by an agent account (exit 1)."""
+
+
+class RenameRefusedError(PermissionError):
+    """A rename was refused: wrong current title, a trashed file, or Drive denies the rename (exit 1)."""
 
 
 class ExportTargetExistsError(FileExistsError):

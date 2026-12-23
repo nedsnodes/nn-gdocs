@@ -16,8 +16,10 @@ from nn_gdocs.google_docs_client import GoogleDocsClient, WriteResult
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
+    RenameRefusedError,
     RevisionConflictError,
     SoleEditorRefusedError,
+    SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
 
@@ -54,7 +56,12 @@ class _StubClient:
             }
         ]
 
+    def resolve_doc_title(self, doc: str, folder: str | None) -> tuple[str, str | None]:
+        self.resolved = (doc, folder)
+        return ("DOC_TITLED", doc) if " " in doc else (doc, None)
+
     def read_doc(self, _doc: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        self.read_docs = [*getattr(self, "read_docs", []), _doc]
         self._maybe_raise()
         return {
             "output_state": "ok",
@@ -109,6 +116,12 @@ class _StubClient:
     def reject_suggestion(self, _doc: str, **_kw: Any) -> WriteResult:
         return self._write("EDIT")
 
+    def accept_suggestions(self, _doc: str, **kw: Any) -> WriteResult:
+        if "suggest.human" in kw["suggestion_ids"]:
+            raise SuggestionAcceptRefusedError("Refusing: suggest.human was made by Human Reviewer, not an agent account.")
+        assert kw["is_agent"]({"displayName": "anyone"}) is False
+        return self._write("EDIT")
+
     def delete_suggestion(self, _doc: str, **_kw: Any) -> WriteResult:
         return self._write("EDIT")
 
@@ -132,6 +145,7 @@ class _StubClient:
         ["-a", "agy", "format-tables", "DOC_1", "--dry-run"],
         ["-a", "agy", "comment", "DOC_1", "--quote", "a", "--text", "note"],
         ["-a", "agy", "reply", "DOC_1", "--comment-id", "c1", "--text", "ok"],
+        ["-a", "agy", "accept-suggestion", "DOC_1", "--suggestion-id", "suggest.1", "--suggestion-id", "suggest.2"],
         ["-a", "agy", "reject-suggestion", "DOC_1", "--suggestion-id", "suggest.1"],
         ["-a", "agy", "delete-suggestion", "DOC_1", "--suggestion-id", "suggest.1"],
         ["-a", "agy", "entry-post", "DOC_1", "--to", "nn-leader", "hello"],
@@ -338,6 +352,11 @@ def test_export_parent_path_is_existing_file_exits_2_not_refused(tmp_path: Path,
     assert payload["output_state"] == "error"
 
 
+def _untagged(write_mode: str) -> str:
+    """Resolve the client's AUTO mode as a doc with no #suggest tag would."""
+    return "EDIT" if write_mode == "AUTO" else write_mode
+
+
 def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from nn_gdocs.google_docs_client import LastEditStamp
 
@@ -366,13 +385,13 @@ def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.
             )
 
         def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
-            return self._stamp_result("replace_text", kw, write_mode=kw.get("write_mode", "EDIT"))
+            return self._stamp_result("replace_text", kw, write_mode=_untagged(kw.get("write_mode", "EDIT")))
 
         def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
-            return self._stamp_result("insert_after", kw, write_mode=kw.get("write_mode", "EDIT"))
+            return self._stamp_result("insert_after", kw, write_mode=_untagged(kw.get("write_mode", "EDIT")))
 
         def append_text(self, _doc: str, **kw: Any) -> WriteResult:
-            return self._stamp_result("append_text", kw, write_mode=kw.get("write_mode", "EDIT"))
+            return self._stamp_result("append_text", kw, write_mode=_untagged(kw.get("write_mode", "EDIT")))
 
         def replace_all(self, _doc: str, **kw: Any) -> WriteResult:
             return self._stamp_result("replace_all", kw, write_mode="EDIT")
@@ -408,13 +427,54 @@ def test_cli_direct_edit_dry_run_flags_and_last_edit_output(monkeypatch: pytest.
     assert all(kw.get("dry_run") is True for _, kw in recorded)
 
 
+def test_cli_edit_commands_follow_the_tag_unless_mode_edit(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    sent: list[tuple[str, str]] = []
+
+    class _ModeStub(_StubClient):
+        def _record(self, name: str, kw: dict[str, Any]) -> WriteResult:
+            sent.append((name, kw["write_mode"]))
+            return WriteResult(document_id="DOC_1", url="https://docs.google.com/document/d/DOC_1/edit", write_mode="EDIT")
+
+        def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("replace_text", kw)
+
+        def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("insert_after", kw)
+
+        def append_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("append_text", kw)
+
+    monkeypatch.setattr(cli, "GoogleDocsClient", _ModeStub)
+    for argv in (
+        ["edit-replace", "D", "--find", "a", "--replace", "b"],
+        ["edit-insert", "D", "--after", "a", "--text", "b"],
+        ["edit-append", "D", "--text", "b"],
+        ["edit-replace", "D", "--find", "a", "--replace", "b", "--mode", "edit"],
+        ["edit-insert", "D", "--after", "a", "--text", "b", "--mode", "edit"],
+        ["edit-append", "D", "--text", "b", "--mode", "edit"],
+        ["suggest-replace", "D", "--find", "a", "--replace", "b"],
+    ):
+        assert cli.run_nn_gdocs_cli(["-a", "agy", *argv]) == 0
+        capsys.readouterr()
+    assert sent == [
+        ("replace_text", "AUTO"),
+        ("insert_after", "AUTO"),
+        ("append_text", "AUTO"),
+        ("replace_text", "EDIT"),
+        ("insert_after", "EDIT"),
+        ("append_text", "EDIT"),
+        ("replace_text", "SUGGEST"),
+    ]
+
+
 def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pytest.MonkeyPatch) -> None:
     from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
     from nn_gdocs.google_docs_client import LastEditStamp
 
     class _McpStub(_StubClient):
         def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
-            mode = kw.get("write_mode", "EDIT")
+            sent_modes.append(kw["write_mode"])
+            mode = _untagged(kw.get("write_mode", "EDIT"))
             dry = bool(kw.get("dry_run", False))
             return WriteResult(
                 document_id="DOC_1",
@@ -428,6 +488,7 @@ def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pyt
                 ),
             )
 
+    sent_modes: list[str] = []
     monkeypatch.setattr(mcp_mod, "_client", lambda: _McpStub())
     out_edit = mcp_mod.gdocs_edit_replace("DOC_1", find="a", replace="b", dry_run=True)
     assert out_edit["dry_run"] is True
@@ -436,6 +497,8 @@ def test_mcp_direct_edit_and_suggest_pass_dry_run_and_last_edit(monkeypatch: pyt
     out_suggest = mcp_mod.gdocs_suggest_replace("DOC_1", find="a", replace="b", dry_run=True)
     assert out_suggest["dry_run"] is True
     assert out_suggest["last_edit"] is None
+    mcp_mod.gdocs_edit_replace("DOC_1", find="a", replace="b", mode="edit", dry_run=True)
+    assert sent_modes == ["AUTO", "SUGGEST", "EDIT"]
 
 
 def test_export_incompatible_flags_refused_in_cli_and_mcp(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -762,14 +825,14 @@ def test_edit_replace_all_requires_expected_revision_id_and_refuses_moved_revisi
         if "/revisions" in url:
             return httpx.Response(
                 200,
-                json={"revisions": [{"id": "1", "lastModifyingUser": {"displayName": "agy Lerner", "emailAddress": "agy@example.com"}}]},
+                json={"revisions": [{"id": "1", "lastModifyingUser": {"displayName": "agy Agent", "emailAddress": "agy@example.com"}}]},
             )
         if "docs.googleapis.com/v1/documents/DOC_MOVED" in url and req.method == "GET":
             return httpx.Response(
                 200,
                 json={
                     "documentId": "DOC_MOVED",
-                    "revisionId": "rev-moved-after-ned-typed",
+                    "revisionId": "rev-moved-after-user-typed",
                     "tabs": [{"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": []}}}],
                 },
             )
@@ -784,7 +847,7 @@ def test_edit_replace_all_requires_expected_revision_id_and_refuses_moved_revisi
     monkeypatch.setattr(cli, "GoogleDocsClient", make_client)
     monkeypatch.setattr(mcp_mod, "_client", lambda: make_client("agy"))
 
-    rc = cli.run_nn_gdocs_cli(["-a", "agy", "edit-replace-all", "DOC_MOVED", "--text", "Overwrite", "--expected-revision-id", "rev-before-ned"])
+    rc = cli.run_nn_gdocs_cli(["-a", "agy", "edit-replace-all", "DOC_MOVED", "--text", "Overwrite", "--expected-revision-id", "rev-before-user"])
     assert rc == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["output_state"] == "conflict"
@@ -820,7 +883,7 @@ def test_read_cli_trims_only_when_asked(monkeypatch: pytest.MonkeyPatch, capsys:
 class _TrashStub:
     def __init__(self, exc: Exception | None = None) -> None:
         self.exc = exc
-        self.calls: list[tuple[str, bool]] = []
+        self.calls: list[tuple[Any, ...]] = []
 
     def __enter__(self) -> Self:
         return self
@@ -828,8 +891,8 @@ class _TrashStub:
     def __exit__(self, *_exc: object) -> None:
         pass
 
-    def trash_doc(self, doc: str, *, dry_run: bool = False) -> dict[str, Any]:
-        self.calls.append((doc, dry_run))
+    def trash_doc(self, doc: str, *, dry_run: bool = False, approved_by_user: str | None = None, expect_title: str | None = None) -> dict[str, Any]:
+        self.calls.append((doc, dry_run) if approved_by_user is None and expect_title is None else (doc, dry_run, approved_by_user, expect_title))
         if self.exc:
             raise self.exc
         return {"output_state": "would_trash" if dry_run else "trashed", "document_id": doc}
@@ -845,3 +908,128 @@ def test_cli_trash_exit_codes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Ca
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: refused)
     assert cli.run_nn_gdocs_cli(["trash", "DOC1"]) == 1
     assert json.loads(capsys.readouterr().out)["output_state"] == "refused"
+
+
+def test_cli_trash_approved_by_user_passes_both_flags_and_requires_them_together(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    ok = _TrashStub()
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: ok)
+    assert cli.run_nn_gdocs_cli(["trash", "DOC1", "--approved-by-user", "Yes, trash it", "--expect-title", "User Tasks"]) == 0
+    assert ok.calls == [("DOC1", False, "Yes, trash it", "User Tasks")]
+    capsys.readouterr()
+    for flags in (["--approved-by-user", "Yes"], ["--expect-title", "User Tasks"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.run_nn_gdocs_cli(["trash", "DOC1", *flags])
+        assert exc.value.code == 2
+    assert len(ok.calls) == 1
+
+
+def test_mcp_gdocs_trash_passes_approved_by_user_and_expect_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _TrashStub()
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+    mcp_server.gdocs_trash("DOC1", approved_by_user="Yes, trash it", expect_title="User Tasks")
+    mcp_server.gdocs_trash("DOC2", dry_run=True)
+    assert stub.calls == [("DOC1", False, "Yes, trash it", "User Tasks"), ("DOC2", True)]
+
+
+class _RenameStub:
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.exc = exc
+        self.calls: list[tuple[Any, ...]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+    def rename_doc(self, doc: str, *, title: str, expect_title: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+        self.calls.append((doc, title, expect_title, dry_run))
+        if self.exc:
+            raise self.exc
+        return {"output_state": "would_rename" if dry_run else "renamed", "document_id": doc}
+
+
+def test_cli_rename_passes_flags_and_maps_exit_codes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    ok = _RenameStub()
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: ok)
+    assert cli.run_nn_gdocs_cli(["rename", "DOC1", "--title", "New", "--expect-title", "Old", "--dry-run"]) == 0
+    assert ok.calls == [("DOC1", "New", "Old", True)]
+    assert json.loads(capsys.readouterr().out)["output_state"] == "would_rename"
+    refused = _RenameStub(RenameRefusedError("Refusing rename of DOC1: its title is 'X'"))
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: refused)
+    assert cli.run_nn_gdocs_cli(["rename", "DOC1", "--title", "New"]) == 1
+    assert json.loads(capsys.readouterr().out)["output_state"] == "refused"
+    with pytest.raises(SystemExit) as exc:
+        cli.run_nn_gdocs_cli(["rename", "DOC1"])
+    assert exc.value.code == 2
+
+
+def test_mcp_gdocs_rename_passes_its_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _RenameStub()
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+    mcp_server.gdocs_rename("DOC1", "New", expect_title="Old")
+    mcp_server.gdocs_rename("DOC2", "New", dry_run=True)
+    assert stub.calls == [("DOC1", "New", "Old", False), ("DOC2", "New", None, True)]
+
+
+def test_read_cli_reads_a_doc_by_its_exact_title(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+    monkeypatch.setenv("NN_GDOCS_DEFAULT_FOLDER", "FOLDER_ID")
+    assert cli.run_nn_gdocs_cli(["read", "NN Glossary", "--tail-chars", "3"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["resolved_from_title"] == "NN Glossary" and out["output_state"] == "ok"
+    assert stub.resolved == ("NN Glossary", "FOLDER_ID") and stub.read_docs == ["DOC_TITLED"]
+    assert cli.run_nn_gdocs_cli(["read", "DOC_1"]) == 0
+    assert "resolved_from_title" not in json.loads(capsys.readouterr().out)
+
+
+def test_mcp_edit_tools_follow_the_tag_unless_mode_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nn_gdocs import nn_gdocs_mcp_server as mcp_mod
+
+    sent: list[tuple[str, str]] = []
+
+    class _ModeStub(_StubClient):
+        def _record(self, name: str, kw: dict[str, Any]) -> WriteResult:
+            sent.append((name, kw["write_mode"]))
+            return WriteResult(document_id="DOC_1", url="https://docs.google.com/document/d/DOC_1/edit", write_mode="EDIT")
+
+        def replace_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("replace_text", kw)
+
+        def insert_after(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("insert_after", kw)
+
+        def append_text(self, _doc: str, **kw: Any) -> WriteResult:
+            return self._record("append_text", kw)
+
+    monkeypatch.setattr(mcp_mod, "_client", lambda: _ModeStub())
+    mcp_mod.gdocs_edit_replace("D", find="a", replace="b")
+    mcp_mod.gdocs_edit_insert("D", after="a", text="b")
+    mcp_mod.gdocs_edit_append("D", text="b")
+    mcp_mod.gdocs_edit_replace("D", find="a", replace="b", mode="edit")
+    mcp_mod.gdocs_edit_insert("D", after="a", text="b", mode="edit")
+    mcp_mod.gdocs_edit_append("D", text="b", mode="edit")
+    mcp_mod.gdocs_edit_append("D", text="b", as_suggestion=True, mode="edit")
+    assert sent == [
+        ("replace_text", "AUTO"),
+        ("insert_after", "AUTO"),
+        ("append_text", "AUTO"),
+        ("replace_text", "EDIT"),
+        ("insert_after", "EDIT"),
+        ("append_text", "EDIT"),
+        ("append_text", "SUGGEST"),
+    ]
+
+
+def test_accept_suggestion_refusal_exits_1_with_refused_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("NN_GDOCS_CONFIG_DIR", str(tmp_path / "cfg"))
+    stub = _StubClient(account="agy")
+    monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: stub)
+    monkeypatch.setattr(mcp_server, "_client", lambda: stub)
+
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "accept-suggestion", "DOC_1", "--suggestion-id", "suggest.human"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"output_state": "refused", "reasons": ["Refusing: suggest.human was made by Human Reviewer, not an agent account."]}
+    assert captured.err.startswith("nn-gdocs: Refusing")
+    assert mcp_server._agent_facing(mcp_server.gdocs_accept_suggestion)("DOC_1", ["suggest.human"])["output_state"] == "refused"

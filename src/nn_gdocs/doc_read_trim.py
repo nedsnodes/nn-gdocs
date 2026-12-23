@@ -8,19 +8,56 @@ stays in context.
 
 trim_doc_read keeps the text and always adds counts (open comments, open
 suggestion threads, inline suggestion ranges), so a caller can see that there
-is something to read and ask for it. It can also narrow the text to one
+is something to read and ask for it. It also keeps threads_awaiting_agent, the
+open threads a person wrote in last, so no agent misses a person's reply. It can also narrow the text to one
 section, an outline of the headings, or the last N characters.
 """
 
 from __future__ import annotations
 
+import html
 import re
 import sys
+from collections.abc import Callable
 from typing import Any
 
 from nn_gdocs.nn_gdocs_errors import TargetNotFoundError
 
+MAX_ON_CHARS = 200  # A comment can be anchored on a whole table; this is enough to find the place.
+
 HEADING = re.compile(r"^(?P<marks>#{1,6})\s+(?P<title>.*\S)\s*$")
+
+
+def threads_awaiting_agent(result: dict[str, Any], is_agent: Callable[[dict[str, Any]], bool]) -> list[dict[str, str]]:
+    """List every open comment and suggestion thread whose last message is from a person, not an agent.
+
+    A person's suggestion that nobody has answered counts too; its last_message is empty, because a
+    suggestion's first post has no text. "on" is the commented text or the suggested change.
+    """
+    waiting: list[dict[str, str]] = []
+    for kind, key, id_key, on_key in (
+        ("comment", "comments", "commentId", "plainTextQuote"),
+        ("suggestion", "suggestion_threads", "suggestionId", "summaryText"),
+    ):
+        for thread in result.get(key) or []:
+            if not _is_open(thread):
+                continue
+            last = (thread.get("replies") or [thread.get("headPost") or {}])[-1]
+            author = last.get("author") or {}
+            if is_agent(author):
+                continue
+            on = " ".join(html.unescape(thread.get(on_key) or "").split())
+            waiting.append(
+                {
+                    "kind": kind,
+                    "id": thread.get(id_key) or "",
+                    "on": on if len(on) <= MAX_ON_CHARS else on[:MAX_ON_CHARS] + "...",
+                    "last_message": last.get("content") or "",
+                    "author": author.get("displayName") or "",
+                    "time": last.get("createTime") or "",
+                }
+            )
+    return waiting
 
 
 def trim_doc_read(
@@ -36,6 +73,7 @@ def trim_doc_read(
     """Return a copy of a read_doc result holding only what was asked for, plus counts.
 
     Comments and suggestion threads, when included, are the open ones only.
+    threads_awaiting_agent always covers the whole doc, however the text is narrowed.
     section, outline_only and tail_chars are mutually exclusive; section matches
     the first heading whose title contains it (ignoring case) and returns that
     heading through the line before the next heading of the same or a higher
@@ -60,6 +98,7 @@ def trim_doc_read(
         "open_suggestion_threads": len(open_threads),
         "inline_suggestion_ranges": len(inline),
     }
+    trimmed.update({key: result[key] for key in ("threads_awaiting_agent", "threads_awaiting_agent_warning") if key in result})
 
     text = result.get("text", "")
     if section is not None:

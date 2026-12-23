@@ -7,7 +7,7 @@ Claude Code's ``Monitor`` spend zero model tokens and print nothing when quiet.
 On every Drive version change the watcher reads ``SUGGESTIONS_INLINE`` so each
 ``Answer:`` line gets its own change timestamp and concurrent human+agent edits are
 never silently swallowed. Comments and replies emit immediately (settled at once);
-``Answer:`` edits follow Ned's settled rule: an answer settles once a later
+``Answer:`` edits follow the user's settled rule: an answer settles once a later
 ``Answer:`` line below it changes strictly after this answer stopped changing, or the
 doc has been quiet for ``settle_seconds``. Non-answer prose and suggestions flush after
 ``quiet_seconds`` of quiet.
@@ -990,7 +990,6 @@ def watch_human_edits(
                 if not ignored_accounts.matches(init_meta.get("last_modifying_user")):
                     prose_dirty = True
                     last_human_change_at = startup_now
-                    last_human_author = _author_label(init_meta.get("last_modifying_user"))
                 else:
                     emitted_baseline = init_snapshot
 
@@ -1171,8 +1170,11 @@ def watch_human_edits(
                 is_mixed_agent_modifier = ignored_accounts.matches(modifier)
                 if current.text_sha != last_read.text_sha or current.suggestions_sha != last_read.suggestions_sha:
                     last_human_change_at = tick_now
-                if not is_mixed_agent_modifier:
-                    last_human_author = _author_label(modifier)
+                # A text event names an editor only if they alone changed the text it reports: filling in an Answer: line
+                # claims no other lines, and lines an agent may have written have no known author.
+                if current.non_answer_text_sha != last_read.non_answer_text_sha or current.suggestions_sha != last_read.suggestions_sha:
+                    label = None if is_mixed_agent_modifier else _author_label(modifier)
+                    last_human_author = label if not prose_dirty or label == last_human_author else None
 
                 current_keys = {a.key for a in current.answers}
                 for gone_key in [k for k in pending_answers if k not in current_keys]:
@@ -1266,9 +1268,11 @@ def watch_human_edits(
 
             emitted_baseline = last_read
             prose_dirty = False
+            # The next window names its own editor; never carry this one's over.
+            last_human_author = None
             state_changed = True
 
-        # 5. Evaluate Ned's settled rule on all pending answers.
+        # 5. Evaluate the user's settled rule on all pending answers.
         if pending_answers:
             doc_quiet_for_settle = (last_human_change_at is not None) and ((tick_now - last_human_change_at) >= settle_seconds)
             ordered_pending = sorted(pending_answers.values(), key=lambda p: p.index)
