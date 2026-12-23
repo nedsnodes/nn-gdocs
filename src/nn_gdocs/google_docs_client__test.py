@@ -16,6 +16,8 @@ from nn_gdocs import nn_gdocs_mcp_server as mcp_server
 from nn_gdocs.doc_text_index import TextRange, find_text_range, render_document_markdown
 from nn_gdocs.google_docs_client import (
     GoogleDocsClient,
+    _compute_group_column_widths,
+    _share_width_by_weight,
     build_append_requests,
     build_delete_suggestion_requests,
     build_insert_after_requests,
@@ -1767,6 +1769,22 @@ def test_plan_table_widths_n1_n2_long_outliers_and_n3_no_pageless_on_pageless_do
     assert plan["target_width_pt"] == 940.0
     assert plan["tables"][0]["widths_pt"] == [75.0, 865.0]
     assert plan["tables"][1]["widths_pt"] == [75.0, 865.0]
+
+
+def test_share_width_by_weight_keeps_the_total_when_small_shares_are_raised() -> None:
+    assert _share_width_by_weight(900.0, [1.0, 2.0], 75.0) == [300.0, 600.0]
+    # Raising the first column pushes the second below the minimum too, so it takes a second pass.
+    assert _share_width_by_weight(300.0, [1.0, 26.0, 73.0], 75.0) == [75.0, 75.0, 150.0]
+    assert _share_width_by_weight(100.0, [1.0, 9.0], 75.0) == [75.0, 75.0]
+
+
+@pytest.mark.parametrize("label_units", [[], [10.0]])
+def test_column_widths_stay_within_the_target_with_a_narrow_prose_column(label_units: list[float]) -> None:
+    # The first column is prose because of one long cell, yet its share is below the minimum.
+    row = [80.0, 2000.0, 2000.0, 2000.0, *label_units]
+    widths = _compute_group_column_widths([[row, row]], len(row), target_width_pt=940.0, min_col_pt=75.0, max_label_col_pt=245.0)
+    assert min(widths) == 75.0
+    assert sum(widths) == pytest.approx(940.0, abs=0.5)
 
 
 def test_plan_table_widths_pins_37_to_72_char_label_column_boundary() -> None:

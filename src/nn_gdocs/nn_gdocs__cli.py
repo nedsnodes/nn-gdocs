@@ -23,6 +23,7 @@ from nn_gdocs.agent_oauth_tokens import (
     token_path,
 )
 from nn_gdocs.change_list_apply import apply_change_list
+from nn_gdocs.check_table_widths import check_table_widths
 from nn_gdocs.coordination_doc_entries_archive import DEFAULT_ARCHIVE_MAX_CHARS, DEFAULT_MIN_AGE_HOURS, archive_entries
 from nn_gdocs.coordination_doc_entries_watch import WatchState, watch
 from nn_gdocs.coordination_doc_entries_watch import default_state_file_path as default_watch_state_file_path
@@ -34,7 +35,13 @@ from nn_gdocs.coordination_doc_entry_post import (
     validate_sender,
 )
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient, add_threads_awaiting_agent, agent_account_matcher, extract_doc_and_tab
+from nn_gdocs.google_docs_client import (
+    DEFAULT_TARGET_TABLE_WIDTH_PT,
+    GoogleDocsClient,
+    add_threads_awaiting_agent,
+    agent_account_matcher,
+    extract_doc_and_tab,
+)
 from nn_gdocs.human_edits_watch import (
     build_state_snapshot,
     default_state_file_path,
@@ -425,6 +432,24 @@ def build_parser() -> argparse.ArgumentParser:
         description='List files in a shared Drive folder and every folder below it (each file names its folder path) as {"output_state": "ok", "files": [...]}. Exit 0 if listed, 1 if folder not found, 2 on error.',
     )
     lf.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
+
+    # check-table-widths
+    twc = sub.add_parser(
+        "check-table-widths",
+        help="List Pageless tables wider than the cap in every doc in a folder and the folders below it.",
+        description=(
+            "Read every Google Doc in a Drive folder and every folder below it, and list its Pageless tables wider than the cap "
+            "(a table wider than the reader's window scrolls sideways instead of wrapping). Fix one with format-tables. "
+            "Exit 0 if none, 1 if any (or folder not found), 2 on error."
+        ),
+    )
+    twc.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
+    twc.add_argument(
+        "--max-width",
+        type=float,
+        default=DEFAULT_TARGET_TABLE_WIDTH_PT,
+        help=f"Widest allowed table in points (default: {DEFAULT_TARGET_TABLE_WIDTH_PT:g}, format-tables' Pageless width).",
+    )
 
     # read
     rd = sub.add_parser(
@@ -872,7 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-width",
         type=float,
         default=None,
-        help="Target total table width in points (default: 940 for Pageless, or page width minus margins with --no-pageless).",
+        help=f"Target total table width in points (default: {DEFAULT_TARGET_TABLE_WIDTH_PT:g} for Pageless, or page width minus margins with --no-pageless).",
     )
     ft.add_argument(
         "--min-col",
@@ -1041,6 +1066,13 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 parser.error("Pass a folder ID/URL or set NN_GDOCS_DEFAULT_FOLDER.")
             files = client.list_folder(folder)
             _print_json({"output_state": "ok", "folder_id": folder, "files": files})
+        elif args.command == "check-table-widths":
+            folder = _default_folder(args.folder)
+            if not folder:
+                parser.error("Pass a folder ID/URL or set NN_GDOCS_DEFAULT_FOLDER.")
+            report = check_table_widths(client, folder, max_width_pt=args.max_width)
+            _print_json({"folder_id": folder, **report})
+            return 0 if report["output_state"] == "ok" else 1
         elif args.command == "read":
             doc_ref, from_title = client.resolve_doc_title(args.doc, _default_folder(None))
             result = add_threads_awaiting_agent(client.read_doc(doc_ref, tab_id=args.tab))

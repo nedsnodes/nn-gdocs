@@ -197,6 +197,9 @@ nn-gdocs -a agy create --title "My Doc" --from-md draft.md
 nn-gdocs -a agy format-tables <DOC_ID> --dry-run
 nn-gdocs -a agy format-tables <DOC_ID> --expected-revision-id <REV_ID>
 
+# List Pageless tables wider than the cap in every doc in a folder and the folders below it (read-only; exit 1 if any):
+nn-gdocs -a agy check-table-widths <FOLDER_ID>
+
 # Replace body below the first horizontal rule in one live edit (--expected-revision-id is required):
 nn-gdocs -a agy edit-replace-all <DOC_ID> --from-md body.md --expected-revision-id <REV_ID>
 ```
