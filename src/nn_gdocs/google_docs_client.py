@@ -21,6 +21,7 @@ import httpx
 from pydantic import BaseModel
 
 from nn_gdocs.agent_oauth_tokens import load_credentials, resolve_account
+from nn_gdocs.doc_read_trim import threads_awaiting_agent
 from nn_gdocs.doc_text_index import (
     LIST_MARKER,
     TextRange,
@@ -3127,6 +3128,35 @@ def agent_account_matcher() -> IgnoredAccounts:
             return c.get_drive_user_identity()
 
     return resolve_ignored_accounts(None, resolve_identity=_resolve_identity)
+
+
+def add_threads_awaiting_agent(result: dict[str, Any]) -> dict[str, Any]:
+    """Return a read_doc result with threads_awaiting_agent placed just before its text.
+
+    The agent accounts are looked up only when some open thread's last message isn't this account's own,
+    since without the human-edits-watch config file the lookup calls Google once per local account. If the
+    lookup fails, the read still succeeds: other agents' threads are listed too, and a warning says so.
+    """
+    agents: IgnoredAccounts | None = None
+    warning: str | None = None
+
+    def is_agent(author: dict[str, Any]) -> bool:
+        nonlocal agents, warning
+        if author.get("me") is True:
+            return True
+        if agents is None:
+            try:
+                agents = agent_account_matcher()
+            except Exception as exc:  # noqa: BLE001 - whatever the lookup hits, a read must not fail over this list
+                agents = IgnoredAccounts()
+                warning = f"Couldn't look up the agent accounts, so this list may include other agents' messages: {' '.join(str(exc).split())}"
+        return agents.matches(author)
+
+    added: dict[str, Any] = {"threads_awaiting_agent": threads_awaiting_agent(result, is_agent)}
+    if warning:
+        added["threads_awaiting_agent_warning"] = warning
+    before_text = {k: result[k] for k in ("output_state", "document_id", "title", "revision_id", "tab_id", "tabs", "url") if k in result}
+    return {**before_text, **added, **{k: v for k, v in result.items() if k not in before_text}}
 
 
 if __name__ == "__main__":

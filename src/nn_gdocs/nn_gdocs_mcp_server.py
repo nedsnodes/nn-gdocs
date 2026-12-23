@@ -19,7 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from nn_gdocs.change_list_apply import apply_change_list
 from nn_gdocs.coordination_doc_entry_post import post_entry
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient, agent_account_matcher
+from nn_gdocs.google_docs_client import GoogleDocsClient, add_threads_awaiting_agent, agent_account_matcher
 from nn_gdocs.nn_gdocs_errors import (
     ApiNotFoundError,
     ExportTargetExistsError,
@@ -127,6 +127,8 @@ def gdocs_read(
 ) -> dict[str, Any]:
     """Read a Google Doc's text (pending suggestions shown inline) plus counts of open comments and suggestion threads.
 
+    threads_awaiting_agent lists every open comment or suggestion thread in the whole doc whose last
+    message is from a person: read it first, and reply on each thread you act on.
     When a count is nonzero and you will act on the doc, read again with include_comments or
     include_suggestions (open threads only). include_links lists link targets. Narrow the text
     with section (a heading's words), outline_only (headings only) or tail_chars (the end); outline_only
@@ -137,7 +139,7 @@ def gdocs_read(
     """
     with _client() as client:
         doc_ref, from_title = client.resolve_doc_title(doc_id_or_url, _folder(None))
-        result = client.read_doc(doc_ref, tab_id=tab_id)
+        result = add_threads_awaiting_agent(client.read_doc(doc_ref, tab_id=tab_id))
     trimmed = trim_doc_read(
         result,
         include_comments=include_comments,

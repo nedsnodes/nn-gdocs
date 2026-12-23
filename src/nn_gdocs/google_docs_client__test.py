@@ -11,6 +11,7 @@ from typing import Any, Self
 import httpx
 import pytest
 
+from nn_gdocs import google_docs_client
 from nn_gdocs import nn_gdocs_mcp_server as mcp_server
 from nn_gdocs.doc_text_index import TextRange, find_text_range, render_document_markdown
 from nn_gdocs.google_docs_client import (
@@ -34,6 +35,7 @@ from nn_gdocs.google_docs_client import (
     plan_table_column_widths,
     unescape_google_markdown,
 )
+from nn_gdocs.human_edits_watch import IgnoredAccounts
 from nn_gdocs.nn_gdocs_errors import ApiNotFoundError, RenameRefusedError, RevisionConflictError, SoleEditorRefusedError, TargetNotFoundError
 
 
@@ -3377,3 +3379,36 @@ def test_agent_account_matcher_reads_the_watch_config_else_local_accounts(tmp_pa
     local = gdc.agent_account_matcher()
     assert local.matches({"displayName": "Hearo Live"})
     assert not local.matches({"displayName": "agy Lerner"})
+
+
+def _read_result(author: dict[str, Any]) -> dict[str, Any]:
+    comment = {"commentId": "c1", "status": "OPEN", "headPost": {"author": author, "content": "Hi"}}
+    return {"document_id": "DOC_1", "text": "Body", "comments": [comment], "suggestion_threads": [], "output_state": "ok", "url": "u"}
+
+
+def _lookup_fails() -> Any:
+    raise RuntimeError("codex's sign-in\nexpired")
+
+
+def test_add_threads_awaiting_agent_puts_the_list_above_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google_docs_client, "agent_account_matcher", lambda: IgnoredAccounts(display_names=frozenset({"other agent"})))
+    out = google_docs_client.add_threads_awaiting_agent(_read_result({"displayName": "Pat Person"}))
+    assert [t["id"] for t in out["threads_awaiting_agent"]] == ["c1"]
+    assert list(out)[:5] == ["output_state", "document_id", "url", "threads_awaiting_agent", "text"]
+    assert out["comments"]
+    assert google_docs_client.add_threads_awaiting_agent(_read_result({"displayName": "Other Agent"}))["threads_awaiting_agent"] == []
+
+
+def test_add_threads_awaiting_agent_skips_the_account_lookup_for_its_own_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google_docs_client, "agent_account_matcher", _lookup_fails)
+    out = google_docs_client.add_threads_awaiting_agent(_read_result({"me": True}))
+    assert out["threads_awaiting_agent"] == []
+    assert "threads_awaiting_agent_warning" not in out
+
+
+def test_add_threads_awaiting_agent_survives_a_failed_account_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(google_docs_client, "agent_account_matcher", _lookup_fails)
+    out = google_docs_client.add_threads_awaiting_agent(_read_result({"displayName": "Other Agent"}))
+    assert [t["id"] for t in out["threads_awaiting_agent"]] == ["c1"]
+    assert out["threads_awaiting_agent_warning"].endswith("codex's sign-in expired")
+    assert out["text"] == "Body"

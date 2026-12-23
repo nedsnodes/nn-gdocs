@@ -1,6 +1,6 @@
 import pytest
 
-from nn_gdocs.doc_read_trim import extract_section, trim_doc_read
+from nn_gdocs.doc_read_trim import MAX_ON_CHARS, extract_section, threads_awaiting_agent, trim_doc_read
 
 TEXT = """Index: header line
 ## 1. Purpose
@@ -116,3 +116,66 @@ def test_a_narrowed_read_returns_only_the_suggestions_in_its_text_without_html()
     assert out["counts"]["open_suggestion_threads"] == 2
     full = trim_doc_read(result, include_suggestions=True)
     assert len(full["suggestions"]) == 2 and "suggestions_note" not in full
+
+
+PERSON = {"displayName": "Pat Person", "user": "users/1"}
+AGENT = {"displayName": "Some Agent", "user": "users/2"}
+
+
+def _post(author, content="", time="2026-12-22T00:00:00Z"):
+    return {"author": author, "createTime": time, **({"content": content} if content else {})}
+
+
+def _is_agent(author):
+    return author == AGENT
+
+
+def test_threads_awaiting_agent_lists_open_threads_a_person_wrote_in_last():
+    result = {
+        "comments": [
+            {"commentId": "c.person", "status": "OPEN", "plainTextQuote": "the user&#39;s\nrule", "headPost": _post(PERSON, "Why?")},
+            {"commentId": "c.answered", "status": "OPEN", "headPost": _post(PERSON, "Why?"), "replies": [_post(AGENT, "Done")]},
+            {"commentId": "c.resolved", "status": "RESOLVED", "headPost": _post(PERSON, "Old")},
+        ],
+        "suggestion_threads": [
+            {
+                "suggestionId": "s.replied",
+                "status": "OPEN",
+                "summaryText": "Add: x",
+                "headPost": _post(AGENT),
+                "replies": [_post(AGENT, "Reason"), _post(PERSON, "Not this", "2026-12-22T01:00:00Z")],
+            },
+            {"suggestionId": "s.agent", "status": "OPEN", "headPost": _post(AGENT)},
+            {"suggestionId": "s.person", "status": "OPEN", "summaryText": "Delete: y", "headPost": _post(PERSON)},
+            {"suggestionId": "s.accepted", "status": "ACCEPTED", "headPost": _post(AGENT), "replies": [_post(PERSON, "ok")]},
+        ],
+    }
+    waiting = threads_awaiting_agent(result, _is_agent)
+    assert [w["id"] for w in waiting] == ["c.person", "s.replied", "s.person"]
+    assert waiting[0]["on"] == "the user's rule"
+    assert waiting[1] == {
+        "kind": "suggestion",
+        "id": "s.replied",
+        "on": "Add: x",
+        "last_message": "Not this",
+        "author": "Pat Person",
+        "time": "2026-12-22T01:00:00Z",
+    }
+    assert waiting[2]["last_message"] == ""
+
+
+def test_threads_awaiting_agent_shortens_the_quote_but_never_the_message_and_allows_missing_keys():
+    long = "z" * 5000
+    comment = {"commentId": "c", "plainTextQuote": long, "headPost": _post(PERSON, long)}
+    [waiting] = threads_awaiting_agent({"comments": [comment]}, _is_agent)
+    assert len(waiting["on"]) == MAX_ON_CHARS + 3
+    assert waiting["last_message"] == long
+    assert threads_awaiting_agent({}, _is_agent) == []
+
+
+def test_narrowed_reads_keep_the_whole_docs_waiting_threads_above_the_text():
+    waiting = [{"kind": "suggestion", "id": "s.elsewhere"}]
+    for narrow in ({}, {"section": "purpose"}, {"tail_chars": 5, "include_suggestions": True}):
+        trimmed = trim_doc_read({**RESULT, "threads_awaiting_agent": waiting}, **narrow)
+        assert trimmed["threads_awaiting_agent"] == waiting
+        assert list(trimmed).index("threads_awaiting_agent") < list(trimmed).index("text")
