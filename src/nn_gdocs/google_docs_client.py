@@ -1130,6 +1130,27 @@ def _validate_positive_pt(name: str, value: float) -> None:
         raise ValueError(f"{name} must be a finite positive number of points, got {value!r}.")
 
 
+def _share_width_by_weight(total_pt: float, weights: list[float], min_col_pt: float) -> list[float]:
+    """Split total_pt by weight with every share at least min_col_pt.
+
+    Raising a small share to the minimum takes the difference from the other columns, so the shares
+    still sum to total_pt (or to the minimums' sum, if that is more).
+    """
+    widths = [min_col_pt] * len(weights)
+    above_min = list(range(len(weights)))
+    while above_min:
+        available = total_pt - min_col_pt * (len(weights) - len(above_min))
+        weight_sum = sum(weights[i] for i in above_min)
+        shares = {i: available * weights[i] / weight_sum for i in above_min}
+        still_above = [i for i in above_min if shares[i] > min_col_pt]
+        if len(still_above) == len(above_min):
+            for i, share in shares.items():
+                widths[i] = share
+            break
+        above_min = still_above
+    return widths
+
+
 def _compute_group_column_widths(
     group_unit_rows: list[list[list[float]]],
     ncols: int,
@@ -1198,14 +1219,12 @@ def _compute_group_column_widths(
                 widths[ci] = min_col_pt + (excess_avail * want / excess_want if excess_want > 0 else 0.0)
         remaining = max(prose_floor, target_width_pt - sum(widths[ci] for ci in label_cols))
         weights = [max(rep_units[ci], max_units[ci] * 0.6, 20.0) ** 0.85 for ci in prose_cols]
-        total_w = sum(weights)
-        for ci, weight in zip(prose_cols, weights, strict=True):
-            widths[ci] = max(min_col_pt, remaining * weight / total_w)
+        for ci, width in zip(prose_cols, _share_width_by_weight(remaining, weights, min_col_pt), strict=True):
+            widths[ci] = width
     elif prose_cols:
         weights = [max(rep_units[ci], max_units[ci] * 0.6, 20.0) ** 0.85 for ci in prose_cols]
-        total_w = sum(weights)
-        for ci, weight in zip(prose_cols, weights, strict=True):
-            widths[ci] = max(min_col_pt, target_width_pt * weight / total_w)
+        for ci, width in zip(prose_cols, _share_width_by_weight(target_width_pt, weights, min_col_pt), strict=True):
+            widths[ci] = width
     else:
         label_sum = sum(tight_pts)
         if label_sum <= target_width_pt:

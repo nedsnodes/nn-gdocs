@@ -6,8 +6,8 @@ from typing import Any, Self
 import pytest
 
 from nn_gdocs import nn_gdocs__cli as cli
+from nn_gdocs.check_table_widths import check_table_widths, table_width_pt, wide_tables
 from nn_gdocs.google_docs_client import GOOGLE_DOC_MIME_TYPE
-from nn_gdocs.tables_width_check import table_width_pt, tables_width_check, wide_tables
 
 
 def _table(widths: list[float | None], *, columns: int | None = None) -> dict[str, Any]:
@@ -94,36 +94,37 @@ def _reader() -> _FakeReader:
     return _FakeReader(files, docs)
 
 
-def test_tables_width_check_reads_only_docs_and_reports_offenders() -> None:
+def test_check_table_widths_reads_only_docs_and_reports_offenders() -> None:
     reader = _reader()
-    report = tables_width_check(reader, "FOLDER", max_width_pt=940.0)
+    report = check_table_widths(reader, "FOLDER", max_width_pt=940.0)
     assert reader.reads == ["WIDE", "OK"]
     assert report["output_state"] == "wide_tables_found"
     assert report["docs_checked"] == 2
     assert [d["document_id"] for d in report["docs_with_wide_tables"]] == ["WIDE"]
     assert report["docs_with_wide_tables"][0]["tables"][0]["width_pt"] == 987.6
 
-    assert tables_width_check(reader, "FOLDER", max_width_pt=1000.0)["output_state"] == "ok"
+    assert check_table_widths(reader, "FOLDER", max_width_pt=1000.0)["output_state"] == "ok"
 
 
-def test_tables_width_check_rejects_non_positive_cap() -> None:
-    with pytest.raises(ValueError, match="must be positive"):
-        tables_width_check(_reader(), "FOLDER", max_width_pt=0)
+@pytest.mark.parametrize("cap", [0, -5, float("nan"), float("inf")])
+def test_check_table_widths_rejects_a_cap_that_is_not_finite_and_positive(cap: float) -> None:
+    with pytest.raises(ValueError, match="max_width_pt must be a finite positive number"):
+        check_table_widths(_reader(), "FOLDER", max_width_pt=cap)
 
 
 def test_cli_exit_codes_and_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     reader = _reader()
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: reader)
 
-    assert cli.run_nn_gdocs_cli(["-a", "agy", "tables-width-check", "FOLDER"]) == 1
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "check-table-widths", "FOLDER"]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["folder_id"] == "FOLDER"
     assert out["output_state"] == "wide_tables_found"
 
-    assert cli.run_nn_gdocs_cli(["-a", "agy", "tables-width-check", "FOLDER", "--max-width", "1000"]) == 0
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "check-table-widths", "FOLDER", "--max-width", "1000"]) == 0
     assert json.loads(capsys.readouterr().out)["output_state"] == "ok"
 
-    assert cli.run_nn_gdocs_cli(["-a", "agy", "tables-width-check", "FOLDER", "--max-width", "-5"]) == 2
+    assert cli.run_nn_gdocs_cli(["-a", "agy", "check-table-widths", "FOLDER", "--max-width", "-5"]) == 2
     assert json.loads(capsys.readouterr().out)["output_state"] == "error"
 
 
@@ -131,5 +132,5 @@ def test_cli_requires_a_folder(monkeypatch: pytest.MonkeyPatch, capsys: pytest.C
     monkeypatch.delenv("NN_GDOCS_DEFAULT_FOLDER", raising=False)
     monkeypatch.setattr(cli, "GoogleDocsClient", lambda account=None: _reader())
     with pytest.raises(SystemExit) as exc:
-        cli.run_nn_gdocs_cli(["-a", "agy", "tables-width-check"])
+        cli.run_nn_gdocs_cli(["-a", "agy", "check-table-widths"])
     assert exc.value.code == 2

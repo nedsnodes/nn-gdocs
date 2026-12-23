@@ -23,6 +23,7 @@ from nn_gdocs.agent_oauth_tokens import (
     token_path,
 )
 from nn_gdocs.change_list_apply import apply_change_list
+from nn_gdocs.check_table_widths import check_table_widths
 from nn_gdocs.coordination_doc_entries_archive import DEFAULT_ARCHIVE_MAX_CHARS, DEFAULT_MIN_AGE_HOURS, archive_entries
 from nn_gdocs.coordination_doc_entries_watch import WatchState, watch
 from nn_gdocs.coordination_doc_entries_watch import default_state_file_path as default_watch_state_file_path
@@ -57,7 +58,6 @@ from nn_gdocs.nn_gdocs_errors import (
     SuggestionAcceptRefusedError,
     TargetNotFoundError,
 )
-from nn_gdocs.tables_width_check import tables_width_check
 
 _TOOL_NAME = "nn-gdocs"
 
@@ -433,9 +433,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lf.add_argument("folder", nargs="?", help="Folder ID or URL (defaults to NN_GDOCS_DEFAULT_FOLDER).")
 
-    # tables-width-check
+    # check-table-widths
     twc = sub.add_parser(
-        "tables-width-check",
+        "check-table-widths",
         help="List Pageless tables wider than the cap in every doc in a folder and the folders below it.",
         description=(
             "Read every Google Doc in a Drive folder and every folder below it, and list its Pageless tables wider than the cap "
@@ -1066,11 +1066,11 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 parser.error("Pass a folder ID/URL or set NN_GDOCS_DEFAULT_FOLDER.")
             files = client.list_folder(folder)
             _print_json({"output_state": "ok", "folder_id": folder, "files": files})
-        elif args.command == "tables-width-check":
+        elif args.command == "check-table-widths":
             folder = _default_folder(args.folder)
             if not folder:
                 parser.error("Pass a folder ID/URL or set NN_GDOCS_DEFAULT_FOLDER.")
-            report = tables_width_check(client, folder, max_width_pt=args.max_width)
+            report = check_table_widths(client, folder, max_width_pt=args.max_width)
             _print_json({"folder_id": folder, **report})
             return 0 if report["output_state"] == "ok" else 1
         elif args.command == "read":

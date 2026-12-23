@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from nn_gdocs.google_docs_client import DEFAULT_TARGET_TABLE_WIDTH_PT, GOOGLE_DOC_MIME_TYPE
+from nn_gdocs.google_docs_client import DEFAULT_TARGET_TABLE_WIDTH_PT, GOOGLE_DOC_MIME_TYPE, _validate_positive_pt
 
 # format-tables rounds each column to 0.1 PT, so a formatted table can total a hair over the cap.
 WIDTH_SLACK_PT = 1.0
@@ -71,15 +71,14 @@ def wide_tables(raw_doc: dict[str, Any], *, max_width_pt: float) -> list[dict[st
     return found
 
 
-def tables_width_check(
+def check_table_widths(
     client: _DocsReader,
     folder_id_or_url: str,
     *,
     max_width_pt: float = DEFAULT_TARGET_TABLE_WIDTH_PT,
 ) -> dict[str, Any]:
     """Read every Google Doc in the folder and the folders below it, and report its over-wide Pageless tables."""
-    if max_width_pt <= 0:
-        raise ValueError(f"max_width_pt must be positive, got {max_width_pt}")
+    _validate_positive_pt("max_width_pt", max_width_pt)
     docs = [f for f in client.list_folder(folder_id_or_url) if f.get("mimeType") == GOOGLE_DOC_MIME_TYPE]
     offenders: list[dict[str, Any]] = []
     for f in docs:
