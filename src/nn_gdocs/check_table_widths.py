@@ -9,6 +9,7 @@ in a folder and the folders below it and lists the tables over the cap. Fix one 
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Protocol
 
 from nn_gdocs.google_docs_client import DEFAULT_TARGET_TABLE_WIDTH_PT, GOOGLE_DOC_MIME_TYPE, _validate_positive_pt
@@ -91,3 +92,8 @@ def check_table_widths(
         "docs_checked": len(docs),
         "docs_with_wide_tables": offenders,
     }
+
+
+if __name__ == "__main__":
+    sys.stderr.write("nn-gdocs: Run the CLI instead: nn-gdocs check-table-widths --help\n")
+    sys.exit(2)

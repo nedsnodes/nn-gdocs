@@ -265,7 +265,7 @@ def test_auth_status_config_error_exits_2_with_error_state(monkeypatch: pytest.M
 
 @pytest.mark.parametrize(
     "module",
-    ["nn_gdocs.coordination_doc_entry_post", "nn_gdocs.coordination_doc_entries_watch"],
+    ["nn_gdocs.check_table_widths", "nn_gdocs.coordination_doc_entry_post", "nn_gdocs.coordination_doc_entries_watch"],
 )
 def test_inner_modules_refuse_direct_execution_with_exit_2(module: str) -> None:
     done = subprocess.run(
