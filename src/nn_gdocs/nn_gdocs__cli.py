@@ -34,7 +34,7 @@ from nn_gdocs.coordination_doc_entry_post import (
     validate_sender,
 )
 from nn_gdocs.doc_read_trim import trim_doc_read
-from nn_gdocs.google_docs_client import GoogleDocsClient, agent_account_matcher, extract_doc_and_tab
+from nn_gdocs.google_docs_client import GoogleDocsClient, add_threads_awaiting_agent, agent_account_matcher, extract_doc_and_tab
 from nn_gdocs.human_edits_watch import (
     build_state_snapshot,
     default_state_file_path,
@@ -430,7 +430,8 @@ def build_parser() -> argparse.ArgumentParser:
     rd = sub.add_parser(
         "read",
         help="Read doc text, inline suggestions, links, and comments.",
-        description="Read a Google Doc. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
+        description="Read a Google Doc. threads_awaiting_agent, above the text, lists every open comment or suggestion thread "
+        "whose last message is from a person. Exit 0 if read, 1 if doc or tab not found, 2 on error.",
     )
     rd.add_argument("doc", help="Document ID or URL, or a doc's exact title in the NN folder (NN_GDOCS_DEFAULT_FOLDER), such as 'NN Glossary'.")
     rd.add_argument("--tab", help="Optional tab ID or title.")
@@ -1042,7 +1043,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             _print_json({"output_state": "ok", "folder_id": folder, "files": files})
         elif args.command == "read":
             doc_ref, from_title = client.resolve_doc_title(args.doc, _default_folder(None))
-            result = client.read_doc(doc_ref, tab_id=args.tab)
+            result = add_threads_awaiting_agent(client.read_doc(doc_ref, tab_id=args.tab))
             trim_args = {
                 "include_comments": args.include_comments,
                 "include_suggestions": args.include_suggestions,
